@@ -19,10 +19,19 @@ from PySide6.QtWidgets import (
 
 from app.model.objects import BaseObject
 from app.scene.anchor_snap import scene_threshold
-from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, snap_move
+from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, guides_active, snap_move
 
 if TYPE_CHECKING:
     from app.model.document import Document
+
+
+#: 所有者のこれらの変化でハンドルを再配置する（位置は別分岐で扱う）。
+_HANDLE_FOLLOW_CHANGES = (
+    QGraphicsItem.GraphicsItemChange.ItemRotationHasChanged,
+    QGraphicsItem.GraphicsItemChange.ItemTransformHasChanged,
+    QGraphicsItem.GraphicsItemChange.ItemVisibleHasChanged,
+    QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged,
+)
 
 
 class BaseItem(QGraphicsObject):
@@ -120,8 +129,9 @@ class BaseItem(QGraphicsObject):
         `BoxHandleSet`/`EndpointHandleSet` の回転ハンドルオフセットは view の
         スケールに依存するため、幾何自体は変わらなくてもズーム後は再配置が必要になる。
         """
-        if self._handles is not None:
-            self._handles.update_positions()
+        # `_sync_handle_layer` は所有者の子オーバーレイ（crop 枠・曲線ノード）のハンドルも
+        # 置き直す。`self._handles` だけだと、それらはズーム後も古い位置に残る（R3-S2）。
+        self._sync_handle_layer()
 
     # ------------------------------------------------------------------
     # itemChange
@@ -137,9 +147,36 @@ class BaseItem(QGraphicsObject):
             if snapped is not None:
                 return snapped
         elif change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            self._sync_handle_layer()
             if not self._syncing:
                 self.geometryChanged.emit()
+        elif change in _HANDLE_FOLLOW_CHANGES:
+            self._sync_handle_layer()
+        elif change == QGraphicsItem.GraphicsItemChange.ItemSceneChange:
+            if value is None:
+                # シーンから外れる。ハンドルはトップレベル item（所有者の子ではない）
+                # なので、所有者と一緒に消えてくれない。明示的に破棄しないと孤児ハンドル
+                # がシーンに残る。通常の除去経路（`CanvasScene.remove_item_for` /
+                # `rebuild` / `_detach`）は removeItem の前に `_hide_handles()` を呼ぶ
+                # ので、ここは取りこぼしに対する保険。
+                self._leave_scene()
         return super().itemChange(change, value)
+
+    def _sync_handle_layer(self) -> None:
+        """所有者の移動・回転・変形・表示切替・シーン入りにハンドルを追従させる。
+
+        ハンドルは所有者の子ではなく最前面レイヤーのトップレベル item なので、Qt の
+        子の自動追従が効かない。本体ドラッグ（`ItemIsMovable`）中も、ここが毎 move で
+        ハンドルを所有者へ張り付かせる。サブクラスは所有者の子オーバーレイ
+        （crop 矩形・曲線ノード）のハンドルも追従させるため override する。
+        """
+        handles = getattr(self, "_handles", None)
+        if handles is not None:
+            handles.update_positions()
+
+    def _leave_scene(self) -> None:
+        """シーンから外れるときのハンドル後始末（サブクラスは子オーバーレイ分を足す）。"""
+        self._hide_handles()
 
     def _maybe_snap_position(self, proposed: QPointF) -> QPointF | None:
         """ドラッグ移動中の提案 pos をスナップ吸着させる（吸着契約 §G-4）。
@@ -181,6 +218,13 @@ class BaseItem(QGraphicsObject):
             snapped_session = session_lookup(self.obj.id)
             if snapped_session is not None:
                 return QPointF(snapped_session[0], snapped_session[1])
+        # Alt バイパス中（`snap_bypassed`）は単独アイテムの吸着判定をしない（要望2）。
+        # セッション経由の位置は上で返す: `ToolManager._select_move` が Alt 中は生の delta
+        # を公開するので、Qt の増分移動（現在位置 + 差分）に任せると、Alt を押す/離す前の
+        # 吸着後の位置からの増分になって生の位置とずれる。セッションが無いときだけ None
+        # （提案位置のまま）。
+        if not guides_active(scene):
+            return None
         if self.isSelected() and len(scene.selectedItems()) > 1:
             # 複数選択(グループ含む)を一緒にドラッグする経路では、各メンバーが
             # 独立にスナップ吸着すると相対配置が崩れる（M7レビュー所見:

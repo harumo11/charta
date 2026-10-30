@@ -58,7 +58,13 @@ def paint_arrowhead(
         painter.drawEllipse(tip, radius, radius)
     elif shape == "open":
         end_plus, end_minus = open_segment_ends(tip_pt, direction, size)
-        painter.setPen(pen)
+        # V 字は常に実線（R3-SVG-3）。破線の軸にも付く矢じりを途切れさせると読みにくく、
+        # SVG の open 矢じりも dasharray を出さない（実線）ので画面を揃える。
+        # NoPen（線なし）を SolidLine にすると幅 0 のヘアラインが復活するので除く。
+        v_pen = QPen(pen)
+        if v_pen.style() != Qt.PenStyle.NoPen:
+            v_pen.setStyle(Qt.PenStyle.SolidLine)
+        painter.setPen(v_pen)
         painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
         painter.drawLine(tip, QPointF(*end_plus))
         painter.drawLine(tip, QPointF(*end_minus))

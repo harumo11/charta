@@ -90,9 +90,21 @@ class CurveNodeOverlay(QGraphicsItem):
         if len(self._handles) != len(self._draft):
             self._rebuild_handles()
             return
+        self.follow_owner()
+
+    def follow_owner(self) -> None:
+        """ノードハンドルを現在の `_draft` と所有曲線の変換に合わせて置き直す。
+
+        ハンドルはトップレベル item（最前面レイヤー）なので、曲線本体が動く/回る/
+        表示が切り替わるたびに `CurveItem._sync_handle_layer` がここを呼ぶ。
+        """
+        if len(self._handles) != len(self._draft):
+            # ハンドル破棄済み（所有曲線がシーンから外れた後の通知）や、ノード数の変更が
+            # `_rebuild_handles` に到達する前の通知。置き直す対象が無いので何もしない。
+            return
         w, h = self._dims()
         for handle, (nx, ny) in zip(self._handles, self._draft, strict=True):
-            handle.setPos(QPointF(nx * w, ny * h))
+            handle.place(QPointF(nx * w, ny * h))
 
     def _rebuild_handles(self) -> None:
         # ノード数が変わればハンドル位置だけでなく bbox も変わりうる（`sync_nodes`
@@ -102,6 +114,8 @@ class CurveNodeOverlay(QGraphicsItem):
         self._destroy_handles()
         w, h = self._dims()
         for i, (nx, ny) in enumerate(self._draft):
+            # 所有者はこのオーバーレイ（ハンドルはトップレベルの最前面レイヤーへ置かれ、
+            # 位置は `place` が所有者ローカル→シーンへ写像する）。
             handle = make_handle(
                 self,
                 f"node:{i}",
@@ -110,16 +124,17 @@ class CurveNodeOverlay(QGraphicsItem):
                 pen_color=_NODE_PEN_COLOR,
                 size=_NODE_SIZE,
             )
-            handle.setPos(QPointF(nx * w, ny * h))
+            handle.place(QPointF(nx * w, ny * h))
             self._handles.append(handle)
 
     def _destroy_handles(self) -> None:
         for handle in self._handles:
-            handle.setParentItem(None)
-            scene = handle.scene()
-            if scene is not None:
-                scene.removeItem(handle)
+            handle.detach()
         self._handles = []
+
+    def destroy_handles(self) -> None:
+        """ノードハンドルだけを破棄する（所有曲線がシーンから外れるとき）。冪等。"""
+        self._destroy_handles()
 
     def destroy(self) -> None:
         """ハンドルと自身の後始末。"""

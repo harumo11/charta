@@ -77,7 +77,10 @@ def test_right_click_on_rotate_handle_keeps_owner_selected(
     assert {o.id for o in w.scene.selected_objects()} == {a.id}
 
     rotate_handle = next(
-        c for c in w.scene.item_for(a).childItems() if getattr(c, "role", None) == "rotate"
+        c
+        for c in w.scene.items()
+        if getattr(c, "owner_item", None) is w.scene.item_for(a)
+        and getattr(c, "role", None) == "rotate"
     )
     scene_pos = rotate_handle.scenePos()
 
@@ -113,7 +116,10 @@ def test_right_click_on_resize_handle_outer_half_keeps_owner_selected(
     assert {o.id for o in w.scene.selected_objects()} == {a.id}
 
     mr_handle = next(
-        c for c in w.scene.item_for(a).childItems() if getattr(c, "role", None) == "mr"
+        c
+        for c in w.scene.items()
+        if getattr(c, "owner_item", None) is w.scene.item_for(a)
+        and getattr(c, "role", None) == "mr"
     )
     # ハンドルの中心からデバイスpxで数px外側(B側)へ寄せた点。
     vp_pt = w.view.mapFromScene(mr_handle.scenePos()) + QPoint(3, 0)

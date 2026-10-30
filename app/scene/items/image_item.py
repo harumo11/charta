@@ -391,6 +391,18 @@ class ImageItem(BoxItem):
     # ------------------------------------------------------------------
     # SAM3 マスク編集モード（contract_sam3_v2 モジュール F）
     # ------------------------------------------------------------------
+    def _sync_handle_layer(self) -> None:
+        super()._sync_handle_layer()
+        overlay = getattr(self, "_crop_overlay", None)
+        if overlay is not None:
+            overlay.follow_owner()
+
+    def _leave_scene(self) -> None:
+        super()._leave_scene()
+        overlay = getattr(self, "_crop_overlay", None)
+        if overlay is not None:
+            overlay.destroy_handles()
+
     def begin_mask_edit(self) -> bool:
         """マスク編集モードへ入る。成功で True。
 
@@ -456,11 +468,22 @@ class CropOverlay(QGraphicsItem):
         painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
         painter.drawRect(self.boundingRect())
 
+    def follow_owner(self) -> None:
+        """crop ハンドル（最前面レイヤーのトップレベル item）を画像本体の動きに追従させる。"""
+        if self._handles is not None:
+            self._handles.update_positions()
+
+    def destroy_handles(self) -> None:
+        """crop ハンドルだけを破棄する（画像がシーンから外れるとき）。冪等。"""
+        if self._handles is not None:
+            self._handles.destroy()
+            self._handles = None
+
     def setVisible(self, visible: bool) -> None:  # noqa: N802 - Qt のオーバーライド
         super().setVisible(visible)
         if visible:
             if self._handles is None:
-                self._handles = BoxHandleSet(self)
+                self._handles = BoxHandleSet(self, rotatable=False)
             self._handles.update_positions()
         elif self._handles is not None:
             self._handles.destroy()

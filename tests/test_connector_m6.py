@@ -727,4 +727,8 @@ def test_connector_bounding_rect_grows_with_arrow_size(window: Any) -> None:
     large_shape = item.shape().boundingRect()
 
     assert large.width() > small.width()
-    assert large_shape.width() > small_shape.width()
+    # 要望3（2026-10-30）: 当たり判定は「矢じり分を全長の幅に足す」のをやめ、実際の
+    # 矢じり（triangle の半幅 0.4*size）だけを含む。矢じりが大きくなれば shape は
+    # 太く（高さ方向に）広がるが、軸の長さ方向には広がらない（両端の先へはみ出さない）。
+    assert large_shape.height() > small_shape.height()
+    assert large_shape.width() <= small_shape.width() + 1e-6

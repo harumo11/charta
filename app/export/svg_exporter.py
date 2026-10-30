@@ -265,6 +265,17 @@ def _render_curve(obj: BaseObject) -> str:
     return f"<path {attrs}/>"
 
 
+# line/arrow/connector の線端・角。画面（`pen_for` は cap/join を指定せず Qt 既定の
+# SquareCap / BevelJoin）が真実で、PNG/PDF も同じ経路なので SVG をそれに揃える。以前は
+# line/arrow が round、connector は join 未指定（SVG 既定 miter）、open 矢じりは cap 未指定
+# （butt）で、画面と書き出しの線端が食い違っていた。freehand/curve は画面側が両方 Round
+# を明示しているので別（そのまま round）。
+_LINE_CAP_JOIN = ' stroke-linecap="square" stroke-linejoin="bevel"'
+# connector の本体だけは miter（画面は直角経路の角を MiterJoin で描く。`ConnectorItem.paint`）。
+# 単一区間の line/arrow・open 矢じりは join が効かないので bevel のまま。
+_CONNECTOR_BODY_CAP_JOIN = ' stroke-linecap="square" stroke-linejoin="miter"'
+
+
 def _render_arrowhead(
     tip_x: float,
     tip_y: float,
@@ -304,7 +315,7 @@ def _render_arrowhead(
         d = " ".join(segs)
         return (
             f'<path d="{d}" fill="none" stroke={quoteattr(stroke)}'
-            f' stroke-width="{_fmt(stroke_width)}"/>'
+            f' stroke-width="{_fmt(stroke_width)}"{_LINE_CAP_JOIN}/>'
         )
     return ""  # pragma: no cover - 未知形状は描かない（"none" 相当）
 
@@ -328,7 +339,7 @@ def _render_line(document: Document, obj: BaseObject) -> str:
 
     body = (
         f'<path d="M {_fmt(lx1)} {_fmt(ly1)} L {_fmt(lx2)} {_fmt(ly2)}" fill="none"'
-        f'{_stroke_attrs(obj)} stroke-linecap="round"/>'
+        f"{_stroke_attrs(obj)}{_LINE_CAP_JOIN}/>"
     )
     parts = [body]
     if direction is not None:
@@ -374,7 +385,7 @@ def _render_connector(document: Document, obj: BaseObject) -> str:
     d = " ".join(
         f"{'M' if i == 0 else 'L'} {_fmt(x)} {_fmt(y)}" for i, (x, y) in enumerate(line_points)
     )
-    body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)} stroke-linecap="round"/>'
+    body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{_CONNECTOR_BODY_CAP_JOIN}/>'
     parts = [body]
     if arrow_visible(obj.arrow_end, arrow_size):
         dx, dy = endpoint_direction(points)

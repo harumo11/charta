@@ -49,6 +49,7 @@ class PropSpec:
     # 表示ウィジェットの上書き（kind は変えない）:
     #   "font_family" … kind="text" をインストール済みフォントのドロップダウンにする
     #   "toggle"      … kind="bool" をアイコンのトグルボタンにする（icon 必須）
+    #   "stepper"     … kind="number" のスピンの右隣に ▲▼ ボタンを置く（文字サイズ）
     widget: str | None = None
     # widget="toggle" のアイコン名（qtawesome。例 "mdi6.format-bold"）。
     icon: str | None = None
@@ -288,7 +289,14 @@ _TEXT_PROPS = _compose(
             widget="font_family",
             group=GROUP_CONTENT,
         ),
-        PropSpec(key="font_size", label="サイズ", kind="number", minimum=0.01, group=GROUP_CONTENT),
+        PropSpec(
+            key="font_size",
+            label="サイズ",
+            kind="number",
+            minimum=0.01,
+            group=GROUP_CONTENT,
+            widget="stepper",
+        ),
         PropSpec(
             key="bold",
             label="太字",
@@ -339,7 +347,14 @@ _MATH_PROPS = _compose(
     # latex 編集はパネル1行でも可（本格編集はダブルクリックの edit_latex ダイアログ）。
     content=[
         PropSpec(key="latex", label="LaTeX", kind="text", group=GROUP_CONTENT),
-        PropSpec(key="font_size", label="サイズ", kind="number", minimum=0.01, group=GROUP_CONTENT),
+        PropSpec(
+            key="font_size",
+            label="サイズ",
+            kind="number",
+            minimum=0.01,
+            group=GROUP_CONTENT,
+            widget="stepper",
+        ),
     ],
     appearance=[PropSpec(key="color", label="色", kind="color", group=GROUP_APPEARANCE)],
 )

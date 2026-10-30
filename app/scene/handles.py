@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
+import shiboken6
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QPen
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
@@ -20,12 +21,20 @@ from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
 from app.graphics.constraints import constrain_to_axis_or_diagonal
 from app.graphics.routing import Point
 from app.scene.anchor_snap import scene_threshold
-from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, snap_edge
+from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, guides_active, snap_edge
 
 if TYPE_CHECKING:
     from app.scene.items.connector_item import ConnectorItem
     from app.scene.items.shape_item import LineItem, RectEllipseItem
 
+#: ハンドル類（リサイズ/回転/端点/アンカードット/曲線ノード）を置く z の層。
+#: ドキュメントのオブジェクト（z = 配列順の小さな整数）より常に手前になる値。
+#: 以前はハンドルを所有アイテムの**子**にしていたが、子の z は親の兄弟の中でしか
+#: 効かないため、所有アイテムより z の高い別オブジェクトがあるとハンドルがその下に
+#: 積まれ、ハンドルを押したつもりが上のオブジェクトの胴体を掴んでいた
+#: （結合部の 2 本の矢印で一方しか触れない症状の主因）。ハンドルをトップレベル
+#: item にしてこの層へ置くことで、全オブジェクトの上に出す。
+HANDLE_LAYER_Z = 1_000_000.0
 _HANDLE_SIZE = 8.0
 _ROTATE_OFFSET = 24.0
 _MIN_SIZE = 1.0
@@ -53,8 +62,9 @@ def _clear_snap_guides(scene: Any) -> None:
 
 
 def _grid_size_for_snap(scene: Any) -> float | None:
-    """`scene.snap_enabled` かつグリッド可視のときのみグリッド間隔を返す。"""
-    if scene is None or not getattr(scene, "snap_enabled", False):
+    """吸着が有効（`guides_active`: snap_enabled かつ Alt バイパス中でない）で
+    グリッド可視のときのみグリッド間隔を返す。"""
+    if scene is None or not guides_active(scene):
         return None
     grid_size_or_none = getattr(scene, "grid_size_or_none", None)
     if not callable(grid_size_or_none):
@@ -190,8 +200,12 @@ class _HandleItem(QGraphicsItem):
         brush_color: str = "#FFFFFF",
         size: float | None = None,
     ) -> None:
-        super().__init__(parent_item)
+        # トップレベル item（親なし）。`parent_item` は「所有者 item」の意味で、位置は
+        # `place()` が `owner_item.mapToScene(...)` で毎回解く（子だった頃は Qt が
+        # 自動でやっていた追従を明示的に行う。追従のきっかけは `BaseItem.itemChange`）。
+        super().__init__()
         self.owner = owner
+        self.owner_item = parent_item
         self.role = role
         self._shape = shape
         self._pen_color = pen_color
@@ -205,12 +219,46 @@ class _HandleItem(QGraphicsItem):
         # 付け替え）が実質掴めなくなる（M6レビュー major 所見。P4/P5契約(B) B-3で
         # line の p1/p2 にも同じ罠が当てはまるため拡張した）。他ロール(tl/tm/...)は
         # 非重複なので既定の1000のまま。
-        self.setZValue(1001.0 if role in ("source", "target", "p1", "p2") else 1000.0)
+        # 層の基準は `HANDLE_LAYER_Z`（全ドキュメントオブジェクトの上）。端点ハンドルは
+        # +1 して相対順（端点ハンドル > アンカードット）を従来どおり保つ。
+        self.setZValue(HANDLE_LAYER_Z + (1.0 if role in ("source", "target", "p1", "p2") else 0.0))
         cursor = _CURSOR_FOR_ROLE.get(role)
         if cursor is None and role.startswith("anchor:"):
             cursor = Qt.CursorShape.PointingHandCursor
         self.setCursor(cursor if cursor is not None else Qt.CursorShape.ArrowCursor)
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+
+    def place(self, local: QPointF) -> None:
+        """所有者ローカル座標 `local` に置く（シーン座標へ写像して `setPos`）。
+
+        所有者と同じシーンへ未登録なら登録する（所有者がまだシーンに無いときに
+        作られたハンドルは、所有者がシーンへ入った後の `update_positions` で
+        ここを通って初めてシーンに載る）。可視性は所有者に合わせる（子だった頃の
+        「親が隠れれば隠れる」の再現）。
+        """
+        owner_item = self.owner_item
+        scene = owner_item.scene()
+        current = self.scene()
+        if current is not scene:
+            if current is not None:
+                current.removeItem(self)
+            if scene is not None:
+                scene.addItem(self)
+        self.setPos(owner_item.mapToScene(local))
+        self.setVisible(owner_item.isVisible())
+
+    def detach(self) -> None:
+        """シーンから外す（孤児ハンドルを残さない）。冪等。破棄済みでも例外を出さない。"""
+        if not shiboken6.isValid(self):
+            return
+        scene = self.scene()
+        if scene is not None:
+            # ドラッグ中に破棄されたハンドルが `active_handle_owner` を残すと、後の
+            # release 取りこぼし自己修復が死んだセットの `cancel_drag` → `place()` を呼び、
+            # 切り離したハンドルをシーンへ戻して「孤児ハンドル」にする（R5-1）。
+            if getattr(scene, "active_handle_owner", None) is self.owner:
+                scene.active_handle_owner = None
+            scene.removeItem(self)
 
     def set_style(self, *, pen_color: str | None = None, brush_color: str | None = None) -> None:
         """描画色を差し替える（アンカードットの現在アンカーハイライト用）。"""
@@ -246,6 +294,12 @@ class _HandleItem(QGraphicsItem):
             painter.drawRect(self.boundingRect())
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        # 進行中のハンドルドラッグを scene に登録する。左 release を取りこぼしたとき
+        # （モーダルメニューがグラブを奪う等）に `CanvasView` の自己修復が
+        # `CanvasScene.cancel_handle_drag` 経由でライブ表示をモデルへ戻すため（R4-ABORT-2）。
+        scene = self.scene()
+        if scene is not None:
+            scene.active_handle_owner = self.owner
         self.owner.begin_drag(self.role, event.scenePos())
         event.accept()
 
@@ -254,8 +308,19 @@ class _HandleItem(QGraphicsItem):
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        scene = self.scene()
+        if scene is not None and getattr(scene, "active_handle_owner", None) is self.owner:
+            scene.active_handle_owner = None
         self.owner.end_drag(self.role)
         event.accept()
+
+
+def _restore_item_from_model(item: Any) -> None:
+    """ドラッグ中のライブ表示（寸法・端点）を破棄してモデルの値へ戻す。undo は積まない。"""
+    for name in ("clear_live_points", "clear_live", "sync_from_model"):
+        fn = getattr(item, name, None)
+        if callable(fn):
+            fn()
 
 
 def make_handle(
@@ -272,7 +337,9 @@ def make_handle(
 
     `_HandleItem` は本モジュール内部の実装詳細のため直接 import させず、この
     ファクトリ越しに公開する。`owner` は `begin_drag`/`drag_to`/`end_drag` を
-    持つダックタイピングの対象（`BoxHandleSet` 等と同じ契約）。
+    持つダックタイピングの対象（`BoxHandleSet` 等と同じ契約）。`parent_item` は
+    「所有者 item」（ハンドルは親子ではなくトップレベルで、位置は
+    `handle.place(所有者ローカル座標)` で与える。生成時点ではシーンに載らない）。
     """
     return _HandleItem(
         owner,
@@ -288,12 +355,19 @@ def make_handle(
 class BoxHandleSet:
     """矩形/楕円用: 8方向リサイズハンドル + 1回転ハンドル。"""
 
-    def __init__(self, parent_item: RectEllipseItem) -> None:
+    # destroy() 済み。破棄後の cancel_drag が place() で孤児ハンドルを再生成しないための印（R5-1）。
+    _destroyed = False
+
+    def __init__(self, parent_item: RectEllipseItem, rotatable: bool = True) -> None:
         self.parent_item = parent_item
         self._handles: dict[str, _HandleItem] = {
             role: _HandleItem(self, role, parent_item) for role in _RESIZE_ROLES
         }
-        self._rotate_handle = _HandleItem(self, "rotate", parent_item)
+        # 回転を持たない所有者（crop 矩形）には回転ハンドルを作らない（R3-S3）。出しても
+        # 何もしない操作になり、最前面レイヤーで下のオブジェクトへのクリックも塞ぐ。
+        self._rotate_handle: _HandleItem | None = (
+            _HandleItem(self, "rotate", parent_item) if rotatable else None
+        )
         self._old_geom: dict[str, float] | None = None
         # リサイズ中の吸着対象(吸着契約 §G-5)。`begin_drag` で 1 回だけ集めて
         # `drag_to` の毎イベントでは使い回す(性能。押下時に索引を1回だけ作る規約)。
@@ -309,11 +383,10 @@ class BoxHandleSet:
         self.update_positions()
 
     def destroy(self) -> None:
+        self._destroyed = True
         for h in list(self._handles.values()) + [self._rotate_handle]:
-            h.setParentItem(None)
-            scene = h.scene()
-            if scene is not None:
-                scene.removeItem(h)
+            if h is not None:
+                h.detach()
 
     def update_positions(self) -> None:
         w = self.parent_item.live_geometry()["width"]
@@ -329,8 +402,21 @@ class BoxHandleSet:
             "br": QPointF(w, h),
         }
         for role, pos in positions.items():
-            self._handles[role].setPos(pos)
-        self._rotate_handle.setPos(QPointF(w / 2.0, -self._rotate_offset()))
+            self._handles[role].place(pos)
+        if self._rotate_handle is not None:
+            self._rotate_handle.place(QPointF(w / 2.0, -self._rotate_offset()))
+
+    def cancel_drag(self) -> None:
+        """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
+        if self._destroyed:
+            return  # 破棄済み（place() が切り離したハンドルをシーンへ戻してしまう。R5-1）
+        self.parent_item._resizing = False
+        self._resize_snap_targets = {"x": [], "y": []}
+        self._eff_role = None
+        self._old_geom = None
+        _restore_item_from_model(self.parent_item)
+        self.update_positions()
+        _clear_snap_guides(self.parent_item.scene())
 
     def _rotate_offset(self) -> float:
         """回転ハンドルのオフセットを画面上で一定距離になるよう view の現在スケールで換算する。"""
@@ -361,6 +447,9 @@ class BoxHandleSet:
         `rotation != 0` を弾く）、ここでは常に候補を集めるだけに留める。
         """
         scene = self.parent_item.scene()
+        # 候補は Alt（`snap_bypassed`）に関係なく `snap_enabled` だけで集める: 押下時に
+        # Alt が押されていてもドラッグ中に離せば吸着へ戻れるように。実際に吸着するかは
+        # `_snap_resize_edges`/`_snap_aspect_resize` が毎イベント `guides_active` で判定する。
         if scene is None or not getattr(scene, "snap_enabled", False):
             return {"x": [], "y": []}
         collect = getattr(scene, "collect_snap_targets", None)
@@ -535,6 +624,10 @@ class BoxHandleSet:
         if self.parent_item.obj.rotation % 360.0 != 0.0:
             return x, y, w, h
         scene = self.parent_item.scene()
+        if not guides_active(scene):
+            # Alt バイパス中: 候補は残っているのでここで明示的に止め、ガイドも消す。
+            _clear_snap_guides(scene)
+            return x, y, w, h
         grid_size = _grid_size_for_snap(scene)
         targets = self._resize_snap_targets
         if not grid_size and not targets["x"] and not targets["y"]:
@@ -616,7 +709,7 @@ class BoxHandleSet:
             return x, y, w, h
         grid_size = _grid_size_for_snap(scene)
         targets = self._resize_snap_targets
-        if not grid_size and not targets["x"] and not targets["y"]:
+        if not guides_active(scene) or not grid_size and not targets["x"] and not targets["y"]:
             _clear_snap_guides(scene)
             return x, y, w, h
 
@@ -731,10 +824,7 @@ class _AnchorDotSet:
 
     def destroy(self) -> None:
         for handle in self.dots.values():
-            handle.setParentItem(None)
-            scene = handle.scene()
-            if scene is not None:
-                scene.removeItem(handle)
+            handle.detach()
         self.dots.clear()
 
     def auto_dot_offset(self) -> float:
@@ -777,7 +867,7 @@ class _AnchorDotSet:
                 dot = self.dots.get(f"anchor:{which}:{name}")
                 if dot is None:
                     continue
-                dot.setPos(QPointF(px, py))
+                dot.place(QPointF(px, py))
                 dot.set_highlighted(name == current)
             self._position_auto(which, current)
 
@@ -804,15 +894,12 @@ class _AnchorDotSet:
                 ref = (x + w / 2.0, y)
         if ref is not None:
             offset = self.auto_dot_offset()
-            auto_dot.setPos(QPointF(ref[0], ref[1] - offset))
+            auto_dot.place(QPointF(ref[0], ref[1] - offset))
         auto_dot.set_highlighted(current == "nearest")
 
     def _rebuild(self, connected: dict[str, dict[str, Point]]) -> None:
         for handle in self.dots.values():
-            handle.setParentItem(None)
-            scene = handle.scene()
-            if scene is not None:
-                scene.removeItem(handle)
+            handle.detach()
         self.dots.clear()
         for which, anchor_set in connected.items():
             current = self.parent_item.current_anchor(which)
@@ -827,7 +914,7 @@ class _AnchorDotSet:
                     brush_color=_ANCHOR_DOT_COLOR if name == current else "#FFFFFF",
                     size=_ANCHOR_DOT_SIZE,
                 )
-                dot.setPos(QPointF(px, py))
+                dot.place(QPointF(px, py))
                 self.dots[role] = dot
             auto_role = f"anchor:{which}:nearest"
             auto_dot = _HandleItem(
@@ -862,6 +949,9 @@ class EndpointHandleSet:
     接着する）を禁止しない（`LineItem.commit_endpoint_drop` 参照）。
     """
 
+    # destroy() 済み。破棄後の cancel_drag が place() で孤児ハンドルを再生成しないための印（R5-1）。
+    _destroyed = False
+
     def __init__(self, parent_item: LineItem) -> None:
         self.parent_item = parent_item
         self._handles: dict[str, _HandleItem] = {
@@ -893,17 +983,15 @@ class EndpointHandleSet:
         return self._dot_set.dots
 
     def destroy(self) -> None:
+        self._destroyed = True
         for h in self._handles.values():
-            h.setParentItem(None)
-            scene = h.scene()
-            if scene is not None:
-                scene.removeItem(h)
+            h.detach()
         self._dot_set.destroy()
 
     def update_positions(self) -> None:
         geom = self.parent_item.live_geometry()
-        self._handles["p1"].setPos(QPointF(*geom["p1"]))
-        self._handles["p2"].setPos(QPointF(*geom["p2"]))
+        self._handles["p1"].place(QPointF(*geom["p1"]))
+        self._handles["p2"].place(QPointF(*geom["p2"]))
         self._dot_set.sync()
 
     def set_endpoint_snapped(self, which: str, snapped: bool) -> None:
@@ -960,6 +1048,20 @@ class EndpointHandleSet:
         # 従わない点になるため。制約を優先し、接続したいときは Shift を離す）。
         self.parent_item.drag_endpoint(role, (local.x(), local.y()), modifiers)
 
+    def cancel_drag(self) -> None:
+        """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
+        if self._destroyed:
+            return  # 破棄済み（place() が切り離したハンドルをシーンへ戻してしまう。R5-1）
+        self._old_geom = None
+        self._anchor_geom = None
+        self._drag_moved = False
+        self.parent_item._snap_target = None
+        _restore_item_from_model(self.parent_item)
+        for which in ("p1", "p2"):
+            self.set_endpoint_snapped(which, False)
+        self.update_positions()
+        _clear_snap_guides(self.parent_item.scene())
+
     def end_drag(self, role: str) -> None:
         if role not in ("p1", "p2") or self._old_geom is None:
             return
@@ -998,6 +1100,9 @@ class ConnectorHandleSet:
       アンカーを "nearest"（自動）に戻す。
     """
 
+    # destroy() 済み。破棄後の cancel_drag が place() で孤児ハンドルを再生成しないための印（R5-1）。
+    _destroyed = False
+
     def __init__(self, parent_item: ConnectorItem) -> None:
         self.parent_item = parent_item
         self._endpoint_handles: dict[str, _HandleItem] = {
@@ -1005,6 +1110,10 @@ class ConnectorHandleSet:
             "target": _HandleItem(self, "target", parent_item),
         }
         self._dot_set = _AnchorDotSet(parent_item, self, sides=("source", "target"))
+        # 端点ドラッグで `drag_to` が一度でも呼ばれたか（`EndpointHandleSet._drag_moved` と
+        # 同型）。クリックだけで `commit_endpoint_drop` を呼ぶと、Alt 押下中は胴体
+        # ドロップの再接続が止まっているため、接着済み端点がクリック 1 つで外れる。
+        self._drag_moved = False
         self.update_positions()
 
     @property
@@ -1016,17 +1125,15 @@ class ConnectorHandleSet:
         return self._dot_set.dots
 
     def destroy(self) -> None:
+        self._destroyed = True
         for handle in self._endpoint_handles.values():
-            handle.setParentItem(None)
-            scene = handle.scene()
-            if scene is not None:
-                scene.removeItem(handle)
+            handle.detach()
         self._dot_set.destroy()
 
     def update_positions(self) -> None:
         p1, p2 = self.parent_item.endpoint_scene_points()
-        self._endpoint_handles["source"].setPos(QPointF(*p1))
-        self._endpoint_handles["target"].setPos(QPointF(*p2))
+        self._endpoint_handles["source"].place(QPointF(*p1))
+        self._endpoint_handles["target"].place(QPointF(*p2))
         self._dot_set.sync()
 
     def _auto_dot_offset(self) -> float:
@@ -1046,6 +1153,7 @@ class ConnectorHandleSet:
             # 新しいドラッグセッションの開始。前回セッションのスナップ先を持ち
             # 越さないようリセットする（コネクタ端点スナップ契約 §4）。
             self.parent_item._snap_target = None
+            self._drag_moved = False
 
     def drag_to(
         self,
@@ -1054,6 +1162,7 @@ class ConnectorHandleSet:
         modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
     ) -> None:
         if role in ("source", "target"):
+            self._drag_moved = True
             self.parent_item.drag_endpoint(role, (scene_pos.x(), scene_pos.y()))
 
     def set_endpoint_snapped(self, which: str, snapped: bool) -> None:
@@ -1064,8 +1173,27 @@ class ConnectorHandleSet:
         if handle is not None:
             handle.set_snapped(snapped)
 
+    def cancel_drag(self) -> None:
+        """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
+        if self._destroyed:
+            return  # 破棄済み（place() が切り離したハンドルをシーンへ戻してしまう。R5-1）
+        self._drag_moved = False
+        self.parent_item._snap_target = None
+        _restore_item_from_model(self.parent_item)
+        for which in ("source", "target"):
+            self.set_endpoint_snapped(which, False)
+        self.update_positions()
+        _clear_snap_guides(self.parent_item.scene())
+
     def end_drag(self, role: str) -> None:
         if role not in ("source", "target"):
+            return
+        moved = self._drag_moved
+        self._drag_moved = False
+        if not moved:
+            # click-without-drag: 何も変えない（undo も積まない）。
+            self.parent_item._snap_target = None
+            self.set_endpoint_snapped(role, False)
             return
         p1, p2 = self.parent_item.endpoint_scene_points()
         drop = p1 if role == "source" else p2

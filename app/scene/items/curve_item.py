@@ -207,6 +207,18 @@ class CurveItem(BoxItem):
         self._notify_scene_node_edit(active=True)
         return True
 
+    def _sync_handle_layer(self) -> None:
+        super()._sync_handle_layer()
+        overlay = getattr(self, "_overlay", None)
+        if overlay is not None:
+            overlay.follow_owner()
+
+    def _leave_scene(self) -> None:
+        super()._leave_scene()
+        overlay = getattr(self, "_overlay", None)
+        if overlay is not None:
+            overlay.destroy_handles()
+
     def set_live_node_points(self, normalized: list[list[float]]) -> None:
         """オーバーレイからのライブ更新（モデルは書かない）。"""
         self._live_points = [list(p) for p in normalized]

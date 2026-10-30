@@ -23,6 +23,29 @@ Guide = tuple[str, float]  # ("v", x) 縦ガイド / ("h", y) 横ガイド
 ALIGN_SNAP_SCREEN_PX = 8.0
 
 
+def guides_active(scene: object) -> bool:
+    """スマートガイド・グリッド・リサイズ辺・作成角の吸着を今効かせてよいか。
+
+    `snap_enabled`（表示メニュー/環境設定）かつ Alt バイパス中でないこと
+    （要望2: Alt を押しながらのドラッグはすべての吸着を無視する）。判定を散らさず
+    全消費者がこの関数を通る。`getattr` ガード付きなのはテストの疑似 scene
+    （`snap_enabled` 属性だけを持つ）でも落ちないようにするため。
+    """
+    if not getattr(scene, "snap_enabled", False):
+        return False
+    return not getattr(scene, "snap_bypassed", False)
+
+
+def magnet_active(scene: object) -> bool:
+    """端点のアンカー磁石・コネクタの胴体ドロップ自動接続を今効かせてよいか。
+
+    磁石は従来 `snap_enabled` に従わない（OFF でもアンカーに吸着する）ので、
+    その挙動は変えず **Alt バイパス中だけ**止める。scene が None でも True
+    （従来どおり）。
+    """
+    return not getattr(scene, "snap_bypassed", False)
+
+
 def _candidate_lines_x(box: Box) -> tuple[float, float, float]:
     x, _y, w, _h = box
     return (x, x + w / 2.0, x + w)

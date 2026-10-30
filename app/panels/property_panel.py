@@ -30,13 +30,15 @@ object/multi/artboard の 3 モードが同じ関数を通る。
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -136,6 +138,13 @@ _GROUP_ARTBOARD_BG = "artboard_bg"
 _ARTBOARD_BG_NULL_LABEL = "なし"
 
 _TOGGLE_ICON_SIZE = 18
+# widget="stepper" の ▲▼ ボタン（縦 2 段で control_h に収まる大きさ）
+_STEPPER_BUTTON_W = 22
+# 塗りつぶしの三角（mdi6.triangle / triangle-down は em 箱の約 8 割を使う）。mdi6 の chevron は
+# 箱の約半分、menu-up/down は 32px 箱で 10x5 しか使わず 6x3px 程度にしか見えなかった
+# （R3-PANEL-1）。QToolButton はアイコンをボタン内へ縮めるので箱を大きくしても無駄で、
+# グリフ自体が箱を使い切る形を選ぶ。2 段で 16+16=32 に収まるよう箱は 11px。
+_STEPPER_ICON = 11
 
 
 def _pin_control_height(widget: QWidget) -> None:
@@ -199,6 +208,19 @@ def _binding_closure(document: Any, obj: BaseObject) -> set[int]:
     return reachable
 
 
+def _spin_bounds(spec: PropSpec, decimals: int) -> tuple[float, float]:
+    """spec の min/max を、スピンの表示桁で表せる範囲（内側）へ寄せる。
+
+    `QDoubleSpinBox` は桁数で表せない最小/最大を最近傍へ丸める（font_size の
+    0.01 は小数第 1 位で 0.0 になり、▼ 1 回で不正値 0.0 がモデルへ入った）。
+    最小は切り上げ・最大は切り捨てにして、スピンが spec の外へ出ないようにする。
+    """
+    scale = 10**decimals
+    lo = -_SPIN_RANGE if spec.minimum is None else math.ceil(spec.minimum * scale - 1e-9) / scale
+    hi = _SPIN_RANGE if spec.maximum is None else math.floor(spec.maximum * scale + 1e-9) / scale
+    return lo, hi
+
+
 class _MixedDoubleSpinBox(QDoubleSpinBox):
     """混在表示に対応した `QDoubleSpinBox`（multi モード・number 用）。
 
@@ -211,6 +233,11 @@ class _MixedDoubleSpinBox(QDoubleSpinBox):
     発生タイミングに依らず安定させる。
     """
 
+    # 混在中の ▲▼ / ↑↓ / ホイールは「各オブジェクトの現在値からの相対ステップ」
+    # （PowerPoint と同じ）。内部 value() は混在のとき意味を持たない（生成時の最小値の
+    # まま）ので、素の stepBy だと 2 回目以降に全員がその隠れた値へそろってしまう。
+    stepped = Signal(int)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.mixed = False
@@ -220,9 +247,28 @@ class _MixedDoubleSpinBox(QDoubleSpinBox):
             return _MIXED_TEXT
         return super().textFromValue(value)
 
+    def stepEnabled(self) -> QAbstractSpinBox.StepEnabledFlag:  # noqa: N802 (Qt override)
+        # 混在中の内部 value() は意味を持たず最小値/最大値に張り付いている。素の
+        # stepEnabled はその隠れた値で ↓（または ↑）を無効にし、keyPressEvent /
+        # wheelEvent は stepEnabled を見てから stepBy を呼ぶので、上の相対ステップに
+        # 届かない（▼ ボタンは stepDown() 直呼びで通るため ↓ キーとだけ食い違った）。
+        # オブジェクトごとのクランプは on_stepped 側で行う。
+        if self.mixed:
+            flag = QAbstractSpinBox.StepEnabledFlag
+            return flag.StepUpEnabled | flag.StepDownEnabled
+        return super().stepEnabled()
+
+    def stepBy(self, steps: int) -> None:  # noqa: N802 (Qt override)
+        if self.mixed:
+            self.stepped.emit(steps)
+            return
+        super().stepBy(steps)
+
 
 class _MixedSpinBox(QSpinBox):
     """int 版の `_MixedDoubleSpinBox`（同上）。"""
+
+    stepped = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -232,6 +278,23 @@ class _MixedSpinBox(QSpinBox):
         if self.mixed:
             return _MIXED_TEXT
         return super().textFromValue(value)
+
+    def stepEnabled(self) -> QAbstractSpinBox.StepEnabledFlag:  # noqa: N802 (Qt override)
+        # 混在中の内部 value() は意味を持たず最小値/最大値に張り付いている。素の
+        # stepEnabled はその隠れた値で ↓（または ↑）を無効にし、keyPressEvent /
+        # wheelEvent は stepEnabled を見てから stepBy を呼ぶので、上の相対ステップに
+        # 届かない（▼ ボタンは stepDown() 直呼びで通るため ↓ キーとだけ食い違った）。
+        # オブジェクトごとのクランプは on_stepped 側で行う。
+        if self.mixed:
+            flag = QAbstractSpinBox.StepEnabledFlag
+            return flag.StepUpEnabled | flag.StepDownEnabled
+        return super().stepEnabled()
+
+    def stepBy(self, steps: int) -> None:  # noqa: N802 (Qt override)
+        if self.mixed:
+            self.stepped.emit(steps)
+            return
+        super().stepBy(steps)
 
 
 class PropertyPanel(QWidget):
@@ -301,6 +364,7 @@ class PropertyPanel(QWidget):
         # 前提が崩れたため、key → 実際の行/ウィジェットを明示的に記録する）。
         self._row_keys: dict[str, int] = {}
         self._field_widgets: dict[str, QWidget] = {}
+        self._stepper_buttons: dict[str, tuple[QToolButton, QToolButton]] = {}
         self._label_widgets: dict[str, QWidget] = {}
         self._key_group: dict[str, str] = {}
         self._ordered_keys: list[str] = []
@@ -454,7 +518,7 @@ class PropertyPanel(QWidget):
     @staticmethod
     def _make_toolbutton(icon_name: str, tooltip: str) -> QToolButton:
         button = QToolButton()
-        button.setIcon(icons.icon(icon_name))
+        button.setIcon(icons.icon(icon_name, color=current_theme().fg))
         button.setIconSize(QSize(_ALIGN_ICON_SIZE, _ALIGN_ICON_SIZE))
         button.setFixedSize(_ALIGN_BUTTON_SIZE, _ALIGN_BUTTON_SIZE)
         button.setToolTip(tooltip)
@@ -621,6 +685,7 @@ class PropertyPanel(QWidget):
             self._form.removeRow(0)
         self._row_keys = {}
         self._field_widgets = {}
+        self._stepper_buttons = {}
         self._label_widgets = {}
         self._key_group = {}
         self._ordered_keys = []
@@ -752,6 +817,64 @@ class PropertyPanel(QWidget):
     # object モード: フォーム構築（PROPERTIES 駆動）
     # ------------------------------------------------------------------
 
+    def _row_container(self, spec: PropSpec, widget: QWidget) -> QWidget:
+        """フォームの FieldRole に実際に置くウィジェットを返す。
+
+        `widget="stepper"` のときだけ「スピン + ▲▼」のコンテナに包む。
+        `field_widget_for` / ScrubLabel / 行高テストが前提にする登録側は
+        従来どおり spin のまま（コンテナはレイアウト専用）。
+        """
+        if spec.widget != "stepper" or not isinstance(widget, QDoubleSpinBox):
+            return widget
+        return self._wrap_stepper(spec, widget)
+
+    def _wrap_stepper(self, spec: PropSpec, spin: QDoubleSpinBox) -> QWidget:
+        """spin の右に縦 2 段の ▲▼ ボタンを並べる（行高は `control_h` に収める）。
+
+        QSS の ▲▼ は Fusion の描画が角括弧に化けるため幅 0 で隠してある
+        （qss.py）。QSS で戻さず、qtawesome のアイコンを持つ別ボタンにする。
+        ボタンは spin の値を `stepUp/stepDown` で変えるだけで、コミットは
+        spin 既存の `valueChanged` ハンドラ（mergeWith・箱の追従つき）を通る。
+        混在表示のスピンでも、キーボードの ↑↓ と同じ `stepBy` 経路になる。
+        """
+        control_h = current_theme().control_h
+        container = QWidget()
+        _pin_control_height(container)
+        hlayout = QHBoxLayout(container)
+        hlayout.setContentsMargins(0, 0, 0, 0)
+        hlayout.setSpacing(2)
+        hlayout.addWidget(spin, 1)
+        vlayout = QVBoxLayout()
+        vlayout.setContentsMargins(0, 0, 0, 0)
+        vlayout.setSpacing(0)
+        half = control_h // 2
+        buttons: list[QToolButton] = []
+        for icon_name, tip, slot in (
+            ("mdi6.triangle", "大きく", spin.stepUp),
+            ("mdi6.triangle-down", "小さく", spin.stepDown),
+        ):
+            button = QToolButton()
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setAutoRepeat(True)
+            button.setFixedSize(_STEPPER_BUTTON_W, half)
+            button.setIconSize(QSize(_STEPPER_ICON, _STEPPER_ICON))
+            button.setIcon(icons.icon(icon_name))
+            button.setObjectName("propertyStepperButton")
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _checked=False, slot=slot: slot())
+            vlayout.addWidget(button)
+            buttons.append(button)
+        hlayout.addLayout(vlayout)
+        self._stepper_buttons[spec.key] = (buttons[0], buttons[1])
+        return container
+
+    def stepper_buttons_for(self, key: str) -> tuple[QToolButton, QToolButton] | None:
+        """`widget="stepper"` 行の (▲, ▼) ボタン。該当行が無ければ None。"""
+        pair = self._stepper_buttons.get(key)
+        if pair is None or not all(shiboken6.isValid(b) for b in pair):
+            return None
+        return pair
+
     def _make_label_widget(self, spec: PropSpec, field_widget: QWidget) -> QWidget:
         """number/int/point 行のラベルは ScrubLabel にする。
 
@@ -794,7 +917,7 @@ class PropertyPanel(QWidget):
                     continue
                 widget = self._make_widget(obj, spec)
                 label_widget = self._make_label_widget(spec, widget)
-                row = self._add_row(spec.group, label_widget, widget)
+                row = self._add_row(spec.group, label_widget, self._row_container(spec, widget))
                 self._register_key(spec.key, row, widget, label_widget, spec.group)
                 i += 1
         finally:
@@ -829,8 +952,9 @@ class PropertyPanel(QWidget):
         install_wheel_guard(spin)
         spin.setKeyboardTracking(False)
         spin.setDecimals(spec.decimals if spec.decimals is not None else _NUMBER_DECIMALS)
-        spin.setMinimum(spec.minimum if spec.minimum is not None else -_SPIN_RANGE)
-        spin.setMaximum(spec.maximum if spec.maximum is not None else _SPIN_RANGE)
+        lo, hi = _spin_bounds(spec, spin.decimals())
+        spin.setMinimum(lo)
+        spin.setMaximum(hi)
         spin.setSingleStep(spec.step if spec.step is not None else 1.0)
         spin.blockSignals(True)
         spin.setValue(float(getattr(obj, spec.key)))
@@ -1372,7 +1496,7 @@ class PropertyPanel(QWidget):
                     continue
                 widget = self._make_multi_widget(objs, spec)
                 label_widget = QLabel(spec.label)
-                row = self._add_row(spec.group, label_widget, widget)
+                row = self._add_row(spec.group, label_widget, self._row_container(spec, widget))
                 self._register_key(spec.key, row, widget, label_widget, spec.group)
                 i += 1
         finally:
@@ -1559,8 +1683,9 @@ class PropertyPanel(QWidget):
         install_wheel_guard(spin)
         spin.setKeyboardTracking(False)
         spin.setDecimals(spec.decimals if spec.decimals is not None else _NUMBER_DECIMALS)
-        spin.setMinimum(spec.minimum if spec.minimum is not None else -_SPIN_RANGE)
-        spin.setMaximum(spec.maximum if spec.maximum is not None else _SPIN_RANGE)
+        lo, hi = _spin_bounds(spec, spin.decimals())
+        spin.setMinimum(lo)
+        spin.setMaximum(hi)
         spin.setSingleStep(spec.step if spec.step is not None else 1.0)
 
         def sync_widget(spin: _MixedDoubleSpinBox = spin) -> None:
@@ -1580,9 +1705,7 @@ class PropertyPanel(QWidget):
 
         sync_widget()
 
-        def on_changed(value: float, spin: QDoubleSpinBox = spin) -> None:
-            if self._rebuilding:
-                return
+        def commit(values_for: Callable[[BaseObject], float]) -> None:
             # 1確定 = 1エントリ（レビュー3巡目 finding #8）。以前は
             # `_push_macro`（beginMacro/endMacro）を毎ティック使っていたが、
             # `QUndoStack` はマクロ同士を絶対にマージしないため、矢印の連打が
@@ -1596,6 +1719,7 @@ class PropertyPanel(QWidget):
             # 以後のティックとマージできなくなる。
             entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
             for o in objs:
+                value = values_for(o)
                 new_values: dict[str, Any] = {spec.key: value}
                 if spec.key not in _GEOMETRY_KEYS:
                     follow = box_follow_geometry(o, {spec.key: value})
@@ -1615,6 +1739,30 @@ class PropertyPanel(QWidget):
                 )
             )
 
+        def on_changed(value: float) -> None:
+            if self._rebuilding:
+                return
+            commit(lambda _o: value)
+
+        def on_stepped(steps: int, spin: _MixedDoubleSpinBox = spin) -> None:
+            # 混在中の相対ステップ: 各オブジェクトの現在値 + steps*step を
+            # spec の範囲へ丸める（全員を 1 つの値へそろえない）。
+            if self._rebuilding:
+                return
+            d = spin.decimals()
+            commit(
+                lambda o: round(
+                    min(
+                        max(
+                            float(getattr(o, spec.key)) + steps * spin.singleStep(), spin.minimum()
+                        ),
+                        spin.maximum(),
+                    ),
+                    d,
+                )
+            )
+
+        spin.stepped.connect(on_stepped)
         spin.valueChanged.connect(on_changed)
         self._updaters.append(sync_widget)
         return spin
@@ -1645,15 +1793,13 @@ class PropertyPanel(QWidget):
 
         sync_widget()
 
-        def on_changed(value: int, spin: QSpinBox = spin) -> None:
-            if self._rebuilding:
-                return
+        def commit(values_for: Callable[[BaseObject], int]) -> None:
             # `_make_multi_number_widget` と同じ理由・同じ規則
             # （レビュー3巡目 finding #8。`kind=="int"` を使う PropSpec は現状
             # 無いため実質未到達だが、number 側と対称に保つ）。
             entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
             for o in objs:
-                new_values: dict[str, Any] = {spec.key: value}
+                new_values: dict[str, Any] = {spec.key: values_for(o)}
                 old_values = {k: getattr(o, k) for k in new_values}
                 entries.append((o, new_values, old_values))
             if all(new == old for _, new, old in entries):
@@ -1665,6 +1811,22 @@ class PropertyPanel(QWidget):
                 )
             )
 
+        def on_changed(value: int) -> None:
+            if self._rebuilding:
+                return
+            commit(lambda _o: value)
+
+        def on_stepped(steps: int, spin: _MixedSpinBox = spin) -> None:
+            if self._rebuilding:
+                return
+            commit(
+                lambda o: min(
+                    max(int(getattr(o, spec.key)) + steps * spin.singleStep(), spin.minimum()),
+                    spin.maximum(),
+                )
+            )
+
+        spin.stepped.connect(on_stepped)
         spin.valueChanged.connect(on_changed)
         self._updaters.append(sync_widget)
         return spin

@@ -48,7 +48,14 @@ from app.scene.anchor_snap import (
     scene_threshold,
 )
 from app.scene.hit import topmost_item_at
-from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, Box, snap_move, union_box
+from app.scene.snapping import (
+    ALIGN_SNAP_SCREEN_PX,
+    Box,
+    guides_active,
+    magnet_active,
+    snap_move,
+    union_box,
+)
 
 if TYPE_CHECKING:
     from app.scene.canvas_scene import CanvasScene
@@ -554,6 +561,27 @@ class ToolManager(QObject):
             self._left_press_active = True
         return handlers.press(event, scene_pos)
 
+    def abort_lost_left_press(self) -> None:
+        """左 release を取りこぼした押下状態を、モデル変更なしで破棄する（R4-ABORT-1）。
+
+        `CanvasView` が「押されているはずの左ボタンが実際は離れている」ことを検知したとき
+        に呼ぶ。選択ドラッグが arm されていなくても（空所のラバーバンド・ハンドル押下）
+        `_left_press_active` は立つので、`_select_move` 内の検知だけでは busy ゲートが
+        開かない。ここで選択ドラッグの破棄と押下フラグのクリアを一本化する。
+        """
+        if self._select_press_pos is not None:
+            self._abort_select_drag()
+        # 作図ツール（rect/line/arrow/connector/freehand/text/math）の下書きも破棄する。
+        # 残すと `is_interacting()` が True のまま busy ゲートが閉じ、プレビューが
+        # ボタン無しのカーソルに伸び続ける（R5-2）。何も作らない。curve の下書きは
+        # クリックで置くものでボタン保持を要しないので触らない。
+        self._cancel_preview()
+        self._cancel_freehand()
+        self._text_start = None
+        self._math_start = None
+        self._connector_source_obj = None
+        self._left_press_active = False
+
     def handle_mouse_move(self, event: Any, scene_pos: QPointF) -> bool:
         handlers = self._handlers.get(self._tool)
         if handlers is None:
@@ -825,6 +853,9 @@ class ToolManager(QObject):
         `BaseItem._maybe_snap_position` の単独判定に落ちて他メンバーと違う delta
         で独立にスナップしてしまう（剛体移動が崩れる）。
         """
+        # セッションは Alt（`snap_bypassed`）に関係なく `snap_enabled` だけで作る:
+        # 押下時に Alt が押されていても、ドラッグ中に離したら吸着へ戻れなければならない
+        # （毎 move の `guides_active` 判定が実際の ON/OFF を決める。要望2）。
         if not getattr(self.scene, "snap_enabled", False):
             return None
         ids = frozenset(t.id for t in targets)
@@ -886,6 +917,16 @@ class ToolManager(QObject):
         self._promote_ctrl_add_pending()
         if self._select_press_pos is None or not self._select_start:
             return False
+        # 左 release 取りこぼしの自己修復（R3-S1）: モーダルなメニュー等がポップアップ
+        # グラブを取ると押しっぱなしの左 release がビューへ届かず、`_select_press_pos` が
+        # 残る。この状態でボタン無しの hover move が来るたびに下の明示 setPos が走ると、
+        # オブジェクトが画面上でカーソルに付いて動き、モデルとずれたまま残る。
+        # 「押されているはずの左ボタンが実際は離れている」ことを検知してドラッグを
+        # モデル変更なしで破棄する（CanvasView のグリップと同じ作法）。
+        buttons_getter = getattr(event, "buttons", None)
+        if callable(buttons_getter) and not (buttons_getter() & Qt.MouseButton.LeftButton):
+            self._abort_select_drag()
+            return False
         dx = scene_pos.x() - self._select_press_pos.x()
         dy = scene_pos.y() - self._select_press_pos.y()
         if not self._select_dragging:
@@ -909,7 +950,7 @@ class ToolManager(QObject):
         snap_dx, snap_dy = dx, dy
         session = self._move_session
         if session is not None:
-            if getattr(self.scene, "snap_enabled", False):
+            if guides_active(self.scene):
                 union_start = session["union_box"]
                 threshold = scene_threshold(self.scene, ALIGN_SNAP_SCREEN_PX)
                 grid_size = self.scene.grid_size_or_none()
@@ -925,12 +966,22 @@ class ToolManager(QObject):
                 if callable(update_delta):
                     update_delta(session["delta"])
             else:
-                # ドラッグ中に吸着が OFF に切り替わった場合のフォールバック
-                # （通常は press 時点の状態で固定されるが、念のため raw に戻す）。
-                session["delta"] = None
+                # 吸着 OFF への切替、または Alt バイパス中: 生の差分をそのまま公開する。
+                # `None` にすると scene 側に前回の吸着後 delta が残り、box 系メンバーが
+                # 吸着位置に張り付いたままになる（Alt を押した瞬間に生の位置へ戻す要件）。
+                # release も `session["delta"]` を使うので、プレビューと確定が一致する。
+                session["delta"] = (dx, dy)
+                update_delta = getattr(self.scene, "update_move_session_delta", None)
+                if callable(update_delta):
+                    update_delta((dx, dy))
                 self._clear_snap_guides()
         document = self.scene.document
-        if not self._grab_is_movable:
+        # 掴んだ item が movable でもセッション（吸着判定済みの delta）があれば同じ再固定を
+        # 行う（要望2）: Alt の押下/解放だけでマウスが動かないとき、Qt の既定
+        # `mouseMoveEvent` は「現在位置 + 0」の `setPos` になり、同値の `setPos` は
+        # `itemChange` を呼ばないため、delta が変わっても item が前の位置に残る。
+        # セッション経由の位置はここと `_maybe_snap_position` で同じ値になる（冪等）。
+        if not self._grab_is_movable or session is not None:
             # round2 finding #1: 掴んだ item（line/arrow/connector）が
             # `ItemIsMovable=False` だと、Qt の既定 `mouseMoveEvent` は
             # box系メンバーを一切動かさない（掴んだ item 自身が movable の
@@ -1003,6 +1054,33 @@ class ToolManager(QObject):
             if live_kwargs:
                 set_live_points(**live_kwargs)
         return False
+
+    def _abort_select_drag(self) -> None:
+        """選択ツールのドラッグ状態をモデル変更なしで破棄し、ライブ表示をモデルへ戻す。"""
+        old_geoms = self._select_start
+        self._select_press_pos = None
+        self._select_start = {}
+        self._group_entry_candidate = None
+        self._ctrl_add_pending = None
+        self._move_session = None
+        self._select_dragging = False
+        self._grab_is_movable = True
+        self._clear_snap_guides()
+        end_session = getattr(self.scene, "end_move_session", None)
+        if callable(end_session):
+            end_session()
+        document = self.scene.document
+        for oid in old_geoms:
+            obj = document.object_by_id(oid)
+            item = self.scene.item_for(obj) if obj is not None else None
+            if item is None:
+                continue
+            for name in ("clear_live_points", "clear_live", "sync_from_model"):
+                fn = getattr(item, name, None)
+                if callable(fn):
+                    fn()
+        # busy ゲート（`is_interacting`）が開きっぱなしにならないよう押下フラグも降ろす。
+        self._left_press_active = False
 
     def _select_release(self, event: Any, scene_pos: QPointF) -> bool:
         start_pos = self._select_press_pos
@@ -1245,15 +1323,21 @@ class ToolManager(QObject):
             # 右クリック等では何もしない(仮プレビュー未生成のまま消費しない)。
             return False
         self._cancel_preview()
-        if self._tool in ("line", "arrow") and not _shift_pressed(event):
+        if (
+            self._tool in ("line", "arrow")
+            and not _shift_pressed(event)
+            and magnet_active(self.scene)
+        ):
             # 始点がアンカー候補の近くなら吸着する(P4/P5契約 (B) B-4)。Shift 押下中は
             # 吸着しない(B-3 と同じ規則: 45°制約と磁石を同時に効かせると
-            # どちらの規則にも従わない点になる)。
+            # どちらの規則にも従わない点になる)。Alt（`snap_bypassed`）中も吸着しない。
             snap = self._find_draw_anchor_snap(scene_pos)
             if snap is not None:
                 anchor_point, obj_id, anchor_name = snap
                 scene_pos = QPointF(anchor_point[0], anchor_point[1])
                 self._draw_p1_bind = (obj_id, anchor_name)
+        # 候補は Alt に関係なく `snap_enabled` だけで集める（Alt をドラッグ中に離して
+        # 吸着へ戻れるように。実際に吸着するかは `_snap_draw_corner` が毎回判定する）。
         if self._tool in ("rect", "ellipse") and getattr(self.scene, "snap_enabled", False):
             self._draw_snap_targets = self.scene.collect_snap_targets()
         else:
@@ -1307,7 +1391,7 @@ class ToolManager(QObject):
         """
         if self._tool not in ("rect", "ellipse"):
             return scene_pos
-        if not getattr(self.scene, "snap_enabled", False):
+        if not guides_active(self.scene):
             return scene_pos
         point_box: Box = (scene_pos.x(), scene_pos.y(), 0.0, 0.0)
         grid_size = self.scene.grid_size_or_none()
@@ -1366,7 +1450,7 @@ class ToolManager(QObject):
         Shift 押下中は磁石吸着を行わない（B-3 と同じ規則）ため、ヒントも消す
         （吸着しないのに候補ドットだけ出るとユーザーを誤誘導する）。
         """
-        if _shift_pressed(event):
+        if _shift_pressed(event) or not magnet_active(self.scene):
             if self._draw_anchor_hint is not None:
                 self._draw_anchor_hint.destroy()
                 self._draw_anchor_hint = None
@@ -1393,7 +1477,11 @@ class ToolManager(QObject):
         start = self._draw_start
         p1_bind = self._draw_p1_bind
         p2_bind: tuple[int, str] | None = None
-        if self._tool in ("line", "arrow") and not _shift_pressed(event):
+        if (
+            self._tool in ("line", "arrow")
+            and not _shift_pressed(event)
+            and magnet_active(self.scene)
+        ):
             p2_snap = self._find_draw_anchor_snap(scene_pos)
             if p2_snap is not None:
                 anchor_point, obj_id, anchor_name = p2_snap
@@ -1759,7 +1847,11 @@ class ToolManager(QObject):
             return False
         self._cancel_preview()
         self._draw_start = scene_pos
-        self._connector_source_obj = self._pick_connectable(scene_pos)
+        # Alt（`snap_bypassed`）中は「図形の胴体の上で始点/終点を置いたら接続」も止め、
+        # 固定端点のコネクタにする（要望2: すべての吸着/自動接続を無視）。
+        self._connector_source_obj = (
+            self._pick_connectable(scene_pos) if magnet_active(self.scene) else None
+        )
         pen = QPen(QColor("#3399ff"))
         pen.setStyle(Qt.PenStyle.DashLine)
         pen.setCosmetic(True)
@@ -1785,7 +1877,7 @@ class ToolManager(QObject):
         if start is None:
             return True
 
-        tgt_obj = self._pick_connectable(scene_pos)
+        tgt_obj = self._pick_connectable(scene_pos) if magnet_active(self.scene) else None
         if src_obj is not None and tgt_obj is not None and src_obj.id == tgt_obj.id:
             # source と target が同一オブジェクトなら生成しない。
             return True

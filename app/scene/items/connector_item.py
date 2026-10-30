@@ -7,11 +7,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainterPath, QPainterPathStroker, QTransform
+from PySide6.QtGui import QBrush, QColor, QPainterPath, QTransform
 from PySide6.QtWidgets import QGraphicsItem
 
 from app.commands.commands import SetPropertyCommand
@@ -41,8 +42,10 @@ from app.scene.anchor_snap import (
 from app.scene.handles import ConnectorHandleSet
 from app.scene.items.arrow_paint import paint_arrowhead
 from app.scene.items.base_item import BaseItem
+from app.scene.items.line_hit import hit_tolerance, line_hit_shape
 from app.scene.items.registry import register_item
 from app.scene.items.shape_item import pen_for
+from app.scene.snapping import magnet_active
 
 if TYPE_CHECKING:
     from app.model.document import Document
@@ -58,10 +61,17 @@ if TYPE_CHECKING:
 class ConnectorItem(BaseItem):
     """connector オブジェクトを描画するアイテム。pos=(0,0) 固定・移動不可。"""
 
+    #: 当たり判定の許容幅（シーン距離）。`boundingRect`/`shape` はこれだけを読む
+    #: （`refresh_hit_shape` が prepareGeometryChange の後で更新）。基底の初期化中にも
+    #: boundingRect が呼ばれ得るのでクラス既定値を持つ。
+    _hit_tol: float = 4.0
+
     def __init__(self, obj: BaseObject, document: Document | None = None) -> None:
         super().__init__(obj, document)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
         self.setPos(0.0, 0.0)
+        self._shape_cache: tuple[tuple[Any, ...], QPainterPath] | None = None
+        self._hit_tol = hit_tolerance(None)
         self._points: list[Point] = [tuple(obj.source_point), tuple(obj.target_point)]
         self._source_connection: BaseItem | None = None
         self._target_connection: BaseItem | None = None
@@ -390,7 +400,8 @@ class ConnectorItem(BaseItem):
         """
         if which not in ("source", "target"):
             raise ValueError(f"unknown which: {which!r}")
-        snap = self._find_snap(which, point)
+        # Alt（`snap_bypassed`）中は磁石吸着しない（`_snap_target` も None に戻る）。
+        snap = self._find_snap(which, point) if magnet_active(self.scene()) else None
         if snap is not None:
             anchor_point, obj_id, anchor_name = snap
             self.set_live_endpoint(which, anchor_point)
@@ -451,7 +462,9 @@ class ConnectorItem(BaseItem):
                 new_anchor = old_anchor
                 new_point = [float(drop[0]), float(drop[1])]
         else:
-            hit_item = self._hit_connectable_at(scene, drop)
+            # 「図形の胴体の上へドロップしたら nearest で自動接続」も Alt（`snap_bypassed`）中は
+            # 止める（ドロップは最後のプレビューと同じ Alt 状態で判定される）。
+            hit_item = self._hit_connectable_at(scene, drop) if magnet_active(scene) else None
             if hit_item is not None:
                 anchor_set = _anchor_set_for_item(hit_item)
                 other_point = self._points[-1] if which == "source" else self._points[0]
@@ -574,37 +587,93 @@ class ConnectorItem(BaseItem):
     def _has_arrowhead(self) -> bool:
         return arrow_visible(self.obj.arrow_end, self._arrow_size())
 
-    def boundingRect(self) -> QRectF:
+    def _ink_bounds(self, extra: float) -> QRectF:
         points = self._points
         if not points:
             return QRectF()
         xs = [p[0] for p in points]
         ys = [p[1] for p in points]
-        margin = stroke_margin(self.obj) + 1.0
+        # SquareCap の角は斜め線で stroke_width/2 * √2 まで外へ出る（shape が `pen_for` の
+        # 既定 cap に揃ったので boundingRect もそれを内包する）。
+        margin = stroke_margin(self.obj) * math.sqrt(2.0) + 1.0
         if self._has_arrowhead():
             margin += self._arrow_size()
+        margin += extra
         rect = QRectF(QPointF(min(xs), min(ys)), QPointF(max(xs), max(ys)))
         return rect.adjusted(-margin, -margin, margin, margin)
 
+    def ink_rect(self) -> QRectF:
+        """インク境界（許容幅を含まない。`LineItem.ink_rect` と同じ理由）。"""
+        return self._ink_bounds(0.0)
+
+    def boundingRect(self) -> QRectF:
+        # shape() は画面 px の許容幅だけインクの外へ広がる（ズームで変わる）。
+        # boundingRect は常に shape を内包する（`LineItem.boundingRect` と同じ理由）。
+        return self._ink_bounds(self._hit_tol)
+
     def shape(self) -> QPainterPath:
-        path = QPainterPath()
+        """当たり判定 = 実際に描かれるインク（折れ線＋終端の矢じり）± 画面 4px（要望3）。
+
+        規則と理由は `LineItem.shape` / `app/scene/items/line_hit.py` と同じ。
+        """
         points = self._points
-        if points:
-            path.moveTo(QPointF(*points[0]))
-            for pt in points[1:]:
-                path.lineTo(QPointF(*pt))
-        stroker = QPainterPathStroker()
-        width = max(float(self.obj.stroke_width), 8.0)
-        if self._has_arrowhead():
-            width += self._arrow_size()
-        stroker.setWidth(width)
-        return stroker.createStroke(path)
+        if len(points) < 2:
+            return QPainterPath()
+        tol = self._hit_tol
+        key = (
+            tuple(points),
+            float(self.obj.stroke_width),
+            self.obj.arrow_end,
+            self._arrow_size(),
+            tol,
+        )
+        cached = self._shape_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        path = line_hit_shape(
+            list(points),
+            float(self.obj.stroke_width),
+            "none",
+            self.obj.arrow_end,
+            self._arrow_size(),
+            tol,
+            miter=True,
+        )
+        self._shape_cache = (key, path)
+        return path
+
+    def refresh_hit_shape(self) -> None:
+        """ズーム変更後に呼ぶ。許容幅（画面 px）が変わるので BSP インデックスを更新する。
+
+        `boundingRect`/`shape` はビューを直接読まず `_hit_tol` だけを使う。矩形を変える
+        **前**に `prepareGeometryChange()` を呼ぶのが Qt の規約で、ビューの拡大率を毎回
+        読む実装だと `scale()` の時点で boundingRect が先に縮み、BSP が旧矩形の葉から
+        item を外し損ねてダングリングポインタが残る（削除後の問い合わせで segfault）。
+        """
+        self.prepareGeometryChange()
+        self._hit_tol = hit_tolerance(self.scene())
+        self._shape_cache = None
+
+    def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
+        if change == QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged:
+            # シーン入り/出で換算先のビューが変わる。通知してから値を更新する。
+            self.refresh_hit_shape()
+        return super().itemChange(change, value)
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:
         points = self._points
         if len(points) < 2:
             return
-        painter.setPen(pen_for(self.obj))
+        # 本体は 1 本の QPainterPath で描く（R3-SVG-1/2）。区間ごとの drawLine だと破線の
+        # 位相が角ごとに 0 から始まり直り、SVG（1 本の <path>）と食い違う。折れ角は直角
+        # 経路なので miter 系（区間ごとの SquareCap が角を四角く埋めていた従来の見た目と
+        # 同じ）。ただし素の MiterJoin は 180° の折り返し（矢じり分の短縮で最終区間が
+        # 反転する）でも上限で切ったスパイクを描き、矢じりの先端を突き抜ける。
+        # SvgMiterJoin は上限超過で bevel に戻す（SVG `stroke-linejoin="miter"`・PDF と
+        # 同じ。R4-CONN-1）。当たり判定（`line_hit_shape(miter=True)`）も同じ join。
+        body_pen = pen_for(self.obj)
+        body_pen.setJoinStyle(Qt.PenJoinStyle.SvgMiterJoin)
+        painter.setPen(body_pen)
         painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
 
         direction = endpoint_direction(points)
@@ -617,8 +686,11 @@ class ConnectorItem(BaseItem):
             if shorten:
                 draw_points[-1] = QPointF(tip.x() - dx * shorten, tip.y() - dy * shorten)
 
-        for i in range(len(draw_points) - 1):
-            painter.drawLine(draw_points[i], draw_points[i + 1])
+        body = QPainterPath()
+        body.moveTo(draw_points[0])
+        for q in draw_points[1:]:
+            body.lineTo(q)
+        painter.drawPath(body)
 
         if self._has_arrowhead():
             color = QColor(self.obj.stroke) if self.obj.stroke else QColor(0, 0, 0)

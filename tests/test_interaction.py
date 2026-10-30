@@ -136,8 +136,9 @@ def test_handle_drag_does_not_arm_move(rect_env: dict[str, Any]) -> None:
     item.setSelected(True)
     app.processEvents()
 
-    handles = [c for c in item.childItems() if getattr(c, "obj", None) is None]
-    assert len(handles) > 0, "選択時にハンドル子アイテムが生成される"
+    # ハンドルは所有者の子ではなく最前面レイヤーのトップレベル item（要望3）。
+    handles = [c for c in scene.items() if getattr(c, "owner_item", None) is item]
+    assert len(handles) > 0, "選択時にハンドルアイテムが生成される"
 
     h = handles[0]
     hpos = h.mapToScene(h.boundingRect().center())
@@ -152,7 +153,7 @@ def test_handle_drag_does_not_arm_move(rect_env: dict[str, Any]) -> None:
 
     scene.clearSelection()
     app.processEvents()
-    remaining = [c for c in item.childItems() if getattr(c, "obj", None) is None]
+    remaining = [c for c in scene.items() if getattr(c, "owner_item", None) is item]
     assert len(remaining) == 0, "非選択でハンドルが破棄される"
 
 

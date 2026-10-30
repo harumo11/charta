@@ -10,6 +10,7 @@ import math
 import sys
 import warnings
 from collections.abc import Sequence
+from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QUndoStack
@@ -21,6 +22,7 @@ from app.model.objects import BaseObject, binding_slots
 from app.scene.anchor_snap import logical_box_for_item
 from app.scene.items import create_item
 from app.scene.items.base_item import BaseItem
+from app.scene.snapping import guides_active, magnet_active
 
 Box = tuple[float, float, float, float]  # (x, y, w, h)
 Guide = tuple[str, float]  # ("v", x) 縦ガイド / ("h", y) 横ガイド
@@ -104,6 +106,12 @@ class CanvasScene(QGraphicsScene):
 
         # スナップ（ビュー状態。既定 on）。
         self.snap_enabled: bool = True
+        # Alt 押下中のドラッグでは一時的にすべての吸着を止める（要望2）。ビュー状態で
+        # 非シリアライズ。`CanvasView` がマウス/キーイベントの先頭で更新する（`itemChange`
+        # 内の吸着はイベントの修飾キーを見られないため scene の状態にしておく）。
+        self.snap_bypassed: bool = False
+        # 進行中のハンドルドラッグの持ち主（`_HandleItem` が press/release で出し入れする）。
+        self.active_handle_owner: Any = None
         self.snap_guides: list[Guide] = []
 
         # 選択移動セッション（吸着契約 §G-4）。`ToolManager._select_press` が
@@ -364,6 +372,9 @@ class CanvasScene(QGraphicsScene):
             destroy_bindings = getattr(item, "destroy_bindings", None)
             if callable(destroy_bindings):
                 destroy_bindings()
+            # ハンドルは所有者の子ではなくトップレベル item（最前面レイヤー）なので、
+            # 所有者を外す前に明示的に破棄する（孤児ハンドルを残さない）。
+            item._hide_handles()
             self.removeItem(item)
         self._items.clear()
 
@@ -559,6 +570,35 @@ class CanvasScene(QGraphicsScene):
     # ------------------------------------------------------------------
     def set_snap_enabled(self, enabled: bool) -> None:
         self.snap_enabled = enabled
+
+    def set_snap_bypassed(self, bypassed: bool) -> None:
+        """Alt による吸着の一時無効化を切り替える。ON にした瞬間に残ったガイド線を消す。"""
+        self.snap_bypassed = bypassed
+        if bypassed and self.snap_guides:
+            self.set_snap_guides([])
+
+    def cancel_handle_drag(self) -> None:
+        """進行中のハンドルドラッグ（リサイズ・端点）をモデル変更なしで破棄する。
+
+        左 release の取りこぼし自己修復用（R4-ABORT-2）。`_HandleItem.mouseMoveEvent` は
+        グラブを失うと届かなくなるので、ライブ表示を戻せるのはビュー側の検知だけ。
+        """
+        owner = self.active_handle_owner
+        self.active_handle_owner = None
+        cancel = getattr(owner, "cancel_drag", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except RuntimeError:
+                pass  # 持ち主の item が既に破棄済み（ドラッグ中の削除等）。戻す対象が無い
+
+    def guides_active(self) -> bool:
+        """ガイド/グリッド吸着を今効かせてよいか（`snapping.guides_active` の委譲）。"""
+        return guides_active(self)
+
+    def magnet_active(self) -> bool:
+        """端点磁石・胴体ドロップ接続を今効かせてよいか（`snapping.magnet_active` の委譲）。"""
+        return magnet_active(self)
 
     def set_snap_guides(self, guides: list[Guide]) -> None:
         """吸着中のガイド一覧を設定し、前景を再描画する。"""
@@ -885,6 +925,7 @@ class CanvasScene(QGraphicsScene):
             destroy_bindings = getattr(item, "destroy_bindings", None)
             if callable(destroy_bindings):
                 destroy_bindings()
+            item._hide_handles()  # ハンドルは最前面レイヤーのトップレベル item（孤児化を防ぐ）
             self.removeItem(item)
         self.rebind_connectors()
 
@@ -908,6 +949,7 @@ class CanvasScene(QGraphicsScene):
         # グループ id を残さない。グループ内個別編集契約 §F-1）。
         self.set_entered_group(None)
         for item in list(self._items.values()):
+            item._hide_handles()  # ハンドルは最前面レイヤーのトップレベル item（孤児化を防ぐ）
             self.removeItem(item)
         self._items.clear()
         self.setSceneRect(

@@ -247,6 +247,14 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   属性自体は省略する）。`QPen.setWidthF(0)` は画面では cosmetic 1px のヘアラインを描くが SVG は
   `stroke-width="0.000"` で線を消してしまう不一致があったため、画面/SVG 双方の判定を
   `app/graphics/strokes.is_stroked` に一本化してある。
+- **line/arrow/connector の線端・角は画面が真実**（2026-10-30）。line/arrow は `pen_for` の Qt 既定
+  （SquareCap / BevelJoin）に合わせて SVG も `stroke-linecap="square" stroke-linejoin="bevel"`
+  （`svg_exporter._LINE_CAP_JOIN`。open 矢じりの V 字を含む）。connector 本体は画面が 1 本の
+  `QPainterPath` を **`SvgMiterJoin`** で描き（区間ごとの `drawLine` は破線の位相が角で途切れて SVG と
+  ずれる。`MiterJoin` は 180° の折り返しでスパイクが矢じりを突き抜ける）、SVG は
+  `stroke-linejoin="miter"`。open 矢じり（V 字）は破線の線に付いても画面・SVG とも実線。
+  freehand/curve は両方 round。旧実装は line/arrow が round で画面と食い違っていた
+  （`tests/test_svg_line_cap_parity.py` が固定）。
 
 > 注釈（批判的観点・トレードオフ）: テキストのアウトライン化は「他環境・入稿で確実に再現」できる反面、出力後にテキスト編集できず SVG が重くなり、**投稿規定（Nature: "no outlining permitted"）に抵触する**。このため既定は OFF（編集可能なテキスト）とし、フォント埋め込みを受け付けない入稿先向けに ON を選べるようにする（2026-08-02 反転）。
 
@@ -270,6 +278,25 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   なる（`_draw_release` では `_cancel_preview()` が `_draw_start` を None にする前に適用すること）。
   射影（内積）で実装する: 成分を 0 に丸める素朴な実装だと 45° でマウスから線が離れて見える。
   rect/ellipse の Shift（正方形/正円）は割り当てていない（同じ修飾キーに 2 つの意味を持たせない）。
+  **Alt はドラッグ中の吸着をすべて無視**（§9.1b）。
+- **選択ハンドルは最前面のトップレベル item**（2026-10-30 要望3）。リサイズ/回転/端点ハンドル・
+  アンカードット・曲線ノード・crop 枠のハンドル（`_HandleItem`）は所有者の**子ではなく**、
+  `HANDLE_LAYER_Z`（1e6。端点ハンドルは +1 でアンカードットより手前）のトップレベル item。
+  子の z は兄弟の間でしか効かないため、以前は所有者より上に重なった別オブジェクトの下にハンドルが
+  隠れ、見えているのに押せなかった（2 本の矢印の結合部で下の矢印の端点が掴めない、矩形の br ハンドルが
+  隣の矩形に取られる）。所有者は `parentItem()` ではなく **`_HandleItem.owner_item`** で引く
+  （右クリックの持ち主解決 `MainWindow._topmost_object_at`・編集モードの外側クリック判定
+  `CanvasView._belongs_to`）。位置は `place(local)` が `owner.mapToScene(local)` で決め、追従と後始末は
+  `BaseItem.itemChange`（位置/回転/変形/表示/シーン）→ `_sync_handle_layer()` と `CanvasScene` の
+  明示破棄が担う（ズーム時の `refresh_handles` も `_sync_handle_layer` を通り crop 枠・曲線ノードも
+  置き直す）。ハンドルは常に不透明（子のときは親の不透明度を継承していた）。crop 枠は回転を持たない
+  ので `BoxHandleSet(rotatable=False)` で回転ハンドルを作らない。
+- **左 release の取りこぼし**（モーダルメニューがグラブを奪う等）は `CanvasView.mouseMoveEvent` が
+  「`_left_down` なのに buttons に Left が無い」ことで検知し、`ToolManager.abort_lost_left_press()`
+  （選択ドラッグ破棄＋押下フラグ解除。エージェントの busy ゲートを開く）と
+  `CanvasScene.cancel_handle_drag()`（`_HandleItem` が press で登録した `active_handle_owner` の
+  `cancel_drag()` がライブ寸法/端点をモデルへ戻す。undo なし）を呼ぶ。新しいドラッグ種別を足すときは
+  cancel 経路も用意すること。
   修飾キーの読み取りは `_event_modifiers` の getattr ガード経由（テストの疑似イベントは
   `modifiers()` を持たない）。
 - **当たり判定（2026-08-21 項目11）**: `RectEllipseItem.shape()` は**塗りの有無で分岐**する——
@@ -286,6 +313,16 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
     `logical_box_for_item`）。「選択は辺のみ・接続は箱全体」と役割で分ける——さもないと
     塗りなし矩形の中央からコネクタを引き始められなくなる。ただし line/arrow は箱にすると
     退化する（水平線の AABB は高さ 0、斜め線は外接矩形が広大）ので `shape()` 判定のまま。
+  - **line/arrow/connector の `shape()` は実際のインク＋画面 4px**（2026-10-30 要望3。ユーザー決定で
+    画面 px）。インク＝矢じりの下で縮めた軸（SquareCap。connector は `SvgMiterJoin`）∪ 矢じりの形
+    （`app/graphics/arrows.py` の幾何＝`paint_arrowhead` と同じ）。`app/scene/items/line_hit.py`
+    （`LINE_HIT_TOLERANCE_SCREEN_PX`）。旧来の「`max(stroke_width, 8)+arrow_size` の帯を全長に掛け、
+    SquareCap で両端の先へ 10px はみ出す」方式は結合部で一方の矢印だけが触れる原因だったので廃止。
+    許容幅はズームで変わるので item が `_hit_tol` を持ち、**`boundingRect`/`shape` はビューを直接
+    読まない**——`refresh_hit_shape()` が `prepareGeometryChange()` → `_hit_tol` 更新の順で変える
+    （ズームで先に矩形が縮むと BSP に古い参照が残り、削除後に segfault した）。`ink_rect()` は許容幅を
+    含まない（選択範囲コピーがズームで変わらない）。curve/freehand/rect/ellipse の帯は従来どおり
+    シーン px（`_MIN_HIT_WIDTH`）。
   - ラバーバンド選択（`IntersectsItemShape`）は**囲めば従来どおり選択できる**（帯に交差するため）。
     矩形の内部だけを通るマーキーでは選択されない。
   - **左クリック（選択ツール）と右クリック（コンテキストメニュー）の拾いは `app/scene/hit.py::
@@ -347,6 +384,20 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   吸着して他方を比から計算）。rect/ellipse のドラッグ作成の角も吸着（プレビューと確定が同じ関数）。
 - ガイド `("v", x)` / `("h", y)` は `drawForeground` に描くので書き出しに写らない。吸着 OFF
   （表示メニュー/環境設定）ですべて無効。
+- **Alt を押しながらのドラッグはすべての吸着を無視**（2026-10-30 要望2）。判定は
+  `CanvasScene.snap_bypassed`（`CanvasView` が press/move の先頭＝`super()`/tool_manager より前と、
+  Alt の key イベントで更新。`BaseItem._maybe_snap_position` は `itemChange` の中で走りイベントの
+  修飾キーを見られないため scene の状態にする）と、述語 `app/scene/snapping.py::guides_active`
+  （snap_enabled かつ非バイパス: ガイド・グリッド・リサイズ辺・作成角）/ `magnet_active`（非バイパス:
+  line/connector 端点の磁石・作図の始点終点・コネクタの胴体ドロップ自動接続）に一本化。
+  吸着 OFF でも磁石は止まらない従来の挙動は維持し、Alt だけが磁石も止める。**Alt で接着済み端点を
+  離すと接着が外れる**（仕様）。ドラッグ中の Alt 押下/解放は最後のマウス位置を合成 `MouseMove` で
+  再評価し（press 後に実際に動いてからのみ。押しただけのハンドルを Alt でドラッグ化しない）、
+  ホバー中は作図ヒントだけを更新する。release は release イベント自身の修飾キーでは結果を変えず、
+  見えていたプレビューを確定する。吸着候補（移動セッション・リサイズ・作図角）は Alt と無関係に
+  `snap_enabled` だけで集める（ドラッグ中に Alt を離して吸着へ戻れるように）。focusOut でバイパス解除。
+  GNOME のウィンドウ移動の修飾キーは Super（Alt ではない）、キャンバスは IME 無効なので fcitx5 の
+  左 Alt 切替（§9.9）とは衝突しない想定（実機確認はユーザー）。
 
 ### 9.2 プロパティパネル
 - 選択オブジェクトの型に応じてフィールドを動的生成。**数値直接入力**（x/y/幅/高さ/回転/線幅）を必須とする（ドラッグに加え厳密指定できることが研究図で重要）。
@@ -374,6 +425,17 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   `row_label`「書式」。qtawesome に off 版グリフが無いので、オフ=灰色／オン=アクセント色＋背景）。
   dataclass のフィールドではない合成キーを `PROPERTIES` に入れてはいけない
   （`schema.properties_for` がエージェントへ書き込み可能キーとして公開してしまう）。
+  `widget="stepper"`（kind=number。text と math の `font_size` だけ。2026-10-30 要望1）はスピンの右に
+  縦 2 段の ▲▼ `QToolButton`（`mdi6.triangle`/`triangle-down`。chevron 系は em 箱の半分しか使わず
+  見えない。objectName `propertyStepperButton` で padding 0）。QSS の `::up-button` は Fusion で
+  角括弧に化けるので戻さない。ボタンは `stepUp`/`stepDown` を呼ぶだけで、コミットはスピンの
+  `valueChanged`（mergeWith・箱の追従）を通る。`field_widget_for` は従来どおりスピン、ボタンは
+  `stepper_buttons_for(key)`。
+- **複数選択で値が混在のときのステップ**（▲▼・↑↓・PageUp/Down・ホイール）は各オブジェクトの
+  現在値を**相対的に**増減する（PowerPoint 式。`_MixedDoubleSpinBox.stepBy` が `stepped` を出し、
+  `stepEnabled` は混在中は上下とも有効）。以前は隠れた内部値 0 から増え、全員が同じ値にそろっていた。
+- スピンの最小/最大は `_spin_bounds` が表示精度（decimals）へ切り上げ/切り捨てる（`font_size` の
+  minimum 0.01 が小数 1 桁で 0.0 に丸まり、▼ で不正値 0 を書けていた）。
 - **ホイール**: パネル内のコンボ/スピンは、フォーカスが無い間のホイールで値を変えない
   （`app/ui/widgets/wheel_guard.py`。パネルをスクロールしただけで値が変わり undo が積まれていた）。
 - **undo の粒度**: スピンのティック・スクラブは 1 ジェスチャ 1 undo に統合（mergeWith。

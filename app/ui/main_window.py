@@ -823,15 +823,19 @@ class MainWindow(QMainWindow):
         たまたま下にあったオブジェクトに削除等のメニュー操作が効く）。
         `button=None` は `NoButton` の装飾専用 item（`HighlightItem` 等）だけを
         除外し、ハンドルはヒット候補に残る（`_accepts_button` 参照）ため、
-        ハンドルへの右クリックは従来どおり `parentItem()` 経由でオーナーへ
-        解決される。
+        ハンドルへの右クリックは `owner_item`（ハンドルは親子ではなくトップレベルの
+        最前面レイヤー item。要望3・2026-10-30）経由でオーナーへ解決される。
         """
         item = topmost_item_at(self.scene, scene_pos, button=None)
         while item is not None:
             obj = getattr(item, "obj", None)
             if obj is not None:
                 return obj
-            item = item.parentItem()
+            # ハンドルはトップレベル item（最前面レイヤー）で親を持たないので、親ではなく
+            # 明示属性 `owner_item`（ハンドルの所有者 item。曲線ノード/crop のように
+            # 所有者がオーバーレイなら、さらにその親を辿る）で持ち主へ戻る。
+            owner_item = getattr(item, "owner_item", None)
+            item = owner_item if owner_item is not None else item.parentItem()
         return None
 
     def _build_canvas_context_menu(self) -> QMenu:

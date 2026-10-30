@@ -269,6 +269,11 @@ ColorSwatchButton::menu-indicator {{
        （上の注記参照）。ここは保険の下限。border 1px×2 + padding 3px×2 = 8px。 */
     min-height: {t.control_h - 8}px;
 }}
+/* 文字サイズの ▲▼（`propertyStepperButton`）。全体の QToolButton は padding 4px で、
+   22x16 のボタンだとアイコン（14px）が約 8px に潰され山形が 4x3px しか見えない。 */
+#propertyPanelForm #propertyStepperButton {{
+    padding: 0px;
+}}
 #propertyPanelForm QPushButton {{
     /* 色スウォッチ（`ColorSwatchButton`）。既定の QPushButton は padding
        5px 14px で他コントロールより1行分高くなるため、ここだけ padding を

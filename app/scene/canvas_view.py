@@ -15,6 +15,8 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QFocusEvent,
+    QGuiApplication,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -22,7 +24,7 @@ from PySide6.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QApplication, QGraphicsView, QWidget
+from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsView, QWidget
 
 from app.commands.commands import SetArtboardCommand
 from app.model.document import ARTBOARD_PX_MAX, artboard_with_pixel_size
@@ -34,6 +36,22 @@ from app.ui.theme.tokens import Theme, current_theme
 
 if TYPE_CHECKING:
     from app.tools.tool_manager import ToolManager
+
+
+def _belongs_to(hit: QGraphicsItem | None, item: QGraphicsItem) -> bool:
+    """`hit` が `item` 自身・その子孫・その編集用ハンドルのいずれかか。
+
+    編集モード（テキスト/crop/マスク/ノード）の「外側クリックで確定」の判定用。
+    ハンドル（crop 枠・曲線ノード）は最前面レイヤーのトップレベル item で `item` の
+    子孫ではなくなったため（要望3）、`owner_item` を辿って持ち主へ戻してから判定する
+    （さもないとハンドルを掴んだ押下が「外側クリック」として編集を確定してしまう）。
+    """
+    if hit is None:
+        return False
+    owner = getattr(hit, "owner_item", None)
+    if owner is not None:
+        hit = owner
+    return hit is item or item.isAncestorOf(hit)
 
 
 class CanvasView(QGraphicsView):
@@ -84,6 +102,19 @@ class CanvasView(QGraphicsView):
         # 手ぶれで寸法が押下位置へ飛んでしまう）。
         self._grip_grab_offset: tuple[float, float] | None = None
         self._grip_hover: bool = False
+
+        # Alt 押下中は吸着をすべて無視する（要望2）。`_last_mouse_pos` は最後に見た
+        # マウスの viewport 座標、`_left_down` は左ボタン押下中か。Alt の keyPress/
+        # keyRelease だけが来てマウスが動かないときに、最後の move を新しい修飾キーで
+        # 合成し直してプレビューを即座に切り替えるために持つ。
+        self._last_mouse_pos: QPointF | None = None
+        self._left_down: bool = False
+        # 左ボタンを押してから実際にマウスが動いたか。動いていないのに Alt の再評価で偽の
+        # move を送ると、しきい値の無いハンドルドラッグ（リサイズ/回転/端点）が押下点との
+        # ずれ分だけ形を変えてしまう（クリックしただけで undo が積まれ、接着が外れる）。
+        self._press_pos: QPointF | None = None
+        self._moved_since_press: bool = False
+        self._synthesizing_move: bool = False
 
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
@@ -282,7 +313,9 @@ class CanvasView(QGraphicsView):
         作る既定形）では br ハンドルが紙の角ちょうどに来るため、譲らないと
         「取り込んだ画像を右下ハンドルで縮める」という基本操作が効かなくなる。
         `_HandleItem` は private のため import せず、`role` 属性の有無で
-        ダックタイピングする（`role` を持つのはハンドルだけ）。
+        ダックタイピングする（`role` を持つのはハンドルだけ）。ハンドルは最前面
+        レイヤーのトップレベル item（要望3）なので `itemAt` が必ずそれを返す
+        （以前は上に重なる別オブジェクトの下に隠れ得た）。
         """
         if event.button() != Qt.MouseButton.LeftButton:
             return False
@@ -513,6 +546,11 @@ class CanvasView(QGraphicsView):
             self._grip_hover = False
             self.unsetCursor()
             self.viewport().update()
+        # 古い位置のまま Alt のホバー再評価が走らないよう、ボタンを押していなければ
+        # 最後のマウス位置を捨てる（`_reevaluate_drag_for_alt` のビュー内ガードは
+        # この値がビュー内の最後の位置を指し続けると効かない）。次の実 move で入り直す。
+        if not self._left_down:
+            self._last_mouse_pos = None
         super().leaveEvent(event)
 
     # -- ShortcutOverride ガード ----------------------------------------------
@@ -623,6 +661,12 @@ class CanvasView(QGraphicsView):
             refresh = getattr(item, "refresh_handles", None)
             if callable(refresh):
                 refresh()
+        # line/arrow/connector の当たり判定の許容幅は画面 px なので、ズームでシーン距離の
+        # shape が変わる。BSP インデックスを更新させる（選択の有無に依らず全件）。
+        for item in scene.items():
+            refresh_hit = getattr(item, "refresh_hit_shape", None)
+            if callable(refresh_hit):
+                refresh_hit()
 
     def fit_to_artboard(self) -> None:
         """アートボード全体が収まるようにフィットさせる。
@@ -678,7 +722,87 @@ class CanvasView(QGraphicsView):
     def _end_temp_pan(self) -> None:
         self.setDragMode(self._pre_pan_drag_mode)
 
+    # -- Alt による吸着の一時無効化（要望2） ----------------------------------
+
+    def _sync_snap_bypass(self, modifiers: Qt.KeyboardModifier) -> None:
+        """`modifiers` の Alt 状態を scene へ流す。
+
+        `BaseItem._maybe_snap_position` は `itemChange` の中で走りイベントの修飾キーを
+        見られないため、**`super()` / tool_manager へ配送する前**に scene の状態にして
+        おく（同じイベント内の吸着判定がこれを読む。`snapping.guides_active`/
+        `magnet_active`）。
+        """
+        scene = self.scene()
+        setter = getattr(scene, "set_snap_bypassed", None)
+        if callable(setter):
+            setter(bool(modifiers & Qt.KeyboardModifier.AltModifier))
+
+    def _reevaluate_drag_for_alt(self, modifiers: Qt.KeyboardModifier) -> None:
+        """ドラッグ中に Alt が押された/離されたとき、マウスを動かさなくてもプレビューを
+        切り替える。
+
+        最後のマウス位置を新しい修飾キーで `MouseMove` として合成し `mouseMoveEvent` へ
+        通す。ToolManager・Qt の本体ドラッグ・ハンドルドラッグが同じ経路で再評価される
+        ので、Alt の入口が 1 つで済む。release はこの時点の見た目をそのまま確定する。
+        """
+        if self._last_mouse_pos is None:
+            return
+        pos = self._last_mouse_pos
+        if self._left_down:
+            if not self._moved_since_press:
+                return
+            buttons = Qt.MouseButton.LeftButton
+        else:
+            # ボタンを押していないホバー中も再評価する（line/arrow 作図前のアンカー
+            # ヒントは `magnet_active` を読むので、Alt の押下/解放で出し入れしないと
+            # 「ヒントが出ていないのに接着する／出ているのに接着しない」になる）。
+            # ビューの外に出たあとの古い位置では送らない。
+            if not self.viewport().rect().contains(pos.toPoint()):
+                return
+            buttons = Qt.MouseButton.NoButton
+        fake = QMouseEvent(
+            QEvent.Type.MouseMove,
+            pos,
+            self.viewport().mapToGlobal(pos.toPoint()).toPointF(),
+            Qt.MouseButton.NoButton,
+            buttons,
+            modifiers,
+        )
+        self._synthesizing_move = True
+        try:
+            self.mouseMoveEvent(fake)
+        finally:
+            self._synthesizing_move = False
+
+    def _handle_alt_key(self, event: QKeyEvent, pressed: bool) -> None:
+        """Alt の押下/解放を吸着バイパスへ反映する。キーは消費しない（他の処理へ流す）。
+
+        Alt キーのイベントの `modifiers()` は環境により Alt 自身を含む/含まないが
+        揺れるため、押下→Alt あり・解放→Alt なしをキー自身から決める（Shift など他の
+        修飾キーはイベントの値を使う）。
+        """
+        if event.key() != Qt.Key.Key_Alt or event.isAutoRepeat():
+            return
+        mods = event.modifiers()
+        if pressed:
+            mods |= Qt.KeyboardModifier.AltModifier
+        else:
+            mods &= ~Qt.KeyboardModifier.AltModifier
+        self._sync_snap_bypass(mods)
+        self._reevaluate_drag_for_alt(mods)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        """フォーカスを失うと Alt の keyRelease が届かないので、バイパスを解除する。"""
+        self._sync_snap_bypass(Qt.KeyboardModifier.NoModifier)
+        # バイパスだけ戻してプレビューを再評価しないと、release が最後に見えていた
+        # プレビューと違う結果（吸着/接着）を確定する。Alt 以外の修飾キーは保つ。
+        if self._left_down and self._moved_since_press:
+            others = QGuiApplication.keyboardModifiers() & ~Qt.KeyboardModifier.AltModifier
+            self._reevaluate_drag_for_alt(others)
+        super().focusOutEvent(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        self._handle_alt_key(event, pressed=True)
         if self._handle_text_edit_key(event):
             return
         if self._handle_mask_key(event):
@@ -716,6 +840,7 @@ class CanvasView(QGraphicsView):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        self._handle_alt_key(event, pressed=False)
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             if self._space_panning:
                 self._space_panning = False
@@ -772,7 +897,7 @@ class CanvasView(QGraphicsView):
             return False
         scene_pos = self.mapToScene(event.position().toPoint())
         hit = self.scene().itemAt(scene_pos, self.transform())
-        if hit is not None and (hit is text_item or text_item.isAncestorOf(hit)):
+        if _belongs_to(hit, text_item):
             return False
         text_item.commit_text_edit()
         event.accept()
@@ -812,7 +937,7 @@ class CanvasView(QGraphicsView):
             return False
         scene_pos = self.mapToScene(event.position().toPoint())
         hit = self.scene().itemAt(scene_pos, self.transform())
-        if hit is not None and (hit is crop_item or crop_item.isAncestorOf(hit)):
+        if _belongs_to(hit, crop_item):
             return False
         crop_item.commit_crop()
         event.accept()
@@ -855,7 +980,7 @@ class CanvasView(QGraphicsView):
         image_item = session.image_item
         scene_pos = self.mapToScene(event.position().toPoint())
         hit = self.scene().itemAt(scene_pos, self.transform())
-        if hit is not None and (hit is image_item or image_item.isAncestorOf(hit)):
+        if _belongs_to(hit, image_item):
             return False
         session.commit()
         event.accept()
@@ -897,7 +1022,7 @@ class CanvasView(QGraphicsView):
             return False
         scene_pos = self.mapToScene(event.position().toPoint())
         hit = self.scene().itemAt(scene_pos, self.transform())
-        if hit is not None and (hit is node_item or node_item.isAncestorOf(hit)):
+        if _belongs_to(hit, node_item):
             return False
         node_item.commit_node_edit()
         event.accept()
@@ -1118,6 +1243,12 @@ class CanvasView(QGraphicsView):
     # -- マウス: tool_manager への委譲 ---------------------------------------
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._sync_snap_bypass(event.modifiers())
+        self._last_mouse_pos = event.position()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._left_down = True
+            self._press_pos = event.position()
+            self._moved_since_press = False
         if event.button() == Qt.MouseButton.MiddleButton:
             self._middle_panning = True
             self._begin_temp_pan()
@@ -1176,6 +1307,31 @@ class CanvasView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._sync_snap_bypass(event.modifiers())
+        self._last_mouse_pos = event.position()
+        if (
+            self._left_down
+            and not self._synthesizing_move
+            and not (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            # 左 release 取りこぼしの自己修復（R3-S1）: 押下中のはずが実際は離れている。
+            self._left_down = False
+            self._moved_since_press = False
+            # ToolManager の押下フラグ（busy ゲート）とハンドルドラッグのライブ表示も
+            # 同時に戻す。選択ドラッグ未 arm（ラバーバンド・ハンドル押下）でも残るため。
+            if self.tool_manager is not None:
+                self.tool_manager.abort_lost_left_press()
+            scene = self.scene()
+            cancel = getattr(scene, "cancel_handle_drag", None)
+            if callable(cancel):
+                cancel()
+        if (
+            self._left_down
+            and not self._synthesizing_move
+            and self._press_pos is not None
+            and event.position() != self._press_pos
+        ):
+            self._moved_since_press = True
         # ステータスバーの座標表示用（軽量な QLabel 更新のみが受け手のためスロットリングしない）。
         self.cursor_moved.emit(self.mapToScene(event.pos()))
 
@@ -1231,6 +1387,18 @@ class CanvasView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        # release は「最後に画面に見えていたプレビュー」と同じ吸着状態で確定する
+        # （§9.1: プレビューと確定は同じ結果）。release イベント自身の修飾キーでは
+        # 切り替えない——Alt の押下/解放は key イベントで既にプレビューへ反映済み。
+        # 配送後に初めて、次の操作に備えて現在の Alt 状態へ戻す。
+        try:
+            self._dispatch_mouse_release(event)
+        finally:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._left_down = False
+            self._sync_snap_bypass(event.modifiers())
+
+    def _dispatch_mouse_release(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.MiddleButton and self._middle_panning:
             fake = QMouseEvent(
                 QEvent.Type.MouseButtonRelease,

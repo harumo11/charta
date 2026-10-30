@@ -26,7 +26,9 @@ from app.scene.handles import EndpointHandleSet
 from app.scene.items.arrow_paint import paint_arrowhead
 from app.scene.items.base_item import BaseItem
 from app.scene.items.box_item import BoxItem
+from app.scene.items.line_hit import hit_tolerance, line_hit_shape
 from app.scene.items.registry import register_item
+from app.scene.snapping import magnet_active
 
 if TYPE_CHECKING:
     from app.model.document import Document
@@ -176,9 +178,16 @@ class LineItem(BaseItem):
     この種の循環が起き得ない）。
     """
 
+    #: 当たり判定の許容幅（シーン距離）。`boundingRect`/`shape` はこれだけを読む
+    #: （`refresh_hit_shape` が prepareGeometryChange の後で更新）。基底の初期化中にも
+    #: boundingRect が呼ばれ得るのでクラス既定値を持つ。
+    _hit_tol: float = 4.0
+
     def __init__(self, obj: BaseObject, document: Document | None = None) -> None:
         super().__init__(obj, document)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
+        self._shape_cache: tuple[tuple[Any, ...], QPainterPath] | None = None
+        self._hit_tol = hit_tolerance(None)
         self._p1: list[float] = list(obj.p1)
         self._p2: list[float] = list(obj.p2)
         self.setPos(0.0, 0.0)
@@ -233,14 +242,30 @@ class LineItem(BaseItem):
     def _has_arrowheads(self) -> bool:
         return self.obj.arrow_start != "none" or self.obj.arrow_end != "none"
 
-    def boundingRect(self) -> QRectF:
-        margin = stroke_margin(self.obj) + 1.0
+    def _ink_bounds(self, extra: float) -> QRectF:
+        # SquareCap の角は斜め線で stroke_width/2 * √2 まで外へ出る（shape が `pen_for` の
+        # 既定 cap に揃ったので boundingRect もそれを内包する）。
+        margin = stroke_margin(self.obj) * math.sqrt(2.0) + 1.0
         if self._has_arrowheads():
             margin += max(float(self.obj.arrow_size), 0.0)
+        margin += extra
         x1, y1 = self._p1
         x2, y2 = self._p2
         rect = QRectF(QPointF(min(x1, x2), min(y1, y2)), QPointF(max(x1, x2), max(y1, y2)))
         return rect.adjusted(-margin, -margin, margin, margin)
+
+    def ink_rect(self) -> QRectF:
+        """インク境界（当たり判定の許容幅を含まない。ズームに依らない）。
+
+        「選択範囲を画像としてコピー」の切り出しが表示ズームで変わらないように、
+        `boundingRect()`（shape 用の画面 px 許容幅を含む）とは分ける。
+        """
+        return self._ink_bounds(0.0)
+
+    def boundingRect(self) -> QRectF:
+        # shape() は画面 px の許容幅だけインクの外へ広がる（ズームで変わる）。
+        # boundingRect は常に shape を内包しないと Qt の BSP が縁のヒットを落とす。
+        return self._ink_bounds(self._hit_tol)
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:
         p1 = QPointF(*self._p1)
@@ -282,16 +307,54 @@ class LineItem(BaseItem):
                 )
 
     def shape(self) -> QPainterPath:
-        """当たり判定を線周辺に限定する（斜め線で bbox 全体が他要素のクリックを奪わないように）。"""
-        path = QPainterPath()
-        path.moveTo(QPointF(*self._p1))
-        path.lineTo(QPointF(*self._p2))
-        stroker = QPainterPathStroker()
-        width = max(float(self.obj.stroke_width), 8.0)
-        if self._has_arrowheads():
-            width += max(float(self.obj.arrow_size), 0.0)
-        stroker.setWidth(width)
-        return stroker.createStroke(path)
+        """当たり判定 = 実際に描かれるインク（軸＋矢じり）± 画面 4px（要望3）。
+
+        旧実装は幅 `max(stroke_width, 8) + arrow_size` の帯を全長に掛け、SquareCap で
+        両端の先へ約 10px はみ出していたため、2 本の矢印の結合部で一方が他方の
+        当たり判定に隠れた。規則と理由は `app/scene/items/line_hit.py` を参照。
+        許容幅は画面 px なのでズームで変わる（`refresh_hit_shape` を CanvasView が呼ぶ）。
+        """
+        tol = self._hit_tol
+        key = (
+            tuple(self._p1),
+            tuple(self._p2),
+            float(self.obj.stroke_width),
+            self.obj.arrow_start,
+            self.obj.arrow_end,
+            float(self.obj.arrow_size),
+            tol,
+        )
+        cached = self._shape_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        path = line_hit_shape(
+            [tuple(self._p1), tuple(self._p2)],
+            float(self.obj.stroke_width),
+            self.obj.arrow_start,
+            self.obj.arrow_end,
+            max(float(self.obj.arrow_size), 0.0),
+            tol,
+        )
+        self._shape_cache = (key, path)
+        return path
+
+    def refresh_hit_shape(self) -> None:
+        """ズーム変更後に呼ぶ。許容幅（画面 px）が変わるので BSP インデックスを更新する。
+
+        `boundingRect`/`shape` はビューを直接読まず `_hit_tol` だけを使う。矩形を変える
+        **前**に `prepareGeometryChange()` を呼ぶのが Qt の規約で、ビューの拡大率を毎回
+        読む実装だと `scale()` の時点で boundingRect が先に縮み、BSP が旧矩形の葉から
+        item を外し損ねてダングリングポインタが残る（削除後の問い合わせで segfault）。
+        """
+        self.prepareGeometryChange()
+        self._hit_tol = hit_tolerance(self.scene())
+        self._shape_cache = None
+
+    def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
+        if change == QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged:
+            # シーン入り/出で換算先のビューが変わる。通知してから値を更新する。
+            self.refresh_hit_shape()
+        return super().itemChange(change, value)
 
     def create_handles(self) -> EndpointHandleSet:
         return EndpointHandleSet(self)
@@ -389,14 +452,16 @@ class LineItem(BaseItem):
 
         `point` の近くに接着可能なアンカーがあれば、そこへライブ端点を吸着させ
         `_snap_target` に記録する（`commit_endpoint_drop` がこれを直接接着に使う）。
-        **Shift 押下中は吸着を行わない**（45°制約と磁石はどちらもマウス位置を
+        **Shift 押下中、または Alt バイパス中は吸着を行わない**（45°制約と磁石はどちらもマウス位置を
         書き換えるため、同時に効かせるとどちらの規則にも従わない点になる。制約を
         優先し、接着したいときは Shift を離す。P4/P5契約 (B) B-3）。
         """
         if which not in ("p1", "p2"):
             raise ValueError(f"unknown which: {which!r}")
         shift = modifiers is not None and bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
-        snap = None if shift else self._find_snap(which, point)
+        # Alt（`snap_bypassed`）中も吸着しない。`_snap_target` は None に戻り、ハンドルの
+        # 緑も消える（下の else / set_endpoint_snapped）ので、離すと接着は外れる。
+        snap = None if shift or not magnet_active(self.scene()) else self._find_snap(which, point)
         if snap is not None:
             anchor_point, obj_id, anchor_name = snap
             self.set_live_points(**{which: [anchor_point[0], anchor_point[1]]})
@@ -656,11 +721,13 @@ class LineItem(BaseItem):
             changed = self._recompute_points()
         finally:
             self._recomputing = False
+        # 端点が動かなくても（center 接着の矩形を回転した等）接着先の形は変わり、
+        # アンカードットの位置は動く。ハンドルは変化の有無に関わらず追従させる。
+        if self._handles is not None:
+            self._handles.update_positions()
         if not changed:
             return
         self.update()
-        if self._handles is not None:
-            self._handles.update_positions()
         self.geometryChanged.emit()
 
     def destroy_bindings(self) -> None:
