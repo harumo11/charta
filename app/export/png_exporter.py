@@ -127,8 +127,21 @@ def render_region_image(document: Document, region: QRectF, transparent: bool = 
     )
 
 
+def _set_physical_resolution(image: QImage, width_mm: float) -> None:
+    """`image` の幅が `width_mm` に相当する解像度を書き込む（PNG の pHYs になる）。
+
+    `target_dpi` ではなく実際の画素数から求める（px へ丸めた後の寸法と一致させる）。
+    dots-per-meter は pt 指定フォントの大きさ等の描画に影響しうるので、
+    必ずレンダリングが終わった画像に対して呼ぶこと。
+    """
+    dots_per_meter = round(image.width() / width_mm * 1000.0)
+    image.setDotsPerMeterX(dots_per_meter)
+    image.setDotsPerMeterY(dots_per_meter)
+
+
 def export_png(document: Document, path: str, transparent: bool = False) -> None:
     """document を高DPI PNG として書き出す。`transparent=True` で背景を透過にする。"""
     image = render_artboard_image(document, transparent=transparent)
+    _set_physical_resolution(image, document.artboard.physical.width_mm)
     if not image.save(path, "PNG"):
         raise OSError(f"PNG の書き出しに失敗しました: {path}")

@@ -2,8 +2,8 @@
 
 `app/ai/` は PySide6 に依存しない層（CLAUDE.md §13）。torch/transformers/PIL は
 すべて関数内での遅延 import とし、`import app.ai.sam3` 自体は sam 依存グループ
-（`uv sync --group sam`）未導入の環境でも成功する。numpy のみファイル先頭で import する
-（コア依存のため）。
+（`uv sync --group dev --group sam --group agent`）未導入の環境でも成功する。
+numpy のみファイル先頭で import する（コア依存のため）。
 
 推論の流れ:
 1. `get_engine().load()` でモデル・プロセッサをロード（重い・冪等）。
@@ -81,7 +81,7 @@ class Sam3Engine:
 
         失敗時は `Sam3Error` に包んで raise する:
         - torch/transformers 未導入（ImportError） →
-          「sam 依存グループが未導入です（uv sync --group sam）」
+          「sam 依存グループが未導入です（uv sync --group dev --group sam --group agent）」
         - Hugging Face の認証・アクセス承認エラー →
           「facebook/sam3 へのアクセス承認と hf auth login が必要です」
         - その他 → 元例外の文言を含める。
@@ -92,7 +92,9 @@ class Sam3Engine:
         try:
             from transformers import Sam3Model, Sam3Processor
         except ImportError as exc:
-            raise Sam3Error("sam 依存グループが未導入です（uv sync --group sam）") from exc
+            raise Sam3Error(
+                "sam 依存グループが未導入です（uv sync --group dev --group sam --group agent）"
+            ) from exc
 
         try:
             model = Sam3Model.from_pretrained(MODEL_ID, device_map="auto")

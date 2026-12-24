@@ -4,7 +4,7 @@ torch/transformers（sam 依存グループ）とネットワーク経由のモ�
 重量スクリプト。CI やヘッドレステストでは実行しない（`tests/test_sam3_inference.py` が
 `is_available()`/GPU 判定つきの任意実行を担う）。
 
-usage: uv run --group sam python scripts/smoke_sam3.py IMAGE [TEXT]
+usage: uv run --no-sync python scripts/smoke_sam3.py IMAGE [TEXT]
        [--box X1,Y1,X2,Y2[,LABEL]]... [--out DIR]
 """
 
@@ -58,7 +58,10 @@ def main() -> int:
     args = _build_arg_parser().parse_args()
 
     if not sam3.is_available():
-        print("エラー: sam 依存グループが未導入です（uv sync --group sam）", file=sys.stderr)
+        print(
+            "エラー: sam 依存グループが未導入です（uv sync --group dev --group sam --group agent）",
+            file=sys.stderr,
+        )
         return 1
     if not args.text and not args.boxes:
         print("エラー: TEXT か --box の少なくとも一方を指定してください。", file=sys.stderr)
