@@ -109,15 +109,21 @@ class ProjectIOController:
         directory = QFileDialog.getExistingDirectory(self._window, "名前を付けて保存")
         if not directory:
             return
-        document = self._scene.document
-        old_base = document.base_dir
         try:
-            # 一時基点（未保存時の取り込み先）や別プロジェクトからの保存では、
-            # 取り込み済み画像を assets/ ごと引き継ぐ。
-            if old_base is not None and os.path.abspath(old_base) != os.path.abspath(directory):
-                migrate_assets(old_base, directory)
-            save_document(document, directory)
+            self.save_to(directory)
         except Exception as exc:  # noqa: BLE001 - ユーザーへのエラー表示のため捕捉
             QMessageBox.critical(self._window, "保存に失敗しました", str(exc))
-            return
+
+    def save_to(self, directory: str) -> None:
+        """現在の文書を `directory` へ保存する（ダイアログなし。失敗は例外）。
+
+        「名前を付けて保存」とエージェントの `manage_project` が共有する唯一の実体。
+        """
+        document = self._scene.document
+        old_base = document.base_dir
+        # 一時基点（未保存時の取り込み先）や別プロジェクトからの保存では、
+        # 取り込み済み画像を assets/ ごと引き継ぐ。
+        if old_base is not None and os.path.abspath(old_base) != os.path.abspath(directory):
+            migrate_assets(old_base, directory)
+        save_document(document, directory)
         self.project_dir = directory

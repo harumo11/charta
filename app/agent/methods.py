@@ -370,7 +370,16 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         summary=(
             "人間の選択状態を明示的に変更する（生成系は既定でこれを呼ばない）。"
             "ids がグループの一部だけなら、そのグループへ入ってから選択する"
-            "（グループ全体へは展開されない）。"
+            "（グループ全体へは展開されない）。ロック済み・非表示は選択できず、"
+            "skipped（id と reason）で返る。"
+        ),
+        example={"ids": [3, 4]},
+        notes=(
+            "戻り値は selection（実際に選択された id。グループ展開で ids に無いメンバーも"
+            "入りうる）と skipped（[{id, reason: locked/hidden}]。全件選べたら空配列）。"
+            "skipped があっても ok は true",
+            "skipped があるときは hint が付く。ロック済みは update_objects で "
+            "locked: false（force=true が必要）、非表示は visible: true",
         ),
     ),
     "highlight_objects": MethodSpec(

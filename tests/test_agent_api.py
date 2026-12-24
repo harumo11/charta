@@ -1809,7 +1809,7 @@ def test_mask_image_reports_missing_dependency_with_an_install_command(
     with pytest.raises(AgentError) as excinfo:
         api.mask_image(oid, prompt="thing")
     assert excinfo.value.code == "missing_dependency"
-    assert excinfo.value.to_dict()["install"] == "uv sync --group sam"
+    assert excinfo.value.to_dict()["install"] == "uv sync --group dev --group sam --group agent"
 
 
 def test_get_job_reports_unknown_ids(api: AgentAPI) -> None:

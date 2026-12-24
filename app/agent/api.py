@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import difflib
 import inspect
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -62,7 +63,7 @@ from app.model import styles
 from app.model.document import Artboard, Document, Physical
 from app.model.geometry import bounding_box, translate_geom
 from app.model.objects import OBJECT_REGISTRY, BaseObject, binding_slots, new_object
-from app.model.serialize import PROJECT_JSON_NAME, load_document, save_document
+from app.model.serialize import PROJECT_JSON_NAME, load_document
 from app.scene import arrange
 from app.scene.items.box_follow import box_follow_geometry
 
@@ -2063,8 +2064,12 @@ class AgentAPI:
         if not target:
             raise AgentError("type_mismatch", "保存先が未設定です。path を指定してください")
         resolved = self._check_path(target)
-        save_document(self._document, resolved)
-        window._project_dir = resolved
+        try:
+            window._project_io.save_to(resolved)
+        except Exception as exc:  # noqa: BLE001 - 構造化エラーとして返すため捕捉
+            raise AgentError(
+                "save_failed", f"{resolved} への保存に失敗しました: {exc}", path=resolved
+            ) from exc
         return self._ok(project_dir=resolved)
 
     # ------------------------------------------------------------------
@@ -2100,8 +2105,8 @@ class AgentAPI:
             raise AgentError(
                 "missing_dependency",
                 "SAM3 が利用できません（torch / transformers 未導入）。"
-                "`uv sync --group sam` で導入してください",
-                install="uv sync --group sam",
+                "`uv sync --group dev --group sam --group agent` で導入してください",
+                install="uv sync --group dev --group sam --group agent",
             )
         obj = self._resolve(object_id)
         if obj.type != "image":
@@ -2187,10 +2192,22 @@ class AgentAPI:
         から選択する（`CanvasScene.select_exactly`。グループ内個別編集契約
         §F-6）。人間が画面上で 2 回クリックしてメンバーへ絞り込んだのと同じ
         状態になり、グループ全体へ再展開されない。
+
+        ロック済み・非表示のオブジェクトは選択できない。`ok` は True のまま、
+        該当分を `skipped`（`{"id", "reason"}`）と次の一手の `hint` で返す。
         """
         objs = self._resolve_many(ids)
         self._scene.select_exactly(objs)
-        return self._ok(selection=[o.id for o in self._scene.selected_objects()])
+        selection = [o.id for o in self._scene.selected_objects()]
+        selected = set(selection)
+        # 予測ではなく実際の選択結果との差分を取る（黙って落とす経路を作らない）。
+        missed = [o for o in {o.id: o for o in objs}.values() if o.id not in selected]
+        skipped = [{"id": o.id, "reason": _unselectable_reason(o)} for o in missed]
+        result = self._ok(selection=selection, skipped=skipped)
+        hint = _unselectable_hint(missed)
+        if hint:
+            result["hint"] = hint
+        return result
 
     def highlight_objects(
         self, ids: list[int], label: str = "", duration_ms: int = 4000
@@ -2230,6 +2247,36 @@ class AgentAPI:
 # --------------------------------------------------------------------------
 # モジュール関数
 # --------------------------------------------------------------------------
+
+
+def _unselectable_reason(obj: BaseObject) -> str:
+    if obj.locked:
+        return "locked"
+    if not obj.visible:
+        return "hidden"
+    return "not_selectable"
+
+
+def _unselectable_hint(objs: list[BaseObject]) -> str:
+    """選択できなかったものを選べるようにする `update_objects` 呼び出しを組み立てる。"""
+    items: list[dict[str, Any]] = []
+    for obj in objs:
+        changes: dict[str, Any] = {}
+        if obj.locked:
+            changes["locked"] = False
+        if not obj.visible:
+            changes["visible"] = True
+        if changes:
+            items.append({"id": obj.id, **changes})
+    if not items:
+        return "get_scene で対象の状態を確認してください" if objs else ""
+    # ロック済みの更新は force=true が無いと弾かれる。
+    force = ", force=true" if any(o.locked for o in objs) else ""
+    return (
+        "選択するには先に "
+        f"update_objects(items={json.dumps(items)}{force}) を実行してから、"
+        "もう一度 set_selection を呼んでください"
+    )
 
 
 def _check_math_renderable(
