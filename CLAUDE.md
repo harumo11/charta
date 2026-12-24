@@ -65,7 +65,7 @@ Qt 公式ドキュメント・フォーラムで確認した、エクスポー�
 
 ## 5. アプリのディレクトリ構成
 
-実装済みのため実構成はリポジトリ自体を参照する（`app/` 配下: model / graphics / scene / tools / commands / panels / export / math / ui）。層の依存規約（`model/`・`graphics/` の Qt 非依存等）は「## 13. コーディング規約・注意」を参照。
+実装済みのため実構成はリポジトリ自体を参照する（`app/` 配下: model / graphics / scene / tools / commands / panels / export / math / ui / agent / ai / `prefs.py`）。層の依存規約（`model/`・`graphics/` の Qt 非依存等）は「## 13. コーディング規約・注意」を参照。
 
 用語定義: **コマンドパターン** = ユーザー操作を「実行/取り消しができるオブジェクト（コマンド）」として表現し、履歴スタックで管理する設計。Qt では `QUndoStack` / `QUndoCommand` を使う。
 
@@ -125,6 +125,7 @@ myproject/
 | `z` | int | 重なり順（配列順と同期） |
 | `locked` | bool | 編集ロック |
 | `visible` | bool | 表示/非表示 |
+| `group_id` | int or null | 所属グループの ID。null（既定）はグループなし（§9.1a） |
 
 ### 7.2 種別固有フィールド
 
@@ -203,10 +204,11 @@ myproject/
 | フィールド | 型 | 説明 |
 |---|---|---|
 | `source_id`, `target_id` | int or null | 接続先オブジェクト ID。null なら固定端点 |
-| `source_anchor`, `target_anchor` | str | "top"/"bottom"/"left"/"right"/"center"/"nearest" |
+| `source_anchor`, `target_anchor` | str | 箱型の接続先は "tl"/"top"/"tr"/"left"/"center"/"right"/"bl"/"bottom"/"br"、直線/矢印の接続先は "start"/"center"/"end"、共通で "nearest"（既定 "center"） |
 | `source_point`, `target_point` | [x,y] | 固定端点の座標（`*_id` が null のとき有効） |
 | `routing` | str | **既定 "orthogonal"**（直角折れ線。間にある図形を避ける） / "straight"（直線・何も避けない） |
 | `stroke`, `stroke_width`, `dash`, `arrow_end` | — | 線・矢じりプロパティ |
+| `arrow_size` | float | 矢じりサイズ（既定 12.0） |
 
 用語定義: **アンカー（接続点）** = コネクタが図形の縁のどこに接続するかを示す定義済み点。
 
@@ -299,6 +301,14 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   cancel 経路も用意すること。
   修飾キーの読み取りは `_event_modifiers` の getattr ガード経由（テストの疑似イベントは
   `modifiers()` を持たない）。
+- **ドラッグ中のハンドル破棄の後始末**（2026-12-24）: ドラッグ中にハンドルセットが破棄される
+  （ドラッグ中の Ctrl+D、選択が外れる undo）と、`*HandleSet.destroy()` が `cancel_drag` と同じ
+  後始末を行う。`update_positions`/`_AnchorDotSet.sync` は破棄済みなら no-op
+  （孤児ハンドル R5-1 を再発させない）。
+- **ロックと解除の導線**（2026-12-24）: ロック中は選択不可のまま。解除の導線はレイヤーパネルの
+  錠ボタンと、キャンバス右クリックメニューの「ロック解除」（当たったロック済みオブジェクト 1 個を
+  解除して選択）。同じ位置の項目は、ロック済みに当たっていないとき「ロック」（選択中をまとめて
+  1 undo でロック）。レイヤーパネルの行クリック後は行ハイライトを scene の実選択へ戻す。
 - **当たり判定（2026-08-21 項目11）**: `RectEllipseItem.shape()` は**塗りの有無で分岐**する——
   塗りあり（`fill` が非 None）は輪郭パスと帯の和、**塗りなしは輪郭沿いの帯（最小 8px）だけ**。
   Illustrator / Inkscape の標準挙動で、注釈用の枠に重なった線を掴めるようにするのが目的。
@@ -934,8 +944,8 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
   大きいオブジェクトに「動かす」案を返すと、送り返しても同じ警告が出続けて往復が
   終わらない。この場合は縮める案を返す（`fits` フラグで分岐）。収束することを
   `tests/test_agent_api.py` が固定している。
-- `app/agent/diagnose.py`: GUI スレッドでスナップショットを作る側。`QFontMetricsF`
-  でのテキスト採寸など Qt が要る処理はここで行い、`diagnostics.py` の純関数へ渡す。
+- `app/agent/diagnose.py`: GUI スレッドでスナップショットを作る側。text の採寸
+  （`text_outline.measure_text` の QTextLayout エンジン）など Qt が要る処理はここで行い、`diagnostics.py` の純関数へ渡す。
   遅延評価（要求された検査だけ採寸する）と revision キャッシュ（同じ revision の
   スナップショットを再利用する）を持つ。
 
@@ -969,7 +979,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
 ### 検証
 
 ```bash
-uv run pytest                                  # test_agent_{schema,methods,render,api,host,diagnose}.py, test_styles.py, test_graphics_{boxes,legibility}.py, test_arrange_layout.py
-QT_QPA_PLATFORM=offscreen uv run --group agent python scripts/smoke_agent.py   # 実 MCP で E2E
-uv run python scripts/gen_arch_index.py --check                                 # 索引の陳腐化
+uv run --no-sync pytest                        # test_agent_{schema,methods,render,api,host,diagnose}.py, test_styles.py, test_graphics_{boxes,legibility}.py, test_arrange_layout.py
+QT_QPA_PLATFORM=offscreen uv run --no-sync python scripts/smoke_agent.py       # 実 MCP で E2E
+uv run --no-sync python scripts/gen_arch_index.py --check                       # 索引の陳腐化
 ```

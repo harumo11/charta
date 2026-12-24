@@ -5,9 +5,9 @@
 薄い別プロセス。**charta 本体は MCP SDK に一切依存しない**（Blender / Krita /
 Unity / Godot MCP と同じ構成）。仕様や SDK が変わってもこの 1 ファイルの差し替えで済む。
 
-登録::
+登録（``<REPO>`` はリポジトリの絶対パス）::
 
-    claude mcp add charta -- uv run --group agent python tools/charta_mcp.py
+    claude mcp add charta -- uv run --directory <REPO> --no-sync python tools/charta_mcp.py
 
 接続先の選び方:
 1. 環境変数 ``CHARTA_SOCKET``

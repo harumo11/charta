@@ -1,7 +1,7 @@
 """診断のスナップショット作成（Qt 依存の薄い層）。
 
 判定そのものは `app/graphics/diagnostics.py`（Qt 非依存の純関数）にある。
-ここは `Document` を読み、文字の実レイアウトを `QFontMetricsF` で採寸して
+ここは `Document` を読み、文字の実レイアウトを `text_outline.measure_text` で採寸して
 `DocumentSnapshot` に写す役だけを持つ。
 
 **この 2 段構えにしてある理由**（安易に 1 枚にまとめないこと）:
@@ -11,7 +11,7 @@
    同じ関数の中で `Document` を読みながら計算していたら、GUI スレッドから
    出せず、大きな図で画面が固まる。
 2. **遅延評価**。要求された検査に必要な値だけを採寸する。文字採寸は
-   `QFontMetricsF` を通るので、コントラストだけ見たい呼び出しで全テキストを
+   QTextLayout エンジンを通るので、コントラストだけ見たい呼び出しで全テキストを
    採寸するのは無駄。
 3. **キャッシュ**。`Document.revision` が変わらない限り結果は変わらないので、
    直近 1 件を憶えておけば「render の warnings → critique」のような連続呼び出しが
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 CHECK_NAMES = diagnostics.CHECK_NAMES
 
-#: 文字採寸が必要な検査。これ以外しか要求されていないなら `QFontMetricsF` を呼ばない。
+#: 文字採寸が必要な検査。これ以外しか要求されていないなら採寸しない。
 _CHECKS_NEEDING_TEXT_METRICS = frozenset({"text_overflow"})
 
 _TEXTUAL_TYPES = frozenset({"text", "math"})
@@ -96,7 +96,7 @@ def build_snapshot(
 ) -> diagnostics.DocumentSnapshot:
     """`Document` から解析用スナップショットを作る（**GUI スレッドで呼ぶこと**）。
 
-    `checks` に文字採寸を要する検査が無ければ `QFontMetricsF` を呼ばない。
+    `checks` に文字採寸を要する検査が無ければ採寸しない。
     """
     enabled = set(CHECK_NAMES if checks is None else checks)
     measure_text = bool(enabled & _CHECKS_NEEDING_TEXT_METRICS)
