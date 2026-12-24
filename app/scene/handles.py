@@ -323,6 +323,23 @@ def _restore_item_from_model(item: Any) -> None:
             fn()
 
 
+def _release_item_to_model(item: Any) -> None:
+    """`destroy()` 中のライブ表示の復元。`sync_from_model` の途中からでも呼べる。
+
+    「ロック解除」の undo などでは `sync_from_model` の `setFlag`/`setVisible` が選択を
+    外し、その中から `destroy()` に入る。そこで `sync_from_model` を再入させると内側の
+    `finally` が `_syncing` を先に下ろしてしまうので、ライブ値のクリアだけを行う
+    （寸法・位置・回転は選択が外れる前にモデル値が適用済み。残りは外側の sync が反映する）。
+    """
+    if not getattr(item, "_syncing", False):
+        _restore_item_from_model(item)
+        return
+    for name in ("clear_live_points", "clear_live"):
+        fn = getattr(item, name, None)
+        if callable(fn):
+            fn()
+
+
 def make_handle(
     owner: Any,
     role: str,
@@ -383,12 +400,18 @@ class BoxHandleSet:
         self.update_positions()
 
     def destroy(self) -> None:
+        # ドラッグ中かは `detach()`（`active_handle_owner` を消す）より前に確定させる。
+        dragging = self._old_geom is not None
         self._destroyed = True
         for h in list(self._handles.values()) + [self._rotate_handle]:
             if h is not None:
                 h.detach()
+        if dragging:
+            self._discard_drag()
 
     def update_positions(self) -> None:
+        if self._destroyed:
+            return  # 切り離したハンドルを place() がシーンへ戻さないように（R5-1）
         w = self.parent_item.live_geometry()["width"]
         h = self.parent_item.live_geometry()["height"]
         positions = {
@@ -409,12 +432,18 @@ class BoxHandleSet:
     def cancel_drag(self) -> None:
         """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
         if self._destroyed:
-            return  # 破棄済み（place() が切り離したハンドルをシーンへ戻してしまう。R5-1）
-        self.parent_item._resizing = False
+            return  # 破棄済み（後始末は `destroy()` が済ませている）
+        self._discard_drag()
+
+    def _discard_drag(self) -> None:
+        """ドラッグのライブ状態をモデル変更なし・undo なしで捨てる。"""
         self._resize_snap_targets = {"x": [], "y": []}
         self._eff_role = None
         self._old_geom = None
-        _restore_item_from_model(self.parent_item)
+        if not shiboken6.isValid(self.parent_item):
+            return
+        self.parent_item._resizing = False
+        _release_item_to_model(self.parent_item)
         self.update_positions()
         _clear_snap_guides(self.parent_item.scene())
 
@@ -816,6 +845,8 @@ class _AnchorDotSet:
     辞書 `dots` は再構築のたびに identity を保つ（`clear()` してから詰める）。
     """
 
+    _destroyed = False
+
     def __init__(self, parent_item: Any, owner: Any, sides: tuple[str, str]) -> None:
         self.parent_item = parent_item
         self.owner = owner
@@ -823,6 +854,7 @@ class _AnchorDotSet:
         self.dots: dict[str, _HandleItem] = {}
 
     def destroy(self) -> None:
+        self._destroyed = True
         for handle in self.dots.values():
             handle.detach()
         self.dots.clear()
@@ -855,6 +887,8 @@ class _AnchorDotSet:
         return expected
 
     def sync(self) -> None:
+        if self._destroyed:
+            return  # 破棄後に作り直すと孤児ドットになる（R5-1）
         connected = self._connected_anchor_sets()
         if set(self.dots) != self._expected_roles(connected):
             # 接続状態(付け替え/切り離し)や接続先の種類(箱型9点<->直線3点)が
@@ -983,12 +1017,17 @@ class EndpointHandleSet:
         return self._dot_set.dots
 
     def destroy(self) -> None:
+        dragging = self._old_geom is not None  # `detach()` より前に判定する
         self._destroyed = True
         for h in self._handles.values():
             h.detach()
         self._dot_set.destroy()
+        if dragging:
+            self._discard_drag()
 
     def update_positions(self) -> None:
+        if self._destroyed:
+            return  # 切り離したハンドルを place() がシーンへ戻さないように（R5-1）
         geom = self.parent_item.live_geometry()
         self._handles["p1"].place(QPointF(*geom["p1"]))
         self._handles["p2"].place(QPointF(*geom["p2"]))
@@ -1051,12 +1090,18 @@ class EndpointHandleSet:
     def cancel_drag(self) -> None:
         """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
         if self._destroyed:
-            return  # 破棄済み（place() が切り離したハンドルをシーンへ戻してしまう。R5-1）
+            return  # 破棄済み（後始末は `destroy()` が済ませている）
+        self._discard_drag()
+
+    def _discard_drag(self) -> None:
+        """ドラッグのライブ状態をモデル変更なし・undo なしで捨てる。"""
         self._old_geom = None
         self._anchor_geom = None
         self._drag_moved = False
+        if not shiboken6.isValid(self.parent_item):
+            return
         self.parent_item._snap_target = None
-        _restore_item_from_model(self.parent_item)
+        _release_item_to_model(self.parent_item)
         for which in ("p1", "p2"):
             self.set_endpoint_snapped(which, False)
         self.update_positions()
@@ -1114,6 +1159,9 @@ class ConnectorHandleSet:
         # 同型）。クリックだけで `commit_endpoint_drop` を呼ぶと、Alt 押下中は胴体
         # ドロップの再接続が止まっているため、接着済み端点がクリック 1 つで外れる。
         self._drag_moved = False
+        # 端点ハンドルの press〜release の間 True（`destroy()` のドラッグ中判定。
+        # `_drag_moved` は move が来るまで立たないので使えない）。
+        self._dragging = False
         self.update_positions()
 
     @property
@@ -1125,12 +1173,17 @@ class ConnectorHandleSet:
         return self._dot_set.dots
 
     def destroy(self) -> None:
+        dragging = self._dragging  # `detach()` より前に判定する
         self._destroyed = True
         for handle in self._endpoint_handles.values():
             handle.detach()
         self._dot_set.destroy()
+        if dragging:
+            self._discard_drag()
 
     def update_positions(self) -> None:
+        if self._destroyed:
+            return  # 切り離したハンドルを place() がシーンへ戻さないように（R5-1）
         p1, p2 = self.parent_item.endpoint_scene_points()
         self._endpoint_handles["source"].place(QPointF(*p1))
         self._endpoint_handles["target"].place(QPointF(*p2))
@@ -1154,6 +1207,7 @@ class ConnectorHandleSet:
             # 越さないようリセットする（コネクタ端点スナップ契約 §4）。
             self.parent_item._snap_target = None
             self._drag_moved = False
+            self._dragging = True
 
     def drag_to(
         self,
@@ -1176,10 +1230,17 @@ class ConnectorHandleSet:
     def cancel_drag(self) -> None:
         """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
         if self._destroyed:
-            return  # 破棄済み（place() が切り離したハンドルをシーンへ戻してしまう。R5-1）
+            return  # 破棄済み（後始末は `destroy()` が済ませている）
+        self._discard_drag()
+
+    def _discard_drag(self) -> None:
+        """ドラッグのライブ状態をモデル変更なし・undo なしで捨てる。"""
+        self._dragging = False
         self._drag_moved = False
+        if not shiboken6.isValid(self.parent_item):
+            return
         self.parent_item._snap_target = None
-        _restore_item_from_model(self.parent_item)
+        _release_item_to_model(self.parent_item)
         for which in ("source", "target"):
             self.set_endpoint_snapped(which, False)
         self.update_positions()
@@ -1188,6 +1249,7 @@ class ConnectorHandleSet:
     def end_drag(self, role: str) -> None:
         if role not in ("source", "target"):
             return
+        self._dragging = False
         moved = self._drag_moved
         self._drag_moved = False
         if not moved:

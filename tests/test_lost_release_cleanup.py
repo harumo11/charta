@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.commands.commands import AddObjectCommand, SetPropertyCommand
 from app.model.document import Document
-from app.model.objects import RectObject
+from app.model.objects import ConnectorObject, LineObject, RectObject
 from app.scene.handles import _HandleItem
 from app.ui.main_window import MainWindow
 
@@ -159,3 +159,223 @@ def test_crop_key_mid_handle_drag_leaves_no_orphan_handles(win, tmp_path, key):
     w.scene.clearSelection()
     QTest.qWait(1)
     assert _handles(w) == []
+
+
+# ----------------------------------------------------------------------
+# ドラッグ中の destroy()（複製・選択が外れる undo）の後始末
+# ----------------------------------------------------------------------
+def _handle_pos(handle):
+    p = handle.scenePos()
+    return (p.x(), p.y())
+
+
+def _setup_drag_target(w, kind, undo_prop="locked"):
+    """(obj, item, 掴むハンドル, 移動量) を作る。undo 経路用に「ロック解除」
+    （`undo_prop="visible"` なら「表示」）を積んでおく。"""
+    d = w.scene.document
+    if kind in ("resize", "rotate"):
+        obj = RectObject(id=d.new_id(), x=300, y=300, width=200, height=100)
+    elif kind == "line":
+        obj = LineObject(id=d.new_id(), type="arrow", p1=[300, 500], p2=[500, 550])
+    else:
+        obj = ConnectorObject(id=d.new_id(), source_point=[300, 500], target_point=[500, 550])
+    before = undo_prop == "locked"  # locked=True -> False / visible=False -> True
+    setattr(obj, undo_prop, before)
+    w.undo_stack.push(AddObjectCommand(d, obj))
+    w.undo_stack.push(SetPropertyCommand(d, obj, undo_prop, not before, before))
+    item = w.scene.item_for(obj)
+    item.setSelected(True)
+    QTest.qWait(1)
+    hs = item._handles
+    if kind == "resize":
+        handle, delta = hs._handles["br"], (50, 40)
+    elif kind == "rotate":
+        handle, delta = hs._rotate_handle, (80, 40)
+    elif kind == "line":
+        handle, delta = hs._handles["p2"], (60, 40)
+    else:
+        handle, delta = hs._endpoint_handles["target"], (60, 40)
+    return obj, item, handle, delta
+
+
+def _assert_view_matches_model(obj, item, kind):
+    if kind in ("resize", "rotate"):
+        assert item._resizing is False
+        assert item.live_geometry() == item.model_geometry()
+    elif kind == "line":
+        assert item._live_p1 is None and item._live_p2 is None
+        assert item._snap_target is None
+        assert item.live_geometry() == item.model_geometry()
+    else:
+        assert item._live_source is None and item._live_target is None
+        assert item._snap_target is None
+        p1, p2 = item.endpoint_scene_points()
+        assert list(p1) == obj.source_point and list(p2) == obj.target_point
+
+
+@pytest.mark.parametrize("path", ["duplicate", "undo", "undo_hide", "delete"])
+@pytest.mark.parametrize("kind", ["resize", "rotate", "line", "connector"])
+def test_destroy_mid_drag_restores_live_state(win, monkeypatch, kind, path):
+    w = win
+    undo_prop = "visible" if path == "undo_hide" else "locked"
+    obj, item, handle, (dx, dy) = _setup_drag_target(w, kind, undo_prop)
+    stale = item._handles
+    x, y = _handle_pos(handle)
+    _send(w, QEvent.Type.MouseButtonPress, (x, y), LEFT, LEFT)
+    _send(w, QEvent.Type.MouseMove, (x + dx, y + dy), NOB, LEFT)
+    assert w.scene.active_handle_owner is stale
+    # 前提: 実際にライブ値がモデルから離れている
+    if kind in ("resize", "rotate"):
+        assert item.live_geometry() != item.model_geometry()
+    elif kind == "line":
+        assert item._live_p2 is not None
+    else:
+        assert item._live_target is not None
+    # 吸着中の状態を仕込む（自由端では自然には立たない）
+    if kind in ("line", "connector"):
+        item._snap_target = (obj.id, "center")
+        stale.set_endpoint_snapped("p2" if kind == "line" else "target", True)
+        assert handle._pen_color != "#2979FF"
+    w.scene.set_snap_guides([("v", 1.0)])
+    # 「ロック解除」の undo は sync_from_model の途中で destroy() に入る。再入させない
+    reentered = []
+    real_sync = item.sync_from_model
+
+    def spy_sync():
+        if item._syncing:
+            reentered.append(True)
+        real_sync()
+
+    monkeypatch.setattr(item, "sync_from_model", spy_sync)
+
+    if path == "duplicate":
+        w.duplicate_selection()
+    elif path == "delete":
+        w.delete_selected()
+    else:
+        w.undo_stack.undo()  # ロック/非表示に戻る → 選択が外れる
+    QTest.qWait(1)
+
+    assert stale._destroyed
+    assert reentered == []
+    assert item._syncing is False
+    assert path == "delete" or not item.isSelected()
+    _assert_view_matches_model(obj, item, kind)
+    # セット側のドラッグ状態と吸着表示も戻っている
+    if kind in ("resize", "rotate"):
+        assert stale._old_geom is None and stale._eff_role is None
+    else:
+        assert handle._pen_color == "#2979FF"
+        assert stale._drag_moved is False
+    if kind == "line":
+        assert stale._old_geom is None and stale._anchor_geom is None
+    if kind == "connector":
+        assert stale._dragging is False
+    assert not w.scene.snap_guides
+    assert [h for h in _handles(w) if h.owner is stale] == []
+    index, count = w.undo_stack.index(), w.undo_stack.count()
+
+    _send(w, QEvent.Type.MouseMove, (x + dx + 5, y + dy + 5), NOB, LEFT)
+    _send(w, QEvent.Type.MouseButtonRelease, (x + dx + 5, y + dy + 5), LEFT, NOB)
+    QTest.qWait(1)
+    assert (w.undo_stack.index(), w.undo_stack.count()) == (index, count)
+    _assert_view_matches_model(obj, item, kind)
+    # 古いセットを直接つついても孤児は出ない
+    stale.update_positions()
+    stale.cancel_drag()
+    assert [h for h in _handles(w) if h.owner is stale] == []
+
+
+@pytest.mark.parametrize("path", ["duplicate", "undo"])
+def test_body_drag_snaps_after_destroy_mid_resize(win, path):
+    w = win
+    d = w.scene.document
+    target = RectObject(id=d.new_id(), x=700, y=600, width=100, height=80)
+    w.undo_stack.push(AddObjectCommand(d, target))
+    obj, item, handle, (dx, dy) = _setup_drag_target(w, "resize")
+    x, y = _handle_pos(handle)
+    _send(w, QEvent.Type.MouseButtonPress, (x, y), LEFT, LEFT)
+    _send(w, QEvent.Type.MouseMove, (x + dx, y + dy), NOB, LEFT)
+    if path == "duplicate":
+        w.duplicate_selection()
+        QTest.qWait(1)
+        _send(w, QEvent.Type.MouseButtonRelease, (x + dx, y + dy), LEFT, NOB)
+        w.undo_stack.undo()  # 複製を消して掴み直せるようにする
+    else:
+        w.undo_stack.undo()
+        QTest.qWait(1)
+        _send(w, QEvent.Type.MouseButtonRelease, (x + dx, y + dy), LEFT, NOB)
+        w.undo_stack.redo()  # ロック解除し直す
+    w.scene.clearSelection()
+    w.scene.set_snap_enabled(True)
+    w.scene.set_grid(False, 20)
+    QTest.qWait(1)
+
+    # 左辺を target の左辺 (700) の 4px 手前まで運ぶ。プレビューが吸着するはず
+    start = (obj.x + 60, obj.y + 50)
+    end = (start[0] + (704 - obj.x), start[1])
+    _send(w, QEvent.Type.MouseButtonPress, start, LEFT, LEFT)
+    _send(w, QEvent.Type.MouseMove, ((start[0] + end[0]) / 2, start[1]), NOB, LEFT)
+    _send(w, QEvent.Type.MouseMove, end, NOB, LEFT)
+    assert item.pos().x() == pytest.approx(700.0)
+    _send(w, QEvent.Type.MouseButtonRelease, end, LEFT, NOB)
+
+
+@pytest.mark.parametrize("how", ["deselect", "delete"])
+@pytest.mark.parametrize("kind", ["resize", "line", "connector"])
+def test_destroy_without_drag_does_not_restore(win, monkeypatch, kind, how):
+    w = win
+    obj, item, handle, _delta = _setup_drag_target(w, kind)
+    stale = item._handles
+    calls = []
+    monkeypatch.setattr(stale, "_discard_drag", lambda: calls.append(1))
+    if kind == "connector":
+        # 通常のクリック（press→release）の後もドラッグ中扱いが残らない
+        x, y = _handle_pos(handle)
+        _send(w, QEvent.Type.MouseButtonPress, (x, y), LEFT, LEFT)
+        _send(w, QEvent.Type.MouseButtonRelease, (x, y), LEFT, NOB)
+        assert stale._dragging is False
+    if how == "deselect":
+        w.scene.clearSelection()
+    else:
+        w.delete_selected()
+    QTest.qWait(1)
+    assert stale._destroyed
+    assert calls == []
+    assert [h for h in _handles(w) if h.owner is stale] == []
+
+
+def test_destroyed_anchor_dots_are_not_rebuilt(win):
+    w = win
+    d = w.scene.document
+    r = RectObject(id=d.new_id(), x=300, y=300, width=200, height=100)
+    w.undo_stack.push(AddObjectCommand(d, r))
+    ln = LineObject(id=d.new_id(), type="arrow", p1=[500, 350], p2=[700, 500])
+    ln.p1_id, ln.p1_anchor = r.id, "right"
+    w.undo_stack.push(AddObjectCommand(d, ln))
+    item = w.scene.item_for(ln)
+    item.setSelected(True)
+    QTest.qWait(1)
+    stale = item._handles
+    assert stale._anchor_dots
+    w.scene.clearSelection()
+    stale._dot_set.sync()
+    assert [h for h in _handles(w) if h.owner is stale] == []
+
+
+def test_anchor_dot_press_is_not_an_endpoint_drag(win):
+    w = win
+    d = w.scene.document
+    r = RectObject(id=d.new_id(), x=300, y=300, width=200, height=100)
+    w.undo_stack.push(AddObjectCommand(d, r))
+    con = ConnectorObject(id=d.new_id(), source_id=r.id, target_point=[700, 500])
+    w.undo_stack.push(AddObjectCommand(d, con))
+    item = w.scene.item_for(con)
+    item.setSelected(True)
+    QTest.qWait(1)
+    hs = item._handles
+    pos = _handle_pos(hs._anchor_dots["anchor:source:top"])
+    _send(w, QEvent.Type.MouseButtonPress, pos, LEFT, LEFT)
+    assert con.source_anchor == "top"  # ドットに当たっている
+    assert hs._dragging is False
+    _send(w, QEvent.Type.MouseButtonRelease, pos, LEFT, NOB)
