@@ -186,3 +186,12 @@ def test_partial_send_is_not_resent(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_read_only_set_matches_host() -> None:
     assert charta_mcp.READ_ONLY_METHODS == READ_ONLY_METHODS
+
+
+@pytest.mark.parametrize("mode", ["silent", "drop"])
+def test_timeout_is_not_reported_as_a_lost_connection(sock_path: str, mode: str) -> None:
+    """応答待ちのタイムアウトは「切断」ではない（charta がまだ処理中かもしれない）。"""
+    error, _received = _fail(sock_path, mode, "create_objects")
+    timed_out = mode == "silent"
+    assert ("応答がありません" in error["message"]) is timed_out
+    assert ("接続が切れました" in error["message"]) is False or not timed_out

@@ -144,6 +144,8 @@ charta は研究図用の単ページ・ベクター作図アプリ（ローカ�
 - `busy` が返ったら人間が操作中（ダイアログ・メニュー・ドラッグ・曲線の作図 / crop /
   SAM3 マスク / 曲線ノード / テキストの編集）。
   `retry_after_ms` 待って再試行する。force しない。
+- `result_unknown` が返ったら、その変更は**適用済みかもしれない**。同じ呼び出しを
+  すぐ送り直さず、`get_scene` で状態を確かめてから続きを決める。
 - すべての応答に `revision` が付く。呼び出しの間で飛んでいたら人間が編集したということなので、
   `get_scene` で読み直す。前提が崩れると困る変更には `expect_revision` を渡す。
 - 込み入ったレイアウト作業（グリッド配置・一括リスタイル等）は `charta_exec` で
@@ -301,6 +303,12 @@ class ChartaConnection:
                 line = self._file.readline()
                 # 改行で終わらない行は、応答の途中で切れたもの。
                 failure = None if line.endswith(b"\n") else "charta が応答しません"
+            except TimeoutError:
+                # 接続は生きている。charta が固まっているか、長い処理の途中。
+                failure = (
+                    f"{CALL_TIMEOUT_S:g} 秒以内に応答がありません"
+                    "（charta がまだ処理中の可能性があります）"
+                )
             except OSError as exc:
                 failure = f"charta との接続が切れました（{exc}）"
             if failure is None:
@@ -770,7 +778,10 @@ def manage_project(action: str, path: str | None = None) -> dict[str, Any]:
     """プロジェクト（`project.json` + `assets/` を含む 1 ディレクトリ）の操作。
 
     `action`: new | open | save | save_as。open と save_as には `path`（ディレクトリ）が要る。
-    **open / new は現在のドキュメントと undo 履歴を捨てる。** 人間の作業を消さないよう注意。"""
+    **open / new は現在のドキュメントと undo 履歴を捨てる。** 人間の作業を消さないよう注意。
+
+    save / save_as は取り込み済みの画像（`assets/`）ごと保存先へ引き継ぐ。参照先の画像が
+    見つからなかったときだけ、戻り値に `missing_assets`（id と src）が付く。"""
     return _call("manage_project", action=action, path=path)
 
 
@@ -807,7 +818,10 @@ def undo_redo(direction: str = "undo", steps: int = 1) -> dict[str, Any]:
 @mcp.tool()
 def set_selection(ids: list[int]) -> dict[str, Any]:
     """人間の選択状態を変更する。**頼まれていないなら呼ばないこと。**
-    「選択中のものを赤くして」のような指示は `get_scene` の `selection` を読めば足りる。"""
+    「選択中のものを赤くして」のような指示は `get_scene` の `selection` を読めば足りる。
+
+    ロック済み・非表示の id は選択できず、`skipped`（id と reason）で返る。その場合は
+    `hint` に、選択できるようにする呼び出しが書かれる。"""
     return _call("set_selection", ids=ids)
 
 
