@@ -135,6 +135,8 @@ def _set_physical_resolution(image: QImage, width_mm: float) -> None:
     必ずレンダリングが終わった画像に対して呼ぶこと。
     """
     dots_per_meter = round(image.width() / width_mm * 1000.0)
+    if not 1 <= dots_per_meter <= 2**31 - 1:
+        return  # 異常な寸法指定。dpi のメタデータのために書き出し自体は失敗させない
     image.setDotsPerMeterX(dots_per_meter)
     image.setDotsPerMeterY(dots_per_meter)
 

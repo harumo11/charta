@@ -263,6 +263,11 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
 ### PNG（高DPIラスター）
 - `QImage(w_px, h_px, Format_ARGB32)` を作り `scene.render()`。`w_px = physical.width_mm/25.4 × target_dpi`。
 - 透明背景対応（アートボード背景を透明にできるオプション）。
+- ファイル書き出しの PNG（`export_png`。エージェントの `export_file(kind="png")` も同じ経路）は、
+  pHYs に**実効 dpi**（書き出し px の幅 / (width_mm / 25.4)）を書く（2026-12-24。以前は 300 dpi の図が
+  96 dpi と記録され、dpi を読むソフトで物理寸法が約 3 倍に見えていた）。`QImage` の dots-per-meter は
+  描画に影響しうるので**必ずレンダリング後に設定する**。クリップボードコピーと `render_canvas` には
+  設定しない。`tests/test_png_dpi.py` が固定。
 
 ---
 
@@ -313,6 +318,25 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   （複数グループの一部を選ぶと `select_exactly` がグループ全体へ展開する）だけ、1 個の
   `QItemSelection` でハイライトを合わせる。**毎回・行ごとの `setSelected` で書き戻さない**
   （Qt が進行中の範囲選択を確定してしまい、Shift / Ctrl+ドラッグで範囲を縮められなくなる）。
+- **操作の途中で対象がロック済み/非表示になったら、その操作を破棄する**（2026-12-24）。対象は
+  選択ツールの本体ドラッグと 4 つの編集モード（curve ノード / crop / SAM3 マスク / テキスト）。
+  モデル変更なし・undo push なしで、redo 履歴を消さない（以前はドラッグ中の Ctrl+Z でロックに
+  戻ると、release や確定がロック済みオブジェクトを書き換えていた）。フックは `sync_from_model`
+  ではなく、編集モードは `CanvasScene.on_object_changed` → `_cancel_modes_for`、本体ドラッグは
+  `ToolManager` の DocumentListener（`_discard_uneditable_select_drag`）にある。各 commit の入口にも
+  同じ防御がある。**新しい編集モードを足すときは `_cancel_modes_for` と `commit_edit_modes_for` の
+  両方に足す。** 選択が外れただけ（ドラッグ中の Ctrl+D）では破棄しない。
+  - **本人がパネルでロック/非表示にした場合は破棄ではなく確定が先**: レイヤーパネルの表示/錠ボタンと
+    プロパティパネルの「ロック」「表示」は、コマンドを push する前に
+    `CanvasScene.commit_edit_modes_for(obj)` を呼ぶ（外側クリック＝確定と同じ扱い。確定 → ロックの
+    順で undo 2 回）。呼ばないと入力中の本文が黙って消える。
+  - 破棄後は左ボタンを離すまで move を消費する（残りの選択を Qt の既定ドラッグが動かすため）。
+    掴んだ item が消える/隠れると Qt の release が届かず「移動開始位置の表」が残り、次のドラッグの
+    ライブ表示が (0,0) 基準へ飛ぶので、`_reset_qt_move_table`（使い捨て item へ release を配る）で
+    空にする。ボタンを押したままのホイールズームは最後の MouseMove を再生して item を動かし直すので、
+    release 時にも対象をモデルへ同期し直す（`_resync_discarded_drag`）。
+  - `ToolManager._select_start` の値はそのまま `SetGeometryCommand` の旧幾何になる。キーを足さない。
+  - テキスト編集中の実キー Ctrl+Z はエディタ自身の undo に行き、アプリの undo には届かない。
 - **当たり判定（2026-08-21 項目11）**: `RectEllipseItem.shape()` は**塗りの有無で分岐**する——
   塗りあり（`fill` が非 None）は輪郭パスと帯の和、**塗りなしは輪郭沿いの帯（最小 8px）だけ**。
   Illustrator / Inkscape の標準挙動で、注釈用の枠に重なった線を掴めるようにするのが目的。
@@ -979,6 +1003,25 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
 `side` は above/below/left_of/right_of/inside、`align` は start/center/end、
 `gap` 既定 24。要素は配列順に解決するので、同じ呼び出しの中で先に動かした
 オブジェクトを後の要素の基準にできる（「A の下に B、B の下に C」が 1 往復）。
+
+### ブリッジの再送規則・保存・選択（2026-12-24 追加）
+
+- **ブリッジは、送信し終えた変更要求を再送しない。** charta 本体は切断済みクライアントから届いていた
+  要求も処理するので、応答のタイムアウト（`CALL_TIMEOUT_S`）や切断のあとに同じ変更を送り直すと
+  二重に適用される（実測: 図形が 2 個できた）。`ChartaConnection.call` は、変更系で 1 バイトでも
+  送信が受理された後に失敗したら `result_unknown` を返す。読み取り系（`READ_ONLY_METHODS`）は 1 回
+  再送する。送信前の失敗（charta の再起動で古い接続が閉じている等）は変更系でも張り直して再送する。
+  `READ_ONLY_METHODS` は `tools/charta_mcp.py` と `app/agent/host.py` の**二重管理**（host は PySide6 を
+  import するのでブリッジから import しない）。一致は `tests/test_mcp_bridge_retry.py` が固定する。
+- **保存の実体は `ProjectIOController.save_to(directory)` 1 つ。** 人間の「名前を付けて保存」と
+  `manage_project` の save / save_as が共有する（`migrate_assets` → `save_document` → `project_dir`）。
+  以前はエージェント側が `save_document` だけを呼び、未保存の図を保存すると `assets/` が空になって
+  いた。保存経路を増やすときは `save_document` を直接呼ばない。保存先が現在の `assets/` の配下なら
+  拒否し、既存の `project.json` に書けない保存先へは画像を複製する前に失敗させる。失敗は
+  `save_failed`。参照先の画像が見つからないときだけ戻り値に `missing_assets` が付く。
+- **`set_selection` は選べなかった id を `skipped`（`locked` / `hidden` / `not_selectable`）で返す。**
+  `ok` は True のまま（選択は文書の変更ではない）。空でなければ `hint` に、選べるようにする
+  `update_objects` の呼び出しが入る。
 
 ### 検証
 
