@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -100,6 +100,7 @@ class LayerPanel(QWidget):
                 item = QListWidgetItem()
                 item.setData(_ID_ROLE, obj.id)
                 self._list.addItem(item)
+                self._set_row_selectable(item, obj)
                 row_widget = self._make_row_widget(obj)
                 self._list.setItemWidget(item, row_widget)
                 item.setSizeHint(row_widget.sizeHint())
@@ -107,16 +108,36 @@ class LayerPanel(QWidget):
             self._list.blockSignals(False)
 
     def _refresh_rows_in_place(self, objects: list[BaseObject]) -> None:
-        """行の追加/削除/並べ替えをせず、各行ウィジェットの表示だけを更新する。"""
+        """行の追加/削除/並べ替えをせず、各行の表示と選択可否だけを更新する。"""
         by_id = {obj.id: obj for obj in objects}
-        for i in range(self._list.count()):
-            item = self._list.item(i)
-            obj = by_id.get(item.data(_ID_ROLE))
-            if obj is None:
-                continue
-            row_widget = self._list.itemWidget(item)
-            if row_widget is not None:
-                self._update_row_widget(row_widget, obj)
+        self._list.blockSignals(True)
+        try:
+            for i in range(self._list.count()):
+                item = self._list.item(i)
+                obj = by_id.get(item.data(_ID_ROLE))
+                if obj is None:
+                    continue
+                self._set_row_selectable(item, obj)
+                row_widget = self._list.itemWidget(item)
+                if row_widget is not None:
+                    self._update_row_widget(row_widget, obj)
+        finally:
+            self._list.blockSignals(False)
+
+    @staticmethod
+    def _set_row_selectable(item: QListWidgetItem, obj: BaseObject) -> None:
+        """scene で選択できないオブジェクト（ロック済み/非表示）の行は選択不可にする。
+
+        行クリック後に `_sync_selection_from_scene` でハイライトを戻す方式は使わない。
+        操作の直後に `setSelected` を呼ぶと Qt が進行中の範囲選択を確定してしまい、
+        Shift/Ctrl+ドラッグで範囲を縮められなくなる。行内の表示/ロックボタンは
+        このフラグの影響を受けない。
+        """
+        flags = item.flags()
+        selectable = Qt.ItemFlag.ItemIsSelectable
+        wanted = flags | selectable if obj.visible and not obj.locked else flags & ~selectable
+        if wanted != flags:
+            item.setFlags(wanted)
 
     @staticmethod
     def _update_row_widget(row_widget: QWidget, obj: BaseObject) -> None:
@@ -271,10 +292,28 @@ class LayerPanel(QWidget):
             # グループ内個別編集契約 §F-4）。
             objs = [obj for obj in self.scene.document.objects if obj.id in selected_ids]
             self.scene.select_exactly(objs)
+            # `select_exactly` は複数グループの一部選択をグループ全体へ展開するので、
+            # scene の実選択が行ハイライトと食い違うことがある。**食い違うときだけ**合わせる:
+            # 毎回書き戻す（行ごとの `setSelected`）と Qt が進行中の範囲選択を確定してしまい、
+            # Shift / Ctrl+ドラッグで範囲を縮められなくなる（2026-12-24 のレビュー B-1）。
+            scene_ids = {obj.id for obj in self.scene.selected_objects()}
+            if scene_ids != selected_ids:
+                self._highlight_rows(scene_ids)
         finally:
             self._updating = False
-        # ロック済み/非表示のオブジェクトは scene 側で選択できない。上の
-        # `_updating` 中は逆同期が抑止されるので、ここで行ハイライトを scene の
-        # 実選択へ戻す（`_sync_selection_from_scene` はリストのシグナルを止めて
-        # 書くので、この slot へは再入しない）。
-        self._sync_selection_from_scene()
+
+    def _highlight_rows(self, ids: set[int]) -> None:
+        """行ハイライトを `ids` ちょうどにする（1 個の `QItemSelection`、シグナルは止める）。"""
+        selection = QItemSelection()
+        model = self._list.model()
+        for i in range(self._list.count()):
+            if self._list.item(i).data(_ID_ROLE) in ids:
+                index = model.index(i, 0)
+                selection.select(index, index)
+        self._list.blockSignals(True)
+        try:
+            self._list.selectionModel().select(
+                selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
+        finally:
+            self._list.blockSignals(False)

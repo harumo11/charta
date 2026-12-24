@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QAction, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu
 
@@ -221,6 +221,104 @@ def test_shift_range_across_locked_row_keeps_anchor(window: Any) -> None:
     assert r1.id not in _selected_ids(window)
 
 
+_SHIFT = Qt.KeyboardModifier.ShiftModifier
+_CTRL = Qt.KeyboardModifier.ControlModifier
+
+
+def _five_rows(window: Any, locked_row: int | None) -> list[int]:
+    """5 個の矩形を作り、行番号順（z 降順）の id を返す。"""
+    rects = [_add_rect(window, 100.0 * i, locked=(locked_row == 4 - i)) for i in range(5)]
+    QApplication.processEvents()
+    return [r.id for r in reversed(rects)]
+
+
+def _assert_rows(window: Any, ids: list[int], rows: set[int], locked_row: int | None) -> None:
+    expected = {ids[r] for r in rows if r != locked_row}
+    assert _highlighted_ids(window) == _selected_ids(window) == expected
+
+
+@pytest.mark.parametrize("locked_row", [None, 2])
+@pytest.mark.parametrize(
+    ("first", "far", "back", "rows"),
+    [(0, 3, 1, {0, 1}), (2, 4, 0, {0, 1, 2})],
+    ids=["shrink", "flip"],
+)
+def test_shift_click_range_can_be_shrunk(
+    window: Any, locked_row: int | None, first: int, far: int, back: int, rows: set[int]
+) -> None:
+    ids = _five_rows(window, locked_row)
+    _click_row(window, ids[first])
+    _click_row(window, ids[far], _SHIFT)
+    _assert_rows(window, ids, set(range(first, far + 1)), locked_row)
+    _click_row(window, ids[back], _SHIFT)
+    _assert_rows(window, ids, rows, locked_row)
+
+
+@pytest.mark.parametrize("locked_row", [None, 2])
+def test_shift_arrow_range_can_be_shrunk(window: Any, locked_row: int | None) -> None:
+    ids = _five_rows(window, locked_row)
+    lst = window.layer_panel._list
+    lst.setFocus()
+    _click_row(window, ids[0])
+    # ロック行は矢印キーの移動先として飛ばされないので、行 3 まで 3 回で届く。
+    for _ in range(3):
+        QTest.keyClick(lst, Qt.Key.Key_Down, _SHIFT)
+        QApplication.processEvents()
+    _assert_rows(window, ids, {0, 1, 2, 3}, locked_row)
+    for _ in range(2):
+        QTest.keyClick(lst, Qt.Key.Key_Up, _SHIFT)
+        QApplication.processEvents()
+    _assert_rows(window, ids, {0, 1}, locked_row)
+
+
+@pytest.mark.parametrize("locked_row", [None, 2])
+def test_ctrl_drag_selection_can_be_dragged_back(window: Any, locked_row: int | None) -> None:
+    ids = _five_rows(window, locked_row)
+    viewport = window.layer_panel._list.viewport()
+
+    def send(kind: QEvent.Type, row: int, button: Qt.MouseButton, held: Qt.MouseButton) -> None:
+        lst = window.layer_panel._list
+        rect = lst.visualItemRect(lst.item(row))
+        pos = QPointF(rect.left() + 8, rect.center().y())
+        global_pos = QPointF(viewport.mapToGlobal(pos.toPoint()))
+        QApplication.sendEvent(viewport, QMouseEvent(kind, pos, global_pos, button, held, _CTRL))
+        QApplication.processEvents()
+
+    left = Qt.MouseButton.LeftButton
+    none = Qt.MouseButton.NoButton
+    _click_row(window, ids[4])
+    send(QEvent.Type.MouseButtonPress, 0, left, left)
+    for row in (1, 2, 3):
+        send(QEvent.Type.MouseMove, row, none, left)
+    _assert_rows(window, ids, {0, 1, 2, 3, 4}, locked_row)
+    for row in (2, 1):
+        send(QEvent.Type.MouseMove, row, none, left)
+    send(QEvent.Type.MouseButtonRelease, 1, left, none)
+    _assert_rows(window, ids, {0, 1, 4}, locked_row)
+
+
+def test_row_locked_while_selected_drops_highlight_and_stays_dropped_on_unlock(
+    window: Any,
+) -> None:
+    rect = _add_rect(window, 0.0)
+    _click_row(window, rect.id)
+    lst = window.layer_panel._list
+    button = lst.itemWidget(lst.item(0))._locked_cb
+
+    button.click()
+    QApplication.processEvents()
+    assert rect.locked is True
+    assert _highlighted_ids(window) == _selected_ids(window) == set()
+
+    button.click()
+    QApplication.processEvents()
+    assert rect.locked is False
+    assert _highlighted_ids(window) == _selected_ids(window) == set()
+    # 解除した行は再びクリックで選択できる。
+    _click_row(window, rect.id)
+    assert _highlighted_ids(window) == _selected_ids(window) == {rect.id}
+
+
 def test_group_member_row_click_selects_only_that_member(window: Any) -> None:
     r0 = _add_rect(window, 0.0, group_id=7)
     _add_rect(window, 100.0, group_id=7)
@@ -229,3 +327,29 @@ def test_group_member_row_click_selects_only_that_member(window: Any) -> None:
 
     assert _highlighted_ids(window) == _selected_ids(window) == {r0.id}
     assert window.scene.entered_group_id() == 7
+
+
+def test_partial_rows_of_two_groups_highlight_what_the_scene_selected(window: Any) -> None:
+    """複数グループの一部を行で選ぶと scene はグループ全体へ展開する。行ハイライトも追従する。
+
+    追従しないと、パネルで光っていないメンバーにも削除や移動が効く（再レビュー B-R1）。
+    """
+    rects = [
+        _add_rect(window, 0.0, group_id=7),
+        _add_rect(window, 100.0, group_id=7),
+        _add_rect(window, 200.0, group_id=8),
+        _add_rect(window, 300.0, group_id=8),
+        _add_rect(window, 400.0),
+    ]
+    QApplication.processEvents()
+    grouped = {r.id for r in rects[:4]}
+
+    _click_row(window, rects[0].id)
+    _click_row(window, rects[2].id, Qt.KeyboardModifier.ControlModifier)
+    assert _selected_ids(window) == grouped
+    assert _highlighted_ids(window) == grouped
+
+    # 展開後も、単独の行クリックで 1 個（グループに入る）へ戻れる。
+    _click_row(window, rects[4].id)
+    assert _selected_ids(window) == {rects[4].id}
+    assert _highlighted_ids(window) == {rects[4].id}
