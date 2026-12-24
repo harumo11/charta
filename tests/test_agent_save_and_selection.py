@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +151,91 @@ def test_agent_save_failure_is_an_agent_error_and_keeps_state(
     assert excinfo.value.code == "save_failed"
     assert window._project_dir is None
     assert window.scene.document.base_dir == base
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root は権限を無視する")
+def test_failed_save_into_another_project_keeps_its_images(
+    api: AgentAPI, window: Any, tmp_path: Path, qapp: Any
+) -> None:
+    _place(api, tmp_path)
+    other = tmp_path / "other"
+    api.manage_project("save", str(other))
+    before = (other / "assets" / "img_001.png").read_bytes()
+
+    second = MainWindow()
+    try:
+        second_api = AgentAPI(second)
+        blue = tmp_path / "blue.png"
+        Image.new("RGB", (40, 30), "blue").save(blue)
+        oid = second_api.place_image(str(blue))["created"][0]["id"]
+        document = second.scene.document
+        assert document.object_by_id(oid).src == "assets/img_001.png"  # 名前が衝突する前提
+        base = document.base_dir
+        (other / "project.json").chmod(0o444)
+
+        with pytest.raises(AgentError) as excinfo:
+            second_api.manage_project("save", str(other))
+
+        assert excinfo.value.code == "save_failed"
+        assert (other / "assets" / "img_001.png").read_bytes() == before
+        assert second._project_dir is None
+        assert document.base_dir == base
+    finally:
+        second.close()
+
+
+@pytest.mark.parametrize("target", ["assets", "assets/sub"])
+def test_save_into_own_assets_is_rejected_without_writing(
+    api: AgentAPI, window: Any, tmp_path: Path, target: str
+) -> None:
+    _place(api, tmp_path)
+    project = tmp_path / "proj"
+    api.manage_project("save", str(project))
+    (project / "assets" / "sub").mkdir()
+    before = set(project.rglob("*"))
+
+    with pytest.raises(AgentError, match="assets の中には保存できません") as excinfo:
+        api.manage_project("save_as", str(project / target))
+
+    assert excinfo.value.code == "save_failed"
+    assert set(project.rglob("*")) == before
+    assert window._project_dir == str(project)
+    assert window.scene.document.base_dir == str(project)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root は権限を無視する")
+def test_save_as_back_and_forth_with_read_only_image(api: AgentAPI, tmp_path: Path) -> None:
+    png = tmp_path / "ro.png"
+    Image.new("RGB", (40, 30), "red").save(png)
+    png.chmod(0o444)
+    api.place_image(str(png))
+    first, second = tmp_path / "first", tmp_path / "second"
+
+    api.manage_project("save", str(first))
+    api.manage_project("save_as", str(second))
+    api.manage_project("save_as", str(first))
+
+    _assert_images_resolve(first)
+
+
+def test_save_reports_missing_assets(api: AgentAPI, window: Any, tmp_path: Path) -> None:
+    oid = _place(api, tmp_path)
+    _add_mask(window, oid)
+    shutil.rmtree(window.scene.document.base_dir)
+
+    result = api.manage_project("save", str(tmp_path / "proj"))
+
+    assert result["ok"] is True
+    assert result["missing_assets"] == [
+        {"id": oid, "src": "assets/img_001.png"},
+        {"id": oid, "src": "assets/mask_001.png"},
+    ]
+
+
+def test_save_without_missing_assets_has_no_extra_key(api: AgentAPI, tmp_path: Path) -> None:
+    _place(api, tmp_path)
+
+    assert "missing_assets" not in api.manage_project("save", str(tmp_path / "proj"))
 
 
 # --------------------------------------------------------------------------

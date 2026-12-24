@@ -63,7 +63,7 @@ from app.model import styles
 from app.model.document import Artboard, Document, Physical
 from app.model.geometry import bounding_box, translate_geom
 from app.model.objects import OBJECT_REGISTRY, BaseObject, binding_slots, new_object
-from app.model.serialize import PROJECT_JSON_NAME, load_document
+from app.model.serialize import PROJECT_JSON_NAME, load_document, resolve_asset_path
 from app.scene import arrange
 from app.scene.items.box_follow import box_follow_geometry
 
@@ -2070,7 +2070,23 @@ class AgentAPI:
             raise AgentError(
                 "save_failed", f"{resolved} への保存に失敗しました: {exc}", path=resolved
             ) from exc
+        missing = self._missing_assets()
+        if missing:
+            return self._ok(project_dir=resolved, missing_assets=missing)
         return self._ok(project_dir=resolved)
+
+    def _missing_assets(self) -> list[dict[str, Any]]:
+        """画像が参照するのに実ファイルが無い `src` / `mask_src` を返す。"""
+        import os
+
+        document = self._window.scene.document
+        return [
+            {"id": obj.id, "src": src}
+            for obj in document.objects
+            if obj.type == "image"
+            for src in (obj.src, obj.mask_src)
+            if src and not os.path.isfile(resolve_asset_path(document, src))
+        ]
 
     # ------------------------------------------------------------------
     # SAM3 選択的マスキング（非同期ジョブ）

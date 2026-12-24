@@ -354,7 +354,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "manage_project": MethodSpec(
         summary="プロジェクト（project.json + assets/ を含む 1 ディレクトリ）の操作。",
-        notes=("open / new は現在のドキュメントと undo 履歴を捨てる",),
+        notes=(
+            "open / new は現在のドキュメントと undo 履歴を捨てる",
+            "save / save_as は画像ファイルが見つからなくても成功する。その場合だけ戻り値に "
+            "missing_assets: [{id, src}] が付く",
+        ),
     ),
     "mask_image": MethodSpec(
         summary="SAM3 で対象物をセグメンテーションし、対象外を覆う/切り抜く（**非同期**）。",

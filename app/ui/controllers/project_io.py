@@ -10,14 +10,22 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from app.model.document import Document
-from app.model.serialize import document_to_json, load_document, migrate_assets, save_document
+from app.model.serialize import (
+    PROJECT_JSON_NAME,
+    document_to_json,
+    load_document,
+    migrate_assets,
+    save_document,
+)
 
 if TYPE_CHECKING:
     from app.scene.canvas_scene import CanvasScene
@@ -118,12 +126,45 @@ class ProjectIOController:
         """現在の文書を `directory` へ保存する（ダイアログなし。失敗は例外）。
 
         「名前を付けて保存」とエージェントの `manage_project` が共有する唯一の実体。
+        `save_document` より先に assets を複製するため、失敗が分かる条件は複製の前に弾く。
         """
         document = self._scene.document
         old_base = document.base_dir
         # 一時基点（未保存時の取り込み先）や別プロジェクトからの保存では、
         # 取り込み済み画像を assets/ ごと引き継ぐ。
         if old_base is not None and os.path.abspath(old_base) != os.path.abspath(directory):
+            _check_save_target(old_base, directory)
+            _make_overwritable(old_base, directory)
             migrate_assets(old_base, directory)
         save_document(document, directory)
         self.project_dir = directory
+
+
+def _check_save_target(old_base: str, directory: str) -> None:
+    """assets を複製する前に、保存が失敗する（または自分自身へ潜る）保存先を弾く。"""
+    src = (Path(old_base) / "assets").resolve()
+    target = Path(directory).resolve()
+    dest = (target / "assets").resolve()
+    if src.is_dir() and dest != src and target.is_relative_to(src):
+        raise ValueError(f"現在のプロジェクトの assets の中には保存できません: {directory}")
+    # 書けない project.json を持つ別プロジェクトの画像を、先に上書きしないための確認。
+    # O_CREAT/O_TRUNC なしで開くので中身は変わらない。
+    project_json = target / PROJECT_JSON_NAME
+    if project_json.exists():
+        os.close(os.open(project_json, os.O_WRONLY))
+
+
+def _make_overwritable(old_base: str, directory: str) -> None:
+    """複製で上書きする読み取り専用ファイルに書き込み権限を足す。
+
+    `migrate_assets` は元のモード（444 等）も引き継ぐので、一度保存した先へ戻ると
+    上書きできなくなる。
+    """
+    src = Path(old_base) / "assets"
+    dest = Path(directory) / "assets"
+    if not src.is_dir() or src.resolve() == dest.resolve():
+        return
+    for source in src.rglob("*"):
+        existing = dest / source.relative_to(src)
+        if existing.is_file() and not os.access(existing, os.W_OK):
+            existing.chmod(existing.stat().st_mode | stat.S_IWUSR)
