@@ -8,7 +8,7 @@
 
 使い方::
 
-    QT_QPA_PLATFORM=offscreen uv run --group agent python scripts/smoke_agent.py
+    QT_QPA_PLATFORM=offscreen uv run --no-sync python scripts/smoke_agent.py
 
 失敗時は非ゼロで終了する（CI 相当のローカルチェックに組み込める）。
 """

@@ -1,7 +1,7 @@
 """図の破綻を機械可読に検出する（Qt 非依存の純関数）。
 
 **なぜスナップショット経由なのか**: 判定そのものは座標と色の計算でしかないが、
-文字の実レイアウト採寸だけは Qt（`QFontMetricsF`）が要る。そこで
+文字の実レイアウト採寸だけは Qt（`text_outline.measure_text` の QTextLayout エンジン）が要る。そこで
 「GUI スレッドで採寸込みのスナップショットを作る」（`app/agent/diagnose.py`）と
 「スナップショットを解析する」（本モジュール）に割り、後者を Qt にも
 `Document` にも触らない純関数にしてある。この形なので、
@@ -115,7 +115,7 @@ class ObjectSnapshot:
     #: text / math の内容とサイズ。
     text: str = ""
     font_size: float = 0.0
-    #: GUI スレッドで `QFontMetricsF` により採寸した実レイアウト寸法 (w, h)。
+    #: GUI スレッドで `text_outline.measure_text` により採寸した実レイアウト寸法 (w, h)。
     text_layout_size: tuple[float, float] | None = None
     #: 内容にちょうど合う既定寸法 (w, h)。修正案の width/height に使う。
     text_natural_size: tuple[float, float] | None = None

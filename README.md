@@ -10,7 +10,7 @@
 
 ```bash
 uv sync --group dev --group sam --group agent
-uv run python main.py          # `uv run --no-sync python main.py` でも可
+uv run --no-sync python main.py
 ```
 
 注意: 素の `uv sync`（グループを並べ忘れた sync）は、`sam` / `agent` グループ（torch などの数 GB・mcp）を
@@ -26,5 +26,5 @@ venv から削除します。SAM3 を使わないなら `--group sam` は省い�
 ## テスト
 
 ```bash
-uv run pytest
+uv run --no-sync pytest
 ```

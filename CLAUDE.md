@@ -308,7 +308,11 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
 - **ロックと解除の導線**（2026-12-24）: ロック中は選択不可のまま。解除の導線はレイヤーパネルの
   錠ボタンと、キャンバス右クリックメニューの「ロック解除」（当たったロック済みオブジェクト 1 個を
   解除して選択）。同じ位置の項目は、ロック済みに当たっていないとき「ロック」（選択中をまとめて
-  1 undo でロック）。レイヤーパネルの行クリック後は行ハイライトを scene の実選択へ戻す。
+  1 undo でロック）。レイヤーパネルは、scene で選択できない行（ロック済み/非表示）から
+  `ItemIsSelectable` を外す。行クリックの後、行ハイライトと scene の選択が食い違うとき
+  （複数グループの一部を選ぶと `select_exactly` がグループ全体へ展開する）だけ、1 個の
+  `QItemSelection` でハイライトを合わせる。**毎回・行ごとの `setSelected` で書き戻さない**
+  （Qt が進行中の範囲選択を確定してしまい、Shift / Ctrl+ドラッグで範囲を縮められなくなる）。
 - **当たり判定（2026-08-21 項目11）**: `RectEllipseItem.shape()` は**塗りの有無で分岐**する——
   塗りあり（`fill` が非 None）は輪郭パスと帯の和、**塗りなしは輪郭沿いの帯（最小 8px）だけ**。
   Illustrator / Inkscape の標準挙動で、注釈用の枠に重なった線を掴めるようにするのが目的。
@@ -873,17 +877,17 @@ Claude Code  --stdio(MCP)-->  tools/charta_mcp.py   ← ここだけが mcp SDK 
 2. **1 RPC = 1 undo マクロ**（ラベル `AI: …`）。空マクロを作らない（`_LazyMacro` は最初の push で開く）。`begin_undo_group` / `end_undo_group` のような跨ぎ API は提供しない（閉じ忘れで人間の Ctrl+Z が恒久的に死ぬ）。
 3. **検証が全件通るまで 1 つも適用しない**（`app/agent/validate.py` は純粋関数）。エラーには `allowed` / `suggestion` / `corrected_call` を付ける。
 4. **`render_canvas` はファイルパスを返す。** MCP のインライン base64 画像はクライアント側でテキスト扱いになり数万トークン消費し、出力上限にも掛かる。
-5. **busy ゲート。** モーダルダイアログはネストしたイベントループを回すのでキューされたイベントは配送され続ける。「ダイアログ中は自然に止まる」は成り立たないため、変更系 RPC はモーダル / ドラッグ中 / crop / マスク編集を明示的に弾く（読み取り系は通す）。
+5. **busy ゲート。** モーダルダイアログはネストしたイベントループを回すのでキューされたイベントは配送され続ける。「ダイアログ中は自然に止まる」は成り立たないため、変更系 RPC はモーダル / ポップアップ / ドラッグ中 / 曲線の下書き / crop / マスク編集 / 曲線ノード編集 / テキスト編集を明示的に弾く（読み取り系は通す）。
 6. **サーバ側は int の id しか持ち越さない。** `_replace_document` 後は同じ id が別オブジェクトを指す（`Document.uid` / `revision` で検知できる）。
 7. `app/agent/schema.py` は `OBJECT_REGISTRY` + `PROPERTIES` + dataclass フィールドから**拒否リスト方式**でスキーマを生成する。「## 14」の手順で型を足せば、サーバに手を入れずにエージェントが新型を操作できる。
 
 ### 起動と登録
 
 ```bash
-uv run python main.py                              # 既定で自動 listen（UI はステータスバーの表示のみ）
-uv run python main.py --no-agent-server            # 無効化
-uv run python main.py --no-agent-exec              # charta_exec だけ無効化
-QT_QPA_PLATFORM=offscreen uv run python main.py    # ヘッドレスのエージェント常駐サービス
+uv run --no-sync python main.py                              # 既定で自動 listen（UI はステータスバーの表示のみ）
+uv run --no-sync python main.py --no-agent-server            # 無効化
+uv run --no-sync python main.py --no-agent-exec              # charta_exec だけ無効化
+QT_QPA_PLATFORM=offscreen uv run --no-sync python main.py    # ヘッドレスのエージェント常駐サービス
 
 uv sync --group dev --group sam --group agent      # agent は他グループと並べて sync（「## 3」の注意）
 claude mcp add charta -- uv run --directory <リポジトリ絶対パス> --no-sync python tools/charta_mcp.py

@@ -19,7 +19,8 @@ dev = [
     "pytest>=8.0",
 ]
 
-# SAM3 選択的マスキング（§9.5、任意・GPU 前提）。`uv sync --group sam` で導入。
+# SAM3 選択的マスキング（§9.5、任意・GPU 前提）。導入は他グループと並べて
+# `uv sync --group dev --group sam --group agent`（並べ忘れた sync は他グループを venv から削除する）。
 # 未導入でも本体は起動し、当該メニューが無効化されるだけ（app/ai/sam3.py の
 # is_available() 判定・遅延 import）。
 sam = [
@@ -31,7 +32,7 @@ sam = [
 
 # エージェント制御（§15）の MCP ブリッジ `tools/charta_mcp.py` 専用。
 # 本体（app/）はこのグループに一切依存しない——ブリッジは別プロセスで動き、
-# charta とは Unix ドメインソケットで話す。導入は `uv sync --group agent`。
+# charta とは Unix ドメインソケットで話す。導入は `uv sync --group dev --group sam --group agent`（sam は省略可）。
 # 上限を切るのは SDK 2.x で FastMCP -> MCPServer のリネームが進行中のため。
 agent = [
     "mcp>=1.28,<2",

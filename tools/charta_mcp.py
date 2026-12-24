@@ -35,8 +35,9 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - 依存グループ未導入時の案内
     print(
         "charta MCP ブリッジには mcp パッケージが必要です。\n"
-        "  uv sync --group agent\n"
-        "で導入してください（本体 charta 側には不要です）。",
+        "  uv sync --group dev --group sam --group agent\n"
+        "で導入してください（SAM3 を使わないなら --group sam は省略可。グループを並べ忘れた\n"
+        "sync は他グループを venv から削除します。本体 charta 側に mcp は不要です）。",
         file=sys.stderr,
     )
     raise
@@ -125,7 +126,8 @@ charta は研究図用の単ページ・ベクター作図アプリ（ローカ�
 - **人間の選択状態を奪わないこと。** 生成系の `select` は既定 false。
   指し示したいときは `highlight_objects`（一時マーカー。ドキュメントには何も足さない）。
 - 作ったオブジェクトには `name` を付ける。人間はレイヤーパネルでそれを見る。
-- `busy` が返ったら人間が操作中（ダイアログ・ドラッグ・crop / SAM3 マスク編集）。
+- `busy` が返ったら人間が操作中（ダイアログ・メニュー・ドラッグ・曲線の作図 / crop /
+  SAM3 マスク / 曲線ノード / テキストの編集）。
   `retry_after_ms` 待って再試行する。force しない。
 - すべての応答に `revision` が付く。呼び出しの間で飛んでいたら人間が編集したということなので、
   `get_scene` で読み直す。前提が崩れると困る変更には `expect_revision` を渡す。
@@ -229,7 +231,7 @@ class ChartaConnection:
                         "ok": False,
                         "code": "charta_not_running",
                         "message": "動作中の charta が見つかりません。",
-                        "hint": "charta を起動してください: uv run python main.py"
+                        "hint": "charta を起動してください: uv run --no-sync python main.py"
                         "（別インスタンスに繋ぎたい場合は CHARTA_SOCKET を設定）",
                         "searched": str(paths.runtime_dir()),
                     },
