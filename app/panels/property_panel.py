@@ -1217,9 +1217,8 @@ class PropertyPanel(QWidget):
             if checked == old_value:
                 return
             if (spec.key == "locked" and checked) or (spec.key == "visible" and not checked):
-                # 編集中の対象をロック/非表示にするなら、先に下書きを確定する
-                # （`CanvasScene.commit_edit_modes_for`。黙って捨てない）。
-                self.scene.commit_edit_modes_for(obj)
+                # 編集中の対象をロック/非表示にするなら、先に下書きを確定する（黙って捨てない）。
+                self._commit_edit_modes([obj])
             # チェックボックスのクリックも1回きりの離散コミット（レビュー3巡目
             # finding #9）。既定のまま（mergeable=True）だと2回クリックが
             # old=False/new=False の no-op 1エントリへ潰れ、Ctrl+Z が見た目
@@ -1947,8 +1946,7 @@ class PropertyPanel(QWidget):
             new_value = checkbox.isChecked()
             if (spec.key == "locked" and new_value) or (spec.key == "visible" and not new_value):
                 # 単一選択のチェックボックスと同じ: 編集中の対象は先に下書きを確定する。
-                for o in objs:
-                    self.scene.commit_edit_modes_for(o)
+                self._commit_edit_modes(objs)
             cmds: list[Any] = []
             for o in objs:
                 old_value = bool(getattr(o, spec.key))
@@ -2387,6 +2385,21 @@ class PropertyPanel(QWidget):
             return None
         old_geom = {k: getattr(obj, k) for k in follow}
         return SetGeometryCommand(self.scene.document, obj, follow, old_geom)
+
+    def _commit_edit_modes(self, objs: list[BaseObject]) -> None:
+        """`objs` を対象にした編集モードを確定する（`CanvasScene.commit_edit_modes_for`）。
+
+        確定は undo スタックへ push するので、`_push()` と同じく `_push_depth` で囲む。
+        マスクの確定は `mask_src` 依存の行を出現させてフォームの構造を変えるため、
+        囲まないと、クリックされたチェックボックス自身がそのシグナル処理中に破棄される
+        （過去に use-after-free で落ちた経路）。
+        """
+        self._push_depth += 1
+        try:
+            for obj in objs:
+                self.scene.commit_edit_modes_for(obj)
+        finally:
+            self._push_depth -= 1
 
     def _push(self, cmd: Any) -> None:
         if self.scene.undo_stack is None:

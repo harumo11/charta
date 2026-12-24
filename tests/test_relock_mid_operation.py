@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import shiboken6
 from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
@@ -538,6 +539,9 @@ def test_explicit_lock_or_hide_commits_the_draft_first(win, tmp_path, monkeypatc
         field = w.property_panel.field_widget_for("locked" if via == "panel_lock" else "visible")
         assert field is not None
         field.click()
+        # クリックされたチェックボックスは、自分のシグナル処理が終わるまで破棄されない
+        # （確定でフォームの構造が変わるマスクのケースで、同期的な作り直しが走っていた）。
+        assert shiboken6.isValid(field)
     QApplication.processEvents()
 
     assert not active()
