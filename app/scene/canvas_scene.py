@@ -225,6 +225,8 @@ class CanvasScene(QGraphicsScene):
     def on_object_changed(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
         """`document.set_values` の通知。対応 item をモデル値に同期する。"""
         self.sync_item(obj)
+        if ("locked" in keys or "visible" in keys) and (obj.locked or not obj.visible):
+            self._cancel_modes_for(obj)
         if "group_id" in keys and self._entered_group_id is not None:
             # グループ構成が変わった（group/ungroup の redo/undo、Ctrl+G 等を
             # 含む）。まず「入っている」グループのメンバーが 2 個未満に減って
@@ -440,6 +442,20 @@ class CanvasScene(QGraphicsScene):
     def active_mask_session(self) -> object | None:
         """SAM3 マスク編集セッションを返す（無ければ None）。"""
         return self._active_mask_session
+
+    def _cancel_modes_for(self, obj: BaseObject) -> None:
+        """obj がロック済み/非表示になったら、その編集モードをモデル変更なしで破棄する。
+
+        `undo()` の実行中にも呼ばれるので、キャンセル経路は undo スタックへ push しない。
+        """
+        item = self._items.get(obj.id)
+        if item is None:
+            return
+        if item is self._active_crop_item:
+            item.cancel_crop()
+        self._cancel_active_mask_session(item)
+        self._cancel_active_node_edit(item)
+        self._cancel_active_text_edit(item)
 
     def _cancel_active_mask_session(self, item: BaseItem | None = None) -> None:
         """セッションを cancel する。item 指定時は対象一致のときだけ。

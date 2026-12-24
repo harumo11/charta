@@ -268,6 +268,9 @@ class ImageItem(BoxItem):
         """
         if not self._crop_mode:
             return
+        if self.obj.locked or not self.obj.visible:
+            self.cancel_crop()
+            return
         new_crop = list(self._crop_overlay_px) if self._crop_overlay_px else None
         old_crop = list(self.obj.crop) if self.obj.crop else None
         old_width = self.obj.width

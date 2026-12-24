@@ -229,6 +229,9 @@ class CurveItem(BoxItem):
         """draft を確定する。points と（必要なら）x/y/width/height を 1 undo マクロで push する。"""
         if not self._node_edit_mode:
             return
+        if self.obj.locked or not self.obj.visible:
+            self.cancel_node_edit()
+            return
         overlay = self._overlay
         draft = overlay.draft_points() if overlay is not None else None
         old_points = [list(p) for p in self.obj.points]

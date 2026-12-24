@@ -11,13 +11,14 @@ from dataclasses import MISSING
 from dataclasses import fields as dataclass_fields
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainterPath, QPen, QTransform, QUndoCommand
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsLineItem,
     QGraphicsPathItem,
     QGraphicsRectItem,
+    QGraphicsSceneMouseEvent,
 )
 
 from app.commands.commands import AddObjectCommand, SetGeometryCommand, SetPropertyCommand
@@ -280,6 +281,12 @@ class ToolManager(QObject):
         # 種別に関係なく立てていると、`CanvasView.contextMenuEvent` の `is_interacting()`
         # ガードが右クリック1回目の合成イベントを常に捨ててしまう（項目5契約）。
         self._left_press_active: bool = False
+        # 選択ドラッグを「対象がロック/非表示/削除になった」ため途中で破棄した後、
+        # 左ボタンが離れるまで True。この間の move は消費する（Qt 既定のドラッグが
+        # 残りの選択アイテムを動かし、モデルと画面がずれるのを防ぐ）。
+        self._select_discarded: bool = False
+        # 選択ドラッグ開始時点で表示されていた移動対象の id。
+        self._select_visible_ids: set[int] = set()
         # ツール名 → press/move/release ハンドラのディスパッチテーブル。
         # rect/ellipse/line/arrow(_DRAW_TOOLS)は同一の _draw_* 三つ組を共有する。
         self._handlers: dict[str, _ToolHandlers] = {
@@ -328,9 +335,11 @@ class ToolManager(QObject):
         self._remember_style(obj)
 
     def on_object_removed(self, obj: BaseObject) -> None:  # noqa: ARG002
-        pass
+        self._discard_uneditable_select_drag()
 
     def on_object_changed(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
+        if "locked" in keys or "visible" in keys:
+            self._discard_uneditable_select_drag()
         if _STYLE_KEYS.intersection(keys):
             self._remember_style(obj)
 
@@ -559,6 +568,7 @@ class ToolManager(QObject):
             return False
         if self._is_left_press(event):
             self._left_press_active = True
+            self._select_discarded = False
         return handlers.press(event, scene_pos)
 
     def abort_lost_left_press(self) -> None:
@@ -581,8 +591,13 @@ class ToolManager(QObject):
         self._math_start = None
         self._connector_source_obj = None
         self._left_press_active = False
+        self._select_discarded = False
 
     def handle_mouse_move(self, event: Any, scene_pos: QPointF) -> bool:
+        if self._select_discarded:
+            buttons_getter = getattr(event, "buttons", None)
+            if not callable(buttons_getter) or buttons_getter() & Qt.MouseButton.LeftButton:
+                return True
         handlers = self._handlers.get(self._tool)
         if handlers is None:
             return False
@@ -596,6 +611,10 @@ class ToolManager(QObject):
             # release だけが来るケースがあり、そのボタンで無条件に降ろすと
             # 「左ドラッグ中に右クリック」で busy ゲートが開いてしまう。
             self._left_press_active = False
+            # release は消費しない: Qt 側のグラブと移動の初期位置表を畳ませる。
+            if self._select_discarded:
+                self._reset_qt_move_table()
+            self._select_discarded = False
         if handlers is None:
             return False
         return handlers.release(event, scene_pos)
@@ -761,6 +780,10 @@ class ToolManager(QObject):
         （二重実装によるドリフトを避けるため、ここへ抽出した）。
         """
         starts: dict[int, dict[str, Any]] = {}
+        # 非表示のグループメンバーは最初から移動対象（Option A）なので、「途中で
+        # 非表示になった」と区別するために開始時の表示状態を別に持つ（`starts` の
+        # 値はそのまま undo の旧幾何になるので混ぜない）。
+        self._select_visible_ids = {t.id for t in targets if t.visible}
         for target in targets:
             if getattr(target, "locked", False):
                 continue
@@ -1054,6 +1077,38 @@ class ToolManager(QObject):
             if live_kwargs:
                 set_live_points(**live_kwargs)
         return False
+
+    def _discard_uneditable_select_drag(self) -> None:
+        """ドラッグ対象が途中でロック/非表示/削除になったら、ドラッグ全体を破棄する。
+
+        モデル変更・undo push はしない（Ctrl+Z でロックに戻した場合に redo 履歴を
+        消さないため）。選択が外れただけでは破棄しない。
+        """
+        document = self.scene.document
+        for oid in self._select_start:
+            obj = document.object_by_id(oid)
+            if obj is None or obj.locked or (oid in self._select_visible_ids and not obj.visible):
+                break
+        else:
+            return
+        still_pressed = self._left_press_active
+        self._abort_select_drag()
+        # ボタンはまだ押されている（busy ゲートは閉じたままにする）。
+        self._left_press_active = still_pressed
+        self._select_discarded = still_pressed
+
+    def _reset_qt_move_table(self) -> None:
+        """Qt が持つ「ドラッグ開始時の item 位置」の表を空にする。
+
+        掴んだ item がドラッグ中に非表示/削除になると Qt はグラブを外し、release が
+        item に届かないため表が残る。残ったままだと次のドラッグのライブ表示が
+        (0,0) 基準へ飛ぶ。表は非公開なので、使い捨て item に release を配って
+        `QGraphicsItem.mouseReleaseEvent` に消させる。
+        """
+        probe = QGraphicsRectItem()
+        self.scene.addItem(probe)
+        self.scene.sendEvent(probe, QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseRelease))
+        self.scene.removeItem(probe)
 
     def _abort_select_drag(self) -> None:
         """選択ツールのドラッグ状態をモデル変更なしで破棄し、ライブ表示をモデルへ戻す。"""

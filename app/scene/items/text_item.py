@@ -571,6 +571,9 @@ class TextItem(BoxItem):
         """
         if not self._text_edit_mode:
             return
+        if self.obj.locked or not self.obj.visible:
+            self.cancel_text_edit()
+            return
         editor = self._editor
         if editor is not None:
             self._flush_pending_preedit(editor)

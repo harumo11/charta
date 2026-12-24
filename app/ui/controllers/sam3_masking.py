@@ -37,7 +37,9 @@ if TYPE_CHECKING:
     from app.ui.mask_edit_panel import MaskEditPanel
 
 _MENU_LABEL = "SAM3 マスク…"
-_DISABLED_TOOLTIP = "uv sync --group sam で torch/transformers を導入すると使えます"
+_DISABLED_TOOLTIP = (
+    "uv sync --group dev --group sam --group agent で torch/transformers を導入すると使えます"
+)
 _MACRO_TEXT = "SAM3 マスク"
 _LOADING_STATUS = "SAM3 モデルをロード中…（初回は数 GB のダウンロード）"
 _NO_PROMPT_STATUS = "テキストか矩形で対象を指定してください"
@@ -198,6 +200,9 @@ class MaskEditSession(QObject):
         """採用候補があればマスクを確定して終了する。無ければモデル変更なしで終了する。冪等。"""
         if self._closed:
             return
+        if self.obj.locked or not self.obj.visible:
+            self.cancel()
+            return
         mask = combined_mask_u8(self._candidates, self._image_size)
         if mask is not None:
             self._controller.commit_mask(
@@ -219,6 +224,9 @@ class MaskEditSession(QObject):
     def remove_mask(self) -> None:
         """既存マスクを解除して終了する（パネルの「マスクを解除」ボタン用）。冪等。"""
         if self._closed:
+            return
+        if self.obj.locked or not self.obj.visible:
+            self.cancel()
             return
         self._controller.commit_mask(
             self.obj, None, self._panel.overlay_color(), self._panel.overlay_opacity()
