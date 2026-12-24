@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.commands.commands import SetStylesCommand
+from app.commands.commands import SetPropertyCommand, SetStylesCommand
 from app.math.mathtext_render import set_math_fontset
 from app.model.document import Artboard, Document, Physical
 from app.model.objects import BaseObject
@@ -838,8 +838,13 @@ class MainWindow(QMainWindow):
             item = owner_item if owner_item is not None else item.parentItem()
         return None
 
-    def _build_canvas_context_menu(self) -> QMenu:
-        """右クリックメニューを exec 直前まで組み立てて返す（ヘッドレス検証のため分離）。"""
+    def _build_canvas_context_menu(self, *, hit_obj: BaseObject | None = None) -> QMenu:
+        """右クリックメニューを exec 直前まで組み立てて返す（ヘッドレス検証のため分離）。
+
+        `hit_obj` は右クリック位置の最上位オブジェクト。ロック済みのときだけ
+        ロック項目が「ロック解除」になる（ロック中は選択できないため、選択では
+        なく当たった対象で決める）。
+        """
         selected = self.scene.selected_objects()
         n = len(selected)
         has_group = any(obj.group_id is not None for obj in selected)
@@ -883,6 +888,12 @@ class MainWindow(QMainWindow):
         menu.addAction("グループ解除", self.ungroup_selected).setEnabled(has_group)
 
         menu.addSeparator()
+        if hit_obj is not None and hit_obj.locked:
+            menu.addAction("ロック解除", lambda: self._unlock_object(hit_obj))
+        else:
+            menu.addAction("ロック", lambda: self._lock_selected()).setEnabled(n >= 1)
+
+        menu.addSeparator()
         menu.addAction("全体表示", lambda: self.view.fit_to_artboard())
         return menu
 
@@ -915,7 +926,44 @@ class MainWindow(QMainWindow):
                     self.scene.clearSelection()
                     if item is not None:
                         item.setSelected(True)
-        self._build_canvas_context_menu().exec(global_pos)
+        # hit_obj はロック済みのときだけ渡す（引数なしでビルダーを差し替えるテストがある）。
+        if obj is not None and obj.locked:
+            menu = self._build_canvas_context_menu(hit_obj=obj)
+        else:
+            menu = self._build_canvas_context_menu()
+        menu.exec(global_pos)
+
+    def _lock_selected(self) -> None:
+        """選択中の全オブジェクトをロックする（何個でも 1 undo）。"""
+        # 最初のロックで選択が外れ始めるので、push の前に対象を確定しておく。
+        objs = self.scene.selected_objects()
+        if not objs:
+            return
+        self.undo_stack.beginMacro("ロック")
+        try:
+            for obj in objs:
+                self.undo_stack.push(
+                    SetPropertyCommand(
+                        self.scene.document, obj, "locked", True, False, mergeable=False
+                    )
+                )
+        finally:
+            self.undo_stack.endMacro()
+
+    def _unlock_object(self, obj: BaseObject) -> None:
+        """`obj` 1 個のロックを解除して選択する（選択は undo 対象外）。"""
+        self.undo_stack.push(
+            SetPropertyCommand(
+                self.scene.document,
+                obj,
+                "locked",
+                False,
+                True,
+                text="ロック解除",
+                mergeable=False,
+            )
+        )
+        self.scene.select_exactly([obj])
 
     # ------------------------------------------------------------------
     # アートボード設定（P2契約 §5・M7契約 §9物理サイズプリセット）

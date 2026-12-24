@@ -273,3 +273,8 @@ class LayerPanel(QWidget):
             self.scene.select_exactly(objs)
         finally:
             self._updating = False
+        # ロック済み/非表示のオブジェクトは scene 側で選択できない。上の
+        # `_updating` 中は逆同期が抑止されるので、ここで行ハイライトを scene の
+        # 実選択へ戻す（`_sync_selection_from_scene` はリストのシグナルを止めて
+        # 書くので、この slot へは再入しない）。
+        self._sync_selection_from_scene()
