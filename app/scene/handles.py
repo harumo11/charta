@@ -932,9 +932,15 @@ class _AnchorDotSet:
         auto_dot.set_highlighted(current == "nearest")
 
     def _rebuild(self, connected: dict[str, dict[str, Point]]) -> None:
+        # `detach()` は `active_handle_owner` を消すが、作り直しではセットは生きていて
+        # 端点ドラッグも続きうる。消えたままだと release 取りこぼしの自己修復が届かない。
+        scene = self.parent_item.scene()
+        active = getattr(scene, "active_handle_owner", None)
         for handle in self.dots.values():
             handle.detach()
         self.dots.clear()
+        if active is self.owner:
+            scene.active_handle_owner = active
         for which, anchor_set in connected.items():
             current = self.parent_item.current_anchor(which)
             for name, (px, py) in anchor_set.items():

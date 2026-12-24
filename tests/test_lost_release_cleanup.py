@@ -8,6 +8,7 @@ R5-2: 作図ツールの下書きが取りこぼし後も残り、busy ゲート
 from __future__ import annotations
 
 import pytest
+import shiboken6
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
@@ -379,3 +380,86 @@ def test_anchor_dot_press_is_not_an_endpoint_drag(win):
     assert con.source_anchor == "top"  # ドットに当たっている
     assert hs._dragging is False
     _send(w, QEvent.Type.MouseButtonRelease, pos, LEFT, NOB)
+
+
+@pytest.mark.parametrize("path", ["invalid_item", "remove_item", "replace_document"])
+@pytest.mark.parametrize("kind", ["resize", "rotate", "line", "connector"])
+def test_destroy_mid_drag_when_item_is_gone(win, kind, path):
+    """所有者 item が破棄済み・シーン離脱済みでも、ドラッグ中の破棄は例外を出さない。"""
+    w = win
+    obj, item, handle, (dx, dy) = _setup_drag_target(w, kind)
+    stale = item._handles
+    x, y = _handle_pos(handle)
+    _send(w, QEvent.Type.MouseButtonPress, (x, y), LEFT, LEFT)
+    _send(w, QEvent.Type.MouseMove, (x + dx, y + dy), NOB, LEFT)
+    assert w.scene.active_handle_owner is stale
+
+    if path == "invalid_item":
+        w.scene._items.pop(obj.id)
+        shiboken6.delete(item)
+        stale.destroy()
+        stale.cancel_drag()
+    elif path == "remove_item":
+        w.scene.removeItem(item)
+    else:
+        w._replace_document(Document())
+    QTest.qWait(1)
+
+    assert stale._destroyed
+    assert [h for h in _handles(w) if h.owner is stale] == []
+    if path != "invalid_item":
+        # item が生きていればライブ値も戻っている
+        assert shiboken6.isValid(item)
+        _assert_view_matches_model(obj, item, kind)
+        assert not w.scene.snap_guides
+    index, count = w.undo_stack.index(), w.undo_stack.count()
+    _send(w, QEvent.Type.MouseButtonRelease, (x + dx, y + dy), LEFT, NOB)
+    QTest.qWait(1)
+    assert (w.undo_stack.index(), w.undo_stack.count()) == (index, count)
+
+
+@pytest.mark.parametrize("kind", ["line", "connector"])
+def test_lost_release_after_anchor_dots_rebuild_mid_drag(win, kind):
+    """ドラッグ中にアンカードットが作り直されても、release 取りこぼしの自己修復が届く。"""
+    w = win
+    d = w.scene.document
+    r = RectObject(id=d.new_id(), x=300, y=300, width=100, height=80)
+    w.undo_stack.push(AddObjectCommand(d, r))
+    if kind == "line":
+        obj = LineObject(id=d.new_id(), type="arrow", p1=[300, 600], p2=[500, 650])
+        bind_attr = "p1_id"
+    else:
+        obj = ConnectorObject(
+            id=d.new_id(), source_point=[300, 600], target_point=[500, 650], routing="straight"
+        )
+        bind_attr = "source_id"
+    w.undo_stack.push(AddObjectCommand(d, obj))
+    w.undo_stack.push(SetPropertyCommand(d, obj, bind_attr, r.id, None))
+    item = w.scene.item_for(obj)
+    item.setSelected(True)
+    QTest.qWait(1)
+    stale = item._handles
+    assert stale._anchor_dots
+    handle = stale._handles["p2"] if kind == "line" else stale._endpoint_handles["target"]
+
+    def shown_end():
+        if kind == "line":
+            return tuple(item.live_geometry()["p2"])
+        return tuple(item.endpoint_scene_points()[1])
+
+    x, y = _handle_pos(handle)
+    _send(w, QEvent.Type.MouseButtonPress, (x, y), LEFT, LEFT)
+    _send(w, QEvent.Type.MouseMove, (x + 60, y + 40), NOB, LEFT)
+    w.undo_stack.undo()  # 接着が外れてドットの構成が変わる
+    assert not stale._anchor_dots  # 作り直された
+    assert w.scene.active_handle_owner is stale
+    _send(w, QEvent.Type.MouseMove, (x + 80, y + 50), NOB, LEFT)
+    assert shown_end() != (500, 650)
+    index, count = w.undo_stack.index(), w.undo_stack.count()
+    _send(w, QEvent.Type.MouseMove, (x + 120, y + 70), NOB, NOB)  # release 取りこぼし
+    QTest.qWait(1)
+    assert not stale._destroyed
+    assert shown_end() == (500, 650)
+    assert _handle_pos(handle) == (500, 650)
+    assert w.scene.active_handle_owner is None
+    assert (w.undo_stack.index(), w.undo_stack.count()) == (index, count)
