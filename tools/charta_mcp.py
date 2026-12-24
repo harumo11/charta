@@ -45,6 +45,21 @@ except ModuleNotFoundError:  # pragma: no cover - 依存グループ未導入時
 CONNECT_TIMEOUT_S = 3.0
 CALL_TIMEOUT_S = 120.0
 
+#: 送信後に失敗しても再送してよいメソッド（状態を変えない）。
+#: `app/agent/host.py` は PySide6 を import するため複製している（一致はテストで固定）。
+READ_ONLY_METHODS: frozenset[str] = frozenset(
+    {
+        "describe_state",
+        "describe_schema",
+        "get_scene",
+        "get_svg",
+        "render",
+        "critique",
+        "export_file",
+        "get_job",
+    }
+)
+
 INSTRUCTIONS = """\
 charta は研究図用の単ページ・ベクター作図アプリ（ローカル版「1 ページだけの PowerPoint」）。
 あなたが編集しているのは、人間が今まさに開いているドキュメントである。変更は即座に画面へ反映され、
@@ -146,9 +161,9 @@ class ChartaError(Exception):
     """charta 側から返ったエラー、または接続不良。メッセージは JSON。"""
 
 
-def _lost(message: str) -> str:
+def _lost(message: str, code: str = "connection_lost") -> str:
     return json.dumps(
-        {"ok": False, "code": "connection_lost", "message": message},
+        {"ok": False, "code": code, "message": message},
         ensure_ascii=False,
     )
 
@@ -257,14 +272,18 @@ class ChartaConnection:
             ) from exc
         sock.settimeout(CALL_TIMEOUT_S)
         self._sock = sock
-        self._file = sock.makefile("rwb")
+        self._file = sock.makefile("rb")  # 読み取り専用。送信は生ソケット
         self._path = path
 
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        """1 回だけ再接続してリトライする（charta の再起動をまたいでも自力で復帰する）。"""
+        """失敗したら 1 回だけ再接続して再送する（charta の再起動をまたいでも復帰する）。
+
+        ただし変更系は、要求が charta に届いた可能性があれば再送しない（二重適用になる）。
+        """
         for attempt in (0, 1):
             if self._sock is None:
                 self._connect()
+            assert self._sock is not None and self._file is not None
             self._next_id += 1
             request = {
                 "jsonrpc": "2.0",
@@ -272,31 +291,41 @@ class ChartaConnection:
                 "method": method,
                 "params": {k: v for k, v in params.items() if v is not None},
             }
+            payload = memoryview(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
+            sent = 0
             try:
-                assert self._file is not None
-                self._file.write(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
-                self._file.flush()
+                # 判定基準: カーネルが 1 バイトでも受理したら「届いた可能性あり」。
+                # バッファ付き write/flush では受理量が分からないので send() で数える。
+                while sent < len(payload):
+                    sent += self._sock.send(payload[sent:])
                 line = self._file.readline()
-            except (OSError, AssertionError):
-                self.close()
-                if attempt == 0:
-                    continue
-                raise ChartaError(_lost("charta との接続が切れました")) from None
-            if not line:
-                self.close()
-                if attempt == 0:
-                    continue
-                raise ChartaError(_lost("charta が応答しません"))
-            response = json.loads(line)
-            if "error" in response:
-                data = response["error"].get("data") or {
-                    "ok": False,
-                    "code": "rpc_error",
-                    "message": response["error"].get("message", ""),
-                }
-                raise ChartaError(json.dumps(data, ensure_ascii=False))
-            return response["result"]
-        raise AssertionError("unreachable")
+                # 改行で終わらない行は、応答の途中で切れたもの。
+                failure = None if line.endswith(b"\n") else "charta が応答しません"
+            except OSError as exc:
+                failure = f"charta との接続が切れました（{exc}）"
+            if failure is None:
+                break
+            self.close()
+            if sent and method not in READ_ONLY_METHODS:
+                raise ChartaError(
+                    _lost(
+                        f"{failure}。{method} の要求は届いた可能性があり、結果は不明です。"
+                        "再送する前に get_scene / describe_state の revision で"
+                        "状態を確かめること。",
+                        code="result_unknown",
+                    )
+                )
+            if attempt:
+                raise ChartaError(_lost(failure))
+        response = json.loads(line)
+        if "error" in response:
+            data = response["error"].get("data") or {
+                "ok": False,
+                "code": "rpc_error",
+                "message": response["error"].get("message", ""),
+            }
+            raise ChartaError(json.dumps(data, ensure_ascii=False))
+        return response["result"]
 
 
 _conn = ChartaConnection()
