@@ -457,6 +457,27 @@ class CanvasScene(QGraphicsScene):
         self._cancel_active_node_edit(item)
         self._cancel_active_text_edit(item)
 
+    def commit_edit_modes_for(self, obj: BaseObject) -> None:
+        """obj を対象にした編集モード（crop / マスク / ノード / テキスト）を確定する。
+
+        パネルが obj を**明示的に**ロック/非表示にする直前に呼ぶ（コマンドを push する前）。
+        呼ばないと、ロック/非表示になった時点で `_cancel_modes_for` が下書きを破棄する
+        （undo でロックに戻った場合はそれが正しいが、本人のクリックでは「外側クリック＝確定」
+        と食い違い、入力中の本文が黙って消える）。対象でない編集モードには触れない。
+        """
+        item = self._items.get(obj.id)
+        if item is None:
+            return
+        if item is self._active_crop_item:
+            item.commit_crop()
+        session = self._active_mask_session
+        if session is not None and getattr(session, "image_item", None) is item:
+            session.commit()
+        if item is self._active_node_edit_item:
+            item.commit_node_edit()
+        if item is self._active_text_edit_item:
+            item.commit_text_edit()
+
     def _cancel_active_mask_session(self, item: BaseItem | None = None) -> None:
         """セッションを cancel する。item 指定時は対象一致のときだけ。
 

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -210,6 +210,34 @@ def test_body_drag_without_interruption_commits(win):
     assert (r.x, r.y) == pytest.approx((330, 330))
 
 
+@pytest.mark.parametrize("how", ["none", "lock", "hide", "delete"])
+def test_drag_after_lost_release_starts_from_model(win, how):
+    """release を取りこぼした後の次のドラッグが (0,0) 基準へ飛ばない（吸着 OFF）。"""
+    w = win
+    d = w.scene.document
+    fresh = _add(w, RectObject(id=d.new_id(), x=300, y=600, width=100, height=60))
+    r = _add(
+        w,
+        RectObject(id=d.new_id(), x=300, y=300, width=200, height=100),
+        how if how in BLOCKERS else None,
+    )
+    w.scene.item_for(r).setSelected(True)
+    _send(w, PRESS, (400, 350), LEFT, LEFT)
+    _send(w, MOVE, (430, 380), NOB, LEFT)
+    if how != "none":
+        w.undo_stack.undo()
+        _send(w, MOVE, (440, 390), NOB, LEFT)
+    _send(w, MOVE, (450, 400), NOB, NOB)  # release は届かない
+    assert not w.tool_manager.is_interacting()
+
+    w.scene.clearSelection()
+    _send(w, PRESS, (350, 630), LEFT, LEFT)
+    _send(w, MOVE, (383, 663), NOB, LEFT)
+    assert _screen(w, fresh) == pytest.approx([333, 633])
+    _send(w, RELEASE, (383, 663), LEFT, NOB)
+    assert (fresh.x, fresh.y) == pytest.approx((333, 633))
+
+
 def test_body_drag_is_discarded_when_a_target_is_removed(win):
     w = win
     d = w.scene.document
@@ -400,3 +428,124 @@ def test_edit_mode_without_interruption_commits(win, tmp_path, monkeypatch, mode
     commit()
     assert not active()
     assert _snapshot(w) != model
+
+
+# ---------------------------------------------------------------------------
+# 破棄から release までの間に Qt が item を動かし直す経路（押したままのホイールズーム）
+# ---------------------------------------------------------------------------
+
+
+def _wheel_zoom(w, sp):
+    """ボタンを押したままのホイール。QGraphicsView は最後の MouseMove を再生する。"""
+    vp = w.view.viewport()
+    p = w.view.mapFromScene(QPointF(*sp))
+    event = QWheelEvent(
+        QPointF(p),
+        QPointF(vp.mapToGlobal(p)),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        LEFT,
+        CTRL,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(vp, event)
+
+
+@pytest.mark.parametrize("snap", [False, True])
+@pytest.mark.parametrize("grabbed_goes_away", [False, True])
+def test_wheel_zoom_after_discard_does_not_leave_screen_off_model(win, snap, grabbed_goes_away):
+    """破棄後の再生 MouseMove で動いた item も、release でモデルの位置へ戻る。
+
+    `grabbed_goes_away` は、掴んだ item がさらに undo で消える場合（release が item に
+    届かず、Qt の移動開始位置表が残る。次のドラッグのライブ表示が (0,0) 基準へ飛ぶ）。
+    """
+    w = win
+    d = w.scene.document
+    w.scene.set_snap_enabled(snap)
+    fresh = _add(w, RectObject(id=d.new_id(), x=300, y=600, width=100, height=60))
+    grabbed = _add(w, RectObject(id=d.new_id(), x=600, y=300, width=100, height=100))
+    relocked = _add(w, RectObject(id=d.new_id(), x=300, y=300, width=200, height=100), "lock")
+    for o in (grabbed, relocked):
+        w.scene.item_for(o).setSelected(True)
+    QTest.qWait(1)
+
+    _send(w, PRESS, (650, 350), LEFT, LEFT)
+    _send(w, MOVE, (680, 380), NOB, LEFT)
+    QTest.keyClick(w.view, Qt.Key.Key_Z, CTRL)
+    assert relocked.locked
+    _send(w, MOVE, (700, 400), NOB, LEFT)
+    _wheel_zoom(w, (700, 400))
+    if grabbed_goes_away:
+        QTest.keyClick(w.view, Qt.Key.Key_Z, CTRL)
+        QTest.keyClick(w.view, Qt.Key.Key_Z, CTRL)
+        assert grabbed not in d.objects
+    _send(w, RELEASE, (700, 400), LEFT, NOB)
+    QTest.qWait(1)
+
+    for o in (grabbed, relocked):
+        if o in d.objects:
+            assert _screen(w, o) == pytest.approx(_model_geometry(o))
+
+    # 次のドラッグのライブ表示が飛ばない。
+    w.scene.clearSelection()
+    start = (350, 630)
+    _send(w, PRESS, start, LEFT, LEFT)
+    _send(w, MOVE, (start[0] + 33, start[1] + 33), NOB, LEFT)
+    live = _screen(w, fresh)
+    _send(w, RELEASE, (start[0] + 33, start[1] + 33), LEFT, NOB)
+    assert live == pytest.approx([fresh.x, fresh.y], abs=1.5)
+    assert fresh.x == pytest.approx(333, abs=10.0)  # 吸着 ON では数 px 寄ることがある
+
+
+# ---------------------------------------------------------------------------
+# 本人がパネルでロック/非表示にした場合は、破棄ではなく確定してから反映する
+# ---------------------------------------------------------------------------
+
+
+def _layer_button(w, obj, name):
+    lst = w.layer_panel._list
+    for i in range(lst.count()):
+        item = lst.item(i)
+        if item.data(Qt.ItemDataRole.UserRole) == obj.id:
+            return getattr(lst.itemWidget(item), name)
+    raise AssertionError(f"row not found: {obj.id}")
+
+
+_EDITED_KEY = {"node": "points", "crop": "crop", "mask": "mask_src", "text": "text"}
+
+
+@pytest.mark.parametrize("via", ["layer_lock", "layer_hide", "panel_lock", "panel_hide"])
+@pytest.mark.parametrize("mode", MODES)
+def test_explicit_lock_or_hide_commits_the_draft_first(win, tmp_path, monkeypatch, mode, via):
+    """編集中にパネルの表示/ロックを押しても、入力中の下書きは黙って消えない。
+
+    undo でロックに戻った場合（上のテスト群）は破棄が正しいが、本人のクリックは
+    「外側クリック＝確定」と同じ扱いにする（確定 → ロック/非表示の順。undo 2 回で戻る）。
+    """
+    w = win
+    active, _commit = _start(w, mode, None, tmp_path, monkeypatch)
+    obj = w.scene.document.objects[0]
+    key = _EDITED_KEY[mode]
+    before = obj.to_dict()[key]
+    assert active()
+
+    if via == "layer_lock":
+        _layer_button(w, obj, "_locked_cb").click()
+    elif via == "layer_hide":
+        _layer_button(w, obj, "_visible_cb").click()
+    else:
+        field = w.property_panel.field_widget_for("locked" if via == "panel_lock" else "visible")
+        assert field is not None
+        field.click()
+    QApplication.processEvents()
+
+    assert not active()
+    assert obj.locked if via.endswith("lock") else not obj.visible
+    assert obj.to_dict()[key] != before  # 下書きは確定されている
+
+    # ロック/非表示だけを取り消すと、確定した内容は残る。
+    w.undo_stack.undo()
+    QApplication.processEvents()
+    assert not obj.locked and obj.visible
+    assert obj.to_dict()[key] != before

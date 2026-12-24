@@ -1216,6 +1216,10 @@ class PropertyPanel(QWidget):
             old_value = getattr(obj, spec.key)
             if checked == old_value:
                 return
+            if (spec.key == "locked" and checked) or (spec.key == "visible" and not checked):
+                # 編集中の対象をロック/非表示にするなら、先に下書きを確定する
+                # （`CanvasScene.commit_edit_modes_for`。黙って捨てない）。
+                self.scene.commit_edit_modes_for(obj)
             # チェックボックスのクリックも1回きりの離散コミット（レビュー3巡目
             # finding #9）。既定のまま（mergeable=True）だと2回クリックが
             # old=False/new=False の no-op 1エントリへ潰れ、Ctrl+Z が見た目
@@ -1941,6 +1945,10 @@ class PropertyPanel(QWidget):
             # ユーザー操作後は2状態に戻す。
             checkbox.setTristate(False)
             new_value = checkbox.isChecked()
+            if (spec.key == "locked" and new_value) or (spec.key == "visible" and not new_value):
+                # 単一選択のチェックボックスと同じ: 編集中の対象は先に下書きを確定する。
+                for o in objs:
+                    self.scene.commit_edit_modes_for(o)
             cmds: list[Any] = []
             for o in objs:
                 old_value = bool(getattr(o, spec.key))

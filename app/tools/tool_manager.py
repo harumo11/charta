@@ -285,6 +285,8 @@ class ToolManager(QObject):
         # 左ボタンが離れるまで True。この間の move は消費する（Qt 既定のドラッグが
         # 残りの選択アイテムを動かし、モデルと画面がずれるのを防ぐ）。
         self._select_discarded: bool = False
+        # 破棄したドラッグの対象 id。release 時にもう一度モデルへ同期する（下記）。
+        self._select_discarded_ids: tuple[int, ...] = ()
         # 選択ドラッグ開始時点で表示されていた移動対象の id。
         self._select_visible_ids: set[int] = set()
         # ツール名 → press/move/release ハンドラのディスパッチテーブル。
@@ -569,6 +571,7 @@ class ToolManager(QObject):
         if self._is_left_press(event):
             self._left_press_active = True
             self._select_discarded = False
+            self._select_discarded_ids = ()
         return handlers.press(event, scene_pos)
 
     def abort_lost_left_press(self) -> None:
@@ -592,6 +595,7 @@ class ToolManager(QObject):
         self._connector_source_obj = None
         self._left_press_active = False
         self._select_discarded = False
+        self._select_discarded_ids = ()
 
     def handle_mouse_move(self, event: Any, scene_pos: QPointF) -> bool:
         if self._select_discarded:
@@ -611,10 +615,17 @@ class ToolManager(QObject):
             # release だけが来るケースがあり、そのボタンで無条件に降ろすと
             # 「左ドラッグ中に右クリック」で busy ゲートが開いてしまう。
             self._left_press_active = False
-            # release は消費しない: Qt 側のグラブと移動の初期位置表を畳ませる。
             if self._select_discarded:
+                # 破棄から release までの間に Qt が item を動かし直すことがある（ボタンを
+                # 押したままのホイールズームは最後の MouseMove を再生し、Python の
+                # mouseMoveEvent を通らない）。画面をもう一度モデルへ戻し、Qt の
+                # 移動開始位置表もここで空にする（`_abort_select_drag` の時点で空にした表を
+                # その再生が作り直すため、両方で要る）。
+                self._resync_discarded_drag()
                 self._reset_qt_move_table()
+            # release は消費しない: Qt 側のグラブを畳ませる。
             self._select_discarded = False
+            self._select_discarded_ids = ()
         if handlers is None:
             return False
         return handlers.release(event, scene_pos)
@@ -1092,10 +1103,25 @@ class ToolManager(QObject):
         else:
             return
         still_pressed = self._left_press_active
+        discarded_ids = tuple(self._select_start)
         self._abort_select_drag()
         # ボタンはまだ押されている（busy ゲートは閉じたままにする）。
         self._left_press_active = still_pressed
         self._select_discarded = still_pressed
+        self._select_discarded_ids = discarded_ids if still_pressed else ()
+
+    def _resync_discarded_drag(self) -> None:
+        """破棄したドラッグの対象の画面を、モデルの値へもう一度戻す（undo なし）。"""
+        document = self.scene.document
+        for oid in self._select_discarded_ids:
+            obj = document.object_by_id(oid)
+            item = self.scene.item_for(obj) if obj is not None else None
+            if item is None:
+                continue
+            for name in ("clear_live_points", "clear_live", "sync_from_model"):
+                fn = getattr(item, name, None)
+                if callable(fn):
+                    fn()
 
     def _reset_qt_move_table(self) -> None:
         """Qt が持つ「ドラッグ開始時の item 位置」の表を空にする。
@@ -1136,6 +1162,8 @@ class ToolManager(QObject):
                     fn()
         # busy ゲート（`is_interacting`）が開きっぱなしにならないよう押下フラグも降ろす。
         self._left_press_active = False
+        # release が来ない経路（取りこぼし）でも Qt の移動開始位置表を残さない。
+        self._reset_qt_move_table()
 
     def _select_release(self, event: Any, scene_pos: QPointF) -> bool:
         start_pos = self._select_press_pos

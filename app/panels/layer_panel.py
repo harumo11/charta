@@ -211,6 +211,9 @@ class LayerPanel(QWidget):
             old_value = obj.visible
             if checked == old_value:
                 return
+            if not checked:
+                # 編集中の対象を非表示にするなら、先に下書きを確定する（黙って捨てない）。
+                self.scene.commit_edit_modes_for(obj)
             # 離散操作なので統合しない（プロパティパネルのチェックボックスと同じ。
             # 統合すると表示 OFF→ON の 2 回が no-op として消え、次の Ctrl+Z が
             # 無関係な直前の操作を取り消す。レビュー4巡目 minor）。
@@ -224,6 +227,9 @@ class LayerPanel(QWidget):
             old_value = obj.locked
             if checked == old_value:
                 return
+            if checked:
+                # 編集中の対象をロックするなら、先に下書きを確定する（黙って捨てない）。
+                self.scene.commit_edit_modes_for(obj)
             self._push(
                 SetPropertyCommand(
                     self.scene.document, obj, "locked", checked, old_value, mergeable=False
