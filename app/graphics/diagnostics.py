@@ -33,6 +33,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -143,6 +144,18 @@ class ObjectSnapshot:
     #: line / arrow / connector の線幅と、線が描かれるか（`strokes.is_stroked`）。
     line_width: float = 0.0
     line_stroked: bool = True
+    #: コネクタの経路全体の外接矩形（`box` は端点の矩形）。はみ出しの検査が使う。
+    route_box: Box | None = None
+    #: 両端が固定点のコネクタを (dx, dy) 平行移動して経路を解き直した外接矩形。
+    #: 移動の修正案が所見を消すかを確かめるのに使う。それ以外の型・接続ありは None。
+    moved_route_box: Callable[[float, float], Box] | None = field(default=None, compare=False)
+
+    @property
+    def drawn_box(self) -> Box:
+        """描かれる範囲の外接矩形（回転後。コネクタは経路全体）。"""
+        if self.route_box is not None:
+            return self.route_box
+        return bx.rotated_aabb(self.box, self.rotation)
 
     @property
     def areal(self) -> bool:
@@ -319,6 +332,14 @@ def _label_bounds_findings(
     ]
 
 
+def box_inside_artboard(box: Box, artboard_width: float, artboard_height: float) -> bool:
+    """`check_bounds` の `offscreen` にも `clipped` にもならない矩形か。"""
+    x, y, w, h = box
+    if x + w < 0.0 or y + h < 0.0 or x > artboard_width or y > artboard_height:
+        return False
+    return max(_overflow(box, artboard_width, artboard_height).values()) <= CLIP_TOLERANCE_PX
+
+
 def check_bounds(
     snapshot: DocumentSnapshot, *, offscreen: bool, degenerate: bool, clipped: bool
 ) -> list[dict]:
@@ -338,7 +359,7 @@ def check_bounds(
     for obj in snapshot.objects:
         if not obj.visible:
             continue
-        x, y, w, h = bx.rotated_aabb(obj.box, obj.rotation)
+        x, y, w, h = obj.drawn_box
         if x + w < 0.0 or y + h < 0.0 or x > aw or y > ah:
             if offscreen:
                 findings.append(

@@ -17,6 +17,7 @@ from PySide6.QtGui import QFont
 from app.export.text_outline import normalize_text
 from app.graphics.polyline import Point, label_anchor
 from app.graphics.routing import (
+    connector_route_bounding_box,
     line_endpoints_from_model,
     model_connector_route,
     resolved_bounding_box,
@@ -71,12 +72,16 @@ def model_label_box(document: Any, obj: Any) -> Box | None:
 
 
 def visual_bounding_box(document: Any, obj: Any) -> Box:
-    """見た目の外接矩形 = `resolved_bounding_box` とラベルの箱の和。
+    """見た目の外接矩形 = 線・図形の矩形とラベルの箱の和。
 
-    切り出し・ハイライトなど「写っているものを漏らさない」用途向け。整列・配置には
+    コネクタは端点の矩形（`resolved_bounding_box`）ではなく経路全体の矩形を使う
+    （回り込む経路は端点の矩形の外へ出る）。切り出し・ハイライトなど「写っているものを漏らさない」用途向け。整列・配置には
     幾何だけの `resolved_bounding_box` を使うこと。
     """
-    x, y, w, h = resolved_bounding_box(document, obj)
+    if getattr(obj, "GEOMETRY", "box") == "connector":
+        x, y, w, h = connector_route_bounding_box(document, obj)
+    else:
+        x, y, w, h = resolved_bounding_box(document, obj)
     label = model_label_box(document, obj)
     if label is None:
         return (x, y, w, h)

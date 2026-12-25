@@ -29,8 +29,13 @@ import numpy as np
 
 from app.graphics import boxes as bx
 from app.graphics import diagnostics
+from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import label_anchor, project_onto_polyline
-from app.graphics.routing import resolved_bounding_box
+from app.graphics.routing import (
+    connector_route,
+    connector_route_bounding_box,
+    resolved_bounding_box,
+)
 from app.graphics.strokes import FILL_TYPES, is_stroked
 
 if TYPE_CHECKING:
@@ -39,6 +44,8 @@ if TYPE_CHECKING:
 
 CHECK_NAMES = diagnostics.CHECK_NAMES
 
+#: コネクタの経路全体の矩形を見る検査。
+_CHECKS_NEEDING_ROUTE_BOX = frozenset({"offscreen", "clipped"})
 #: 文字採寸が必要な検査。これ以外しか要求されていないなら採寸しない。
 _CHECKS_NEEDING_TEXT_METRICS = frozenset({"text_overflow"})
 #: 線のラベルの箱（採寸が要る）を見る検査。
@@ -84,6 +91,36 @@ def _text_sizes(obj: BaseObject) -> tuple[tuple[float, float] | None, tuple[floa
     return (layout_size, default_text_size(obj.text, font))
 
 
+def _moved_route_box(document: Document, obj: BaseObject) -> Callable[[float, float], Any] | None:
+    """両端が固定点のコネクタを平行移動した後の経路の外接矩形を解く関数。
+
+    接続ありのコネクタは `move_objects` で端点が動かないので None。関数は
+    `Document` を参照せず、写した値だけで解く（`critique(async_=True)` の
+    ワーカースレッドから呼ばれる）。
+    """
+    if obj.source_id is not None or obj.target_id is not None:
+        return None
+    conn = dataclasses.replace(
+        obj,
+        source_point=[float(v) for v in obj.source_point],
+        target_point=[float(v) for v in obj.target_point],
+    )
+    obstacles = collect_obstacles(document, obj) if obj.routing == "orthogonal" else []
+
+    def solve(dx: float, dy: float) -> tuple[float, float, float, float]:
+        moved = dataclasses.replace(
+            conn,
+            source_point=[conn.source_point[0] + dx, conn.source_point[1] + dy],
+            target_point=[conn.target_point[0] + dx, conn.target_point[1] + dy],
+        )
+        points = connector_route(moved, None, None, obstacles)
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+    return solve
+
+
 def _object_snapshot(
     document: Document,
     obj: BaseObject,
@@ -91,6 +128,7 @@ def _object_snapshot(
     *,
     measure_text: bool,
     measure_labels: bool,
+    measure_routes: bool,
 ) -> diagnostics.ObjectSnapshot:
     layout_size: tuple[float, float] | None = None
     natural_size: tuple[float, float] | None = None
@@ -113,6 +151,11 @@ def _object_snapshot(
         tobj = label_text_object(obj, points) if has_text else None
         if tobj is not None:
             label_box = (tobj.x, tobj.y, tobj.width, tobj.height)
+    route_box = None
+    moved_route_box = None
+    if measure_routes and obj.type == "connector":
+        route_box = connector_route_bounding_box(document, obj)
+        moved_route_box = _moved_route_box(document, obj)
     return diagnostics.ObjectSnapshot(
         id=obj.id,
         type=obj.type,
@@ -142,6 +185,8 @@ def _object_snapshot(
         arrow_size=float(getattr(obj, "arrow_size", 0.0) or 0.0) if labeled else 0.0,
         line_width=float(obj.stroke_width) if labeled else 0.0,
         line_stroked=is_stroked(obj) if labeled else True,
+        route_box=route_box,
+        moved_route_box=moved_route_box,
     )
 
 
@@ -155,6 +200,7 @@ def build_snapshot(
     enabled = set(CHECK_NAMES if checks is None else checks)
     measure_text = bool(enabled & _CHECKS_NEEDING_TEXT_METRICS)
     measure_labels = bool(enabled & _CHECKS_NEEDING_LABEL_BOX)
+    measure_routes = bool(enabled & _CHECKS_NEEDING_ROUTE_BOX)
     if measure_labels:
         from app.export.line_label import has_label
 
@@ -177,6 +223,7 @@ def build_snapshot(
                 index,
                 measure_text=measure_text,
                 measure_labels=measure_labels,
+                measure_routes=measure_routes,
             )
             for index, obj in enumerate(document.objects)
         ),
@@ -265,6 +312,9 @@ def suggest_fix(
     # 線のラベルの所見は `label_*` を直す（line/connector に font_size / color は無い）。
     if finding.get("part") == "label":
         return _suggest_label_fix(code, obj, planner or _LabelPlanner(snapshot))
+
+    if code in ("offscreen", "clipped") and obj.type == "connector":
+        return _suggest_connector_move(obj, artboard)
 
     if code == "offscreen":
         x, y, w, h = obj.box
@@ -469,6 +519,29 @@ def suggest_fix(
             "note": f"出力実寸で {diagnostics.MIN_EFFECTIVE_PT}pt になる font_size にします",
         }
     return None
+
+
+def _suggest_connector_move(
+    obj: diagnostics.ObjectSnapshot, artboard: diagnostics.ArtboardSnapshot
+) -> dict[str, Any] | None:
+    """コネクタのはみ出し: 移動して経路を解き直すと所見が消える場合だけ案を返す。
+
+    経路は障害物の位置にも依存するので、端点を動かしても外へ出る区間が動かない
+    ことがある。`move_objects` の `to` は端点の矩形が基準なので `dx`/`dy` で送る。
+    """
+    if obj.moved_route_box is None:
+        return None
+    x, y, w, h = obj.drawn_box
+    dx = round(min(max(x, 0.0), max(artboard.width_px - w, 0.0)) - x, 1)
+    dy = round(min(max(y, 0.0), max(artboard.height_px - h, 0.0)) - y, 1)
+    moved = obj.moved_route_box(dx, dy)
+    if not diagnostics.box_inside_artboard(moved, artboard.width_px, artboard.height_px):
+        return None
+    return {
+        "tool": "move_objects",
+        "arguments": {"items": [{"id": obj.id, "dx": dx, "dy": dy}]},
+        "note": "経路全体がアートボードに収まる位置へずらします",
+    }
 
 
 def _readable_font_size(current: float, artboard: diagnostics.ArtboardSnapshot) -> float | None:

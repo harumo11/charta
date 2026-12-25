@@ -57,6 +57,7 @@ from app.graphics.routing import (
     anchor_set_for_object,
     connector_endpoints_from_model,
     connector_ends,
+    connector_route_bounding_box,
     line_endpoints_from_model,
     resolved_bounding_box,
 )
@@ -126,7 +127,10 @@ def _drop_unconvergent_move_suggestions(
     """
     result: list[dict[str, Any]] = []
     for finding in findings:
-        if finding.get("code") in ("clipped", "offscreen") and "corrected_call" in finding:
+        if (
+            finding.get("code") in ("clipped", "offscreen")
+            and finding.get("corrected_call", {}).get("tool") == "move_objects"
+        ):
             obj = document.object_by_id(finding.get("id"))
             slots = binding_slots(obj.type) if obj is not None else ()
             if obj is not None and slots and any(getattr(obj, k) is not None for k, _, _ in slots):
@@ -515,7 +519,16 @@ class AgentAPI:
             objects = [
                 o
                 for o in objects
-                if region.intersects(QRectF(*resolved_bounding_box(document, o)))
+                if region.intersects(
+                    # コネクタは端点の矩形の外へ回り込むので、経路全体で判定する。
+                    QRectF(
+                        *(
+                            connector_route_bounding_box(document, o)
+                            if o.GEOMETRY == "connector"
+                            else resolved_bounding_box(document, o)
+                        )
+                    )
+                )
                 or ((box := model_label_box(document, o)) and region.intersects(QRectF(*box)))
             ]
 

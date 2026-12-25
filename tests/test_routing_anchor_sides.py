@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.graphics import avoid
+from app.graphics import avoid, routing
 from app.graphics import boxes as bx
 from app.graphics.routing import (
     LiveEnd,
@@ -22,11 +22,13 @@ from app.graphics.routing import (
     connector_endpoints_from_model,
     connector_ends,
     connector_route,
+    connector_route_bounding_box,
+    model_connector_route,
     resolve_connector_ends,
     resolved_bounding_box,
 )
 from app.model.document import Document
-from app.model.objects import ConnectorObject, LineObject, RectObject
+from app.model.objects import ConnectorObject, LineObject, RectObject, TextObject
 
 SIDES = ("top", "right", "bottom", "left")
 OUTWARD = {"top": (0.0, -1.0), "right": (1.0, 0.0), "bottom": (0.0, 1.0), "left": (-1.0, 0.0)}
@@ -130,8 +132,14 @@ def test_table_right_right_goes_around_the_far_side() -> None:
     assert _table_route("right", "right")[1][0] > BOX_B[0] + BOX_B[2]
 
 
-def test_table_nearest_equals_bottom_top() -> None:
+def test_table_nearest_is_an_l_shape_out_of_the_wider_gap(monkeypatch) -> None:
+    """斜めに並んだ両端 nearest: すき間の大きい軸（ここでは縦 50 > 横 40）の辺から出て、
+    もう一方の軸の辺に入る L 字。"facing" では従来の bottom → top。"""
     set_a, set_b = _set(BOX_A), _set(BOX_B)
+    assert connector_route(_conn("nearest", "nearest"), set_a, set_b, []) == _table_route(
+        "bottom", "left"
+    )
+    monkeypatch.setattr(routing, "NEAREST_PAIR_MODE", "facing")
     assert connector_route(_conn("nearest", "nearest"), set_a, set_b, []) == _table_route(
         "bottom", "top"
     )
@@ -151,6 +159,7 @@ def test_aligned_facing_sides_give_one_straight_segment() -> None:
 
 def test_stub_grows_with_the_arrowhead() -> None:
     conn = _conn("left", "right", arrow_size=50.0)  # stub = 50 + 線幅 2
+    conn.arrow_start = "triangle"
     route = connector_route(conn, _set(BOX_A), _set(BOX_B), [])
     assert _unit(route[0], route[1]) == (-1, 0) and _unit(route[-1], route[-2]) == (1, 0)
     assert route[0][0] - route[1][0] == pytest.approx(52.0)
@@ -190,9 +199,9 @@ def test_every_side_pair(dx: int, dy: int, gap: float) -> None:
 
 
 def test_directed_route_avoids_obstacles() -> None:
-    wall = bx.inflate((155.0, 120.0, 10.0, 40.0), 2.0)
+    wall = bx.inflate((155.0, 120.0, 10.0, 40.0), avoid.DEFAULT_PADDING)
     route = connector_route(_conn("right", "left"), _set(BOX_A), _set(BOX_B), [wall])
-    assert avoid.crossings(route, [wall]) == 0
+    assert avoid.crossings(route, [bx.inflate(wall, -avoid.DEFAULT_PADDING)]) == 0
     assert _unit(route[0], route[1]) == (1, 0) and _unit(route[-1], route[-2]) == (-1, 0)
 
 
@@ -222,7 +231,23 @@ def test_nearest_pair_aligned(offset, expected, gap) -> None:
 
 
 @pytest.mark.parametrize(("dx", "dy"), [(1, 1), (1, -1), (-1, 1), (-1, -1)])
-def test_nearest_pair_diagonal_uses_the_wider_gap(dx: int, dy: int) -> None:
+def test_nearest_pair_diagonal_leaves_through_the_wider_gap(dx: int, dy: int) -> None:
+    """斜めの配置は L 字: すき間の大きい軸の辺から出て、もう一方の軸の辺に入る。"""
+    a = (300.0, 300.0, 100.0, 60.0)
+    x = a[0] + dx * (a[2] + 80.0)
+    y = a[1] + dy * (a[3] + 40.0)  # 横のすき間 80 > 縦 40
+    expected = ("right" if dx > 0 else "left", "top" if dy > 0 else "bottom")
+    assert _names(_set(a), _set((x, y, 100.0, 60.0))) == expected
+    y = a[1] + dy * (a[3] + 90.0)  # 縦のすき間 90 > 横 80
+    expected = ("bottom" if dy > 0 else "top", "left" if dx > 0 else "right")
+    assert _names(_set(a), _set((x, y, 100.0, 60.0))) == expected
+
+
+@pytest.mark.parametrize(("dx", "dy"), [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_nearest_pair_diagonal_in_facing_mode_uses_the_wider_gap(
+    monkeypatch, dx: int, dy: int
+) -> None:
+    monkeypatch.setattr(routing, "NEAREST_PAIR_MODE", "facing")
     a = (300.0, 300.0, 100.0, 60.0)
     x = a[0] + dx * (a[2] + 80.0)
     y = a[1] + dy * (a[3] + 40.0)
@@ -233,10 +258,28 @@ def test_nearest_pair_diagonal_uses_the_wider_gap(dx: int, dy: int) -> None:
     assert _names(_set(a), _set((x, y, 100.0, 60.0))) == expected
 
 
-def test_nearest_pair_overlapping_uses_center_difference() -> None:
-    a = (300.0, 300.0, 100.0, 60.0)
-    assert _names(_set(a), _set((360.0, 310.0, 100.0, 60.0))) == ("right", "left")
-    assert _names(_set(a), _set((310.0, 270.0, 100.0, 60.0))) == ("top", "bottom")
+@pytest.mark.parametrize(
+    ("other", "expected"),
+    [
+        ((360.0, 310.0, 100.0, 60.0), ("right", "left")),
+        ((310.0, 270.0, 100.0, 60.0), ("top", "bottom")),
+        ((390.0, 350.0, 100.0, 60.0), None),
+        ((320.0, 310.0, 40.0, 30.0), None),
+        ((400.0, 300.0, 100.0, 60.0), ("right", "left")),  # 接する
+    ],
+)
+def test_overlapping_nearest_pair_uses_the_nine_points(other, expected) -> None:
+    """箱が重なる両端 nearest は、9 点のうち相手の中心に最も近い点・向きなし。"""
+    set_a, set_b = _set((300.0, 300.0, 100.0, 60.0)), _set(other)
+    ends = resolve_connector_ends(
+        set_a, (0.0, 0.0), "nearest", set_b, (0.0, 0.0), "nearest", "orthogonal"
+    )
+    assert (ends[0].point, ends[1].point) == compute_endpoints(
+        set_a, (0.0, 0.0), "nearest", set_b, (0.0, 0.0), "nearest"
+    )
+    assert all(end.direction is None and end.box is None for end in ends)
+    if expected is not None:
+        assert (ends[0].anchor, ends[1].anchor) == expected
 
 
 @pytest.mark.parametrize(
@@ -359,7 +402,8 @@ def test_connector_endpoints_from_model_follows_routing() -> None:
         target_anchor="nearest",
     )
     document.add_object(conn)
-    assert connector_endpoints_from_model(document, conn) == ((90.0, 120.0), (230.0, 170.0))
+    # orthogonal の nearest は辺の中点（斜めの配置は L 字: 下辺から出て左辺に入る）。
+    assert connector_endpoints_from_model(document, conn) == ((90.0, 120.0), (180.0, 200.0))
     route = connector_route(
         conn, anchor_set_for_object(rects[0]), anchor_set_for_object(rects[1]), []
     )
@@ -461,12 +505,13 @@ def test_shortcut_matches_full_enumeration() -> None:
     rng = random.Random(20261225)
     for _ in range(2000):
         p1, p2, obstacles, start, end = _random_case(rng)
-        fast = avoid.directed_route(p1, p2, obstacles, start, end)
-        full = avoid.directed_route(p1, p2, obstacles, start, end, shortcut=False)
+        heads = (rng.choice([0.0, 14.0]), rng.choice([0.0, 14.0, 52.0]))
+        fast = avoid.directed_route(p1, p2, obstacles, start, end, heads=heads)
+        full = avoid.directed_route(p1, p2, obstacles, start, end, heads=heads, shortcut=False)
         assert fast == full, (p1, p2, obstacles, start, end)
         _assert_well_formed(fast[0], p1, p2)
-        assert avoid.directed_route(p1, p2, obstacles, start, end) == fast
-        assert avoid.directed_route(p1, p2, obstacles[::-1], start, end) == fast
+        assert avoid.directed_route(p1, p2, obstacles, start, end, heads=heads) == fast
+        assert avoid.directed_route(p1, p2, obstacles[::-1], start, end, heads=heads) == fast
 
 
 @pytest.mark.parametrize("rotation", [0.0, 45.0, 137.0])
@@ -534,8 +579,10 @@ def test_detour_ends_are_at_least_the_stub(anchor: tuple[str, str], arrow_size: 
     set_a, set_b = _set(BOX_A), _set(BOX_B)
     route = connector_route(_conn(*anchor, arrow_size=arrow_size), set_a, set_b, [])
     stub = max(avoid.ROUTE_STUB_MIN, arrow_size + 2.0)
-    assert _segment(route[0], route[1]) >= stub - 1e-6
+    # 矢じりのある終端は stub 以上。矢じりの無い始端は、短くしたほうが加点
+    # （SHORT_END_PENALTY）より総長が短くなるときは余白の外の線で折れる。
     assert _segment(route[-2], route[-1]) >= stub - 1e-6
+    assert _segment(route[0], route[1]) >= avoid.DEFAULT_PADDING + 1.0 - 1e-6
 
 
 #: text(10, 8, 290, 20) を余白 12 で膨らませたもの（箱 A のすぐ上のキャプション）。
@@ -547,18 +594,19 @@ def test_stub_stops_before_a_nearby_obstacle(target: str) -> None:
     set_a, set_b = _set(BOX_A), _set(BOX_B)
     route = connector_route(_conn("top", target), set_a, set_b, [_CAPTION])
     assert min(x for x, _y in route) >= 0.0
-    assert _segment(route[0], route[1]) >= avoid.ROUTE_STUB_FLOOR
+    # 本体（余白を引いたキャプション）の下端までの半分より短くならない。
+    assert _segment(route[0], route[1]) >= (BOX_A[1] - 28.0) / 2.0 - 1e-6
     assert not bx.segment_intersects_box(route[0], route[1], _CAPTION)
     assert avoid.crossings(route, [_CAPTION]) == 0
 
 
-def test_stub_floor_when_the_obstacle_is_very_close() -> None:
+def test_stub_is_half_the_distance_to_a_near_box() -> None:
     point, up = (90.0, 60.0), (0.0, -1.0)
     stub = avoid.ROUTE_STUB_MIN
-    assert avoid._effective_stub(point, up, [_CAPTION], stub) == 19.0
-    close = (0.0, 0.0, 200.0, 57.0)
-    assert avoid._effective_stub(point, up, [close], stub) == avoid.ROUTE_STUB_FLOOR
+    assert avoid._effective_stub(point, up, [(0.0, 8.0, 200.0, 20.0)], stub) == 16.0
+    assert avoid._effective_stub(point, up, [(0.0, 0.0, 200.0, 57.0)], stub) == 1.5
     assert avoid._effective_stub(point, up, [(200.0, 0.0, 10.0, 57.0)], stub) == stub
+    assert avoid._effective_stub(point, up, [(0.0, -100.0, 200.0, 20.0)], stub) == stub
 
 
 _BOX_C = (160.0, 680.0, 90.0, 50.0)
@@ -615,7 +663,7 @@ def test_side_choice_uses_the_connector_stub() -> None:
     assert connector_ends(conn, set_a, set_b) == expected
 
 
-def test_connector_bounding_box_covers_the_route() -> None:
+def test_connector_bounding_boxes_endpoints_and_route() -> None:
     document = Document()
     for oid, box in ((1, BOX_A), (2, BOX_B)):
         x, y, w, h = box
@@ -625,7 +673,14 @@ def test_connector_bounding_box_covers_the_route() -> None:
     )
     document.add_object(conn)
     route = connector_route(conn, _set(BOX_A), _set(BOX_B), [])
-    x, y, w, h = resolved_bounding_box(document, conn)
+    (x1, y1), (x2, y2) = connector_endpoints_from_model(document, conn)
+    assert resolved_bounding_box(document, conn) == (
+        min(x1, x2),
+        min(y1, y2),
+        abs(x2 - x1),
+        abs(y2 - y1),
+    )
+    x, y, w, h = connector_route_bounding_box(document, conn)
     xs, ys = [p[0] for p in route], [p[1] for p in route]
     assert (x, y, x + w, y + h) == (min(xs), min(ys), max(xs), max(ys))
     assert x < BOX_A[0] and x + w > BOX_B[0] + BOX_B[2]
@@ -639,3 +694,253 @@ def test_far_obstacle_does_not_change_the_stub_route(target: str) -> None:
     route = connector_route(conn, set_a, set_b, [])
     assert _segment(route[0], route[1]) >= avoid.ROUTE_STUB_MIN
     assert connector_route(conn, set_a, set_b, [(2000.0, 2000.0, 50.0, 50.0)]) == route
+
+
+# --------------------------------------------------------------------------
+# 本体と余白（密な図・回転・重ねた text）
+# --------------------------------------------------------------------------
+
+
+def _document(*boxes, texts: bool = False):
+    """箱（と重ねた text）を置いた Document と rect の並び。"""
+    document = Document()
+    rects = []
+    for x, y, w, h in boxes:
+        rect = RectObject(id=document.new_id(), x=x, y=y, width=w, height=h)
+        document.add_object(rect)
+        rects.append(rect)
+        if texts:
+            document.add_object(
+                TextObject(id=document.new_id(), x=x + 2, y=y + 8, width=w - 4, height=h - 16)
+            )
+    return document, rects
+
+
+def _between(document, a, b, source: str = "nearest", target: str = "nearest"):
+    conn = ConnectorObject(
+        id=document.new_id(),
+        source_id=a.id,
+        target_id=b.id,
+        source_anchor=source,
+        target_anchor=target,
+    )
+    document.add_object(conn)
+    route = model_connector_route(document, conn)
+    document.objects.pop()
+    return route
+
+
+def _through(route, rects, *ends) -> list[int]:
+    """経路が本体（1px 内側）を通る、端以外の rect の id。"""
+    return [
+        r.id for r in rects if r not in ends and _inside_own(route, (r.x, r.y, r.width, r.height))
+    ]
+
+
+@pytest.mark.parametrize("gap", [6, 8, 10, 12, 13, 14, 16, 18, 19, 20, 22, 24, 26, 30])
+@pytest.mark.parametrize("vertical", [False, True])
+def test_row_of_three_is_not_pierced(gap: int, vertical: bool) -> None:
+    step = (0.0, 60.0 + gap) if vertical else (100.0 + gap, 0.0)
+    boxes = [(60.0 + i * step[0], 60.0 + i * step[1], 100.0, 60.0) for i in range(3)]
+    document, (a, c, b) = _document(*boxes)
+    assert _through(_between(document, a, b), [a, c, b], a, b) == []
+
+
+@pytest.mark.parametrize("gap", [8, 16])
+@pytest.mark.parametrize("texts", [False, True])
+def test_dense_grid_is_not_pierced(gap: int, texts: bool) -> None:
+    boxes = [
+        (60.0 + j * (100 + gap), 60.0 + i * (60 + gap), 100.0, 60.0)
+        for i in range(3)
+        for j in range(4)
+    ]
+    document, rects = _document(*boxes, texts=texts)
+    for a in rects:
+        for b in rects:
+            if a is not b:
+                route = _between(document, a, b)
+                assert _through(route, rects, a, b) == [], (a.id, b.id, route)
+
+
+def test_short_end_does_not_cause_a_large_detour() -> None:
+    """隣の箱までが 24px に少し足りないだけなら、外側を回らず通路を通る。"""
+    document, (a, b, _) = _document(
+        (0.0, 90.0, 110.0, 60.0), (0.0, 0.0, 110.0, 60.0), (140.0, 0.0, 110.0, 60.0)
+    )
+    route = _between(document, a, b, "right", "top")
+    assert avoid._length(route) < 300.0, route
+
+
+def test_obstacle_outside_the_corridor_is_not_crossed(monkeypatch) -> None:
+    """見込み範囲の外の障害物を通る経路が選ばれたら、対象に加えて選び直す。"""
+    far, near = (290.0, 70.0, 100.0, 60.0), (180.0, 140.0, 100.0, 60.0)
+    set_a, set_b = _set((60.0, 30.0, 110.0, 60.0)), _set((40.0, 260.0, 100.0, 60.0))
+    walls = [bx.inflate(box, avoid.DEFAULT_PADDING) for box in (far, near)]
+    conn = _conn("right", "right")
+    route = connector_route(conn, set_a, set_b, walls)
+    assert avoid.crossings(route, [far, near]) == 0, route
+    # 選び直さなければ、範囲の外の箱を貫く配置であること。
+    monkeypatch.setattr(avoid, "MAX_RESELECT", 0)
+    assert avoid.crossings(connector_route(conn, set_a, set_b, walls), [far]) > 0
+
+
+def test_lines_keep_to_the_middle_of_a_narrow_gap() -> None:
+    """すき間が 2 * (padding + 1) 未満の通路では、片側の図形へ寄らない。"""
+    for gap in (13, 14, 16, 20, 24):
+        boxes = [
+            (60.0 + j * (100 + gap), 60.0 + i * (60 + gap), 100.0, 60.0)
+            for i in range(3)
+            for j in range(4)
+        ]
+        document, rects = _document(*boxes)
+        for a in rects:
+            for b in rects:
+                if a is b:
+                    continue
+                route = _between(document, a, b)
+                others = [
+                    bx.inflate((r.x, r.y, r.width, r.height), gap / 2.0 - 0.5)
+                    for r in rects
+                    if r not in (a, b)
+                ]
+                assert avoid.crossings(route, others) == 0, (gap, a.id, b.id, route)
+
+
+def test_near_target_box_is_not_crossed() -> None:
+    document, (a, b) = _document((0.0, 0.0, 100.0, 60.0), (20.0, 80.0, 100.0, 60.0))
+    route = _between(document, a, b, "bottom", "bottom")
+    assert not _inside_own(route, (20.0, 80.0, 100.0, 60.0)), route
+
+
+def test_side_choice_leaves_room_for_the_arrowhead() -> None:
+    for k in range(1, 24):
+        document, (a, b) = _document((0.0, 0.0, 100.0, 60.0), (50.0 + k, 160.0, 100.0, 60.0))
+        route = _between(document, a, b, "bottom", "nearest")
+        assert _segment(route[-2], route[-1]) >= 14.0, (k, route)
+
+
+@pytest.mark.parametrize("rotation", [10.0, 25.0, 45.0, 60.0])
+def test_rotated_explicit_sides_stay_outside_the_own_shape(rotation: float) -> None:
+    box_a, box_b = (0.0, 0.0, 120.0, 60.0), (300.0, 0.0, 120.0, 60.0)
+    set_a, set_b = _set(box_a, rotation), _set(box_b)
+    for source in SIDES:
+        for target in SIDES:
+            route = connector_route(_conn(source, target), set_a, set_b, [])
+            inner = (2.0, 2.0, 116.0, 56.0)
+            samples = [
+                (p[0] + (q[0] - p[0]) * i / 200, p[1] + (q[1] - p[1]) * i / 200)
+                for p, q in zip(route, route[1:], strict=False)
+                for i in range(201)
+            ]
+            assert not any(bx.point_in_obb(p, inner, rotation) for p in samples), (
+                source,
+                target,
+                route,
+            )
+
+
+def test_text_on_boxes_does_not_hide_the_free_lane() -> None:
+    """階段状の 5 箱に text を重ねても、空いた通り道を選んで工程の箱を貫かない。"""
+    boxes = [(40.0 + i * 160, 40.0 + i * 90, 140.0, 50.0) for i in range(5)]
+    document, rects = _document(*boxes, texts=True)
+    route = _between(document, rects[4], rects[0])
+    assert _through(route, rects, rects[4], rects[0]) == [], route
+
+
+def test_contained_and_identical_obstacles_are_counted_once() -> None:
+    body = (100.0, 100.0, 80.0, 40.0)
+    inner = (110.0, 110.0, 20.0, 10.0)
+    assert avoid._surviving((0.0, 0.0), (500.0, 0.0), [body, inner, body], []) == [0]
+    # 端点を含むので外れた枠は、中の箱を巻き添えにしない。
+    frame = (-10.0, -10.0, 400.0, 400.0)
+    assert avoid._surviving((0.0, 0.0), (500.0, 0.0), [frame, body], []) == [1]
+    assert avoid._surviving((0.0, 0.0), (500.0, 0.0), [inner], [body]) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("facing", ("right", "left")), ("scored", ("right", "top"))]
+)
+def test_nearest_pair_mode(monkeypatch, mode: str, expected) -> None:
+    monkeypatch.setattr(routing, "NEAREST_PAIR_MODE", mode)
+    set_a = _set((0.0, 0.0, 100.0, 60.0))
+    set_b = _set((300.0, 160.0, 100.0, 60.0))
+    assert _names(set_a, set_b) == expected
+    # 片方の軸にしかすき間が無い配置はどちらのモードでも向かい合う辺。
+    assert _names(set_a, _set((300.0, 20.0, 100.0, 60.0))) == ("right", "left")
+
+
+# --------------------------------------------------------------------------
+# 接続先の箱に接している text は障害物にしない
+# --------------------------------------------------------------------------
+
+
+def _captioned_document() -> tuple[Document, ConnectorObject]:
+    document = Document()
+    document.add_object(RectObject(id=1, type="rect", x=100, y=60, width=200, height=90))
+    document.add_object(RectObject(id=2, type="rect", x=100, y=300, width=200, height=80))
+    # 条件の箱のすぐ下と、結果の箱のすぐ上のキャプション（箱から 6px）。
+    document.add_object(TextObject(id=3, type="text", x=130, y=156, width=140, height=18))
+    document.add_object(TextObject(id=4, type="text", x=160, y=276, width=80, height=18))
+    conn = ConnectorObject(
+        id=5,
+        type="connector",
+        source_id=1,
+        target_id=2,
+        source_anchor="nearest",
+        target_anchor="nearest",
+    )
+    document.add_object(conn)
+    return document, conn
+
+
+def test_captions_touching_the_connected_boxes_are_not_obstacles() -> None:
+    """辺の中点の真ん前にあるキャプションをよけると、線が箱の縁を 2〜3px で這い、
+    矢じりが収まらない。接続先に接した text は接続先の一部として扱い、まっすぐ引く。"""
+    document, conn = _captioned_document()
+    assert avoid.collect_obstacles(document, conn) == []
+    assert routing.model_connector_route(document, conn) == [(200.0, 150.0), (200.0, 300.0)]
+
+
+def test_captions_of_other_boxes_stay_obstacles() -> None:
+    document, conn = _captioned_document()
+    other = RectObject(id=6, type="rect", x=600, y=60, width=100, height=60)
+    document.add_object(other)
+    conn.target_id = 6
+    # id=4 は結果の箱（もう接続先ではない）のキャプション。id=3 は接続元に接している。
+    boxes = avoid.collect_obstacles(document, conn)
+    assert bx.inflate((160.0, 276.0, 80.0, 18.0), avoid.DEFAULT_PADDING) in boxes
+    assert bx.inflate((130.0, 156.0, 140.0, 18.0), avoid.DEFAULT_PADDING) not in boxes
+
+
+def test_a_shape_touching_the_connected_box_stays_an_obstacle() -> None:
+    """外すのは text だけ。接続先に接した図形は障害物のまま（線が貫かない）。"""
+    document, conn = _captioned_document()
+    document.add_object(RectObject(id=7, type="rect", x=150, y=156, width=100, height=30))
+    assert len(avoid.collect_obstacles(document, conn)) == 1
+
+
+def test_nearest_pair_shortcut_matches_the_full_scoring(monkeypatch) -> None:
+    """斜めの両端 nearest の近道（L 字の総長だけで決める）は、4 組を採点した結果と同じ。"""
+    rng = random.Random(20261225)
+    checked = 0
+    for _ in range(1500):
+        w1, h1 = rng.choice((20.0, 60.0, 100.0, 180.0)), rng.choice((20.0, 40.0, 60.0, 120.0))
+        w2, h2 = rng.choice((20.0, 60.0, 100.0, 180.0)), rng.choice((20.0, 40.0, 60.0, 120.0))
+        a = (300.0, 300.0, w1, h1)
+        gx, gy = rng.choice((1.0, 6.0, 20.0, 30.0, 60.0, 200.0)), rng.choice((1.0, 6.0, 20.0, 60.0))
+        sx, sy = rng.choice((-1, 1)), rng.choice((-1, 1))
+        x = a[0] + a[2] + gx if sx > 0 else a[0] - gx - w2
+        y = a[1] + a[3] + gy if sy > 0 else a[1] - gy - h2
+        rot1, rot2 = rng.choice((0.0, 0.0, 0.0, 90.0, 20.0)), rng.choice((0.0, 0.0, 0.0, 45.0))
+        set_a = anchors_for("rect", a, None, None, rot1)
+        set_b = anchors_for("rect", (x, y, w2, h2), None, None, rot2)
+        heads = rng.choice(((0.0, 14.0), (14.0, 14.0), (0.0, 0.0), (0.0, 42.0)))
+        stub = max(24.0, heads[1])
+        args = (set_a, (0.0, 0.0), "nearest", set_b, (0.0, 0.0), "nearest", "orthogonal")
+        monkeypatch.setattr(routing, "_NEAREST_PAIR_SHORTCUT", True)
+        fast = resolve_connector_ends(*args, stub=stub, heads=heads)
+        monkeypatch.setattr(routing, "_NEAREST_PAIR_SHORTCUT", False)
+        full = resolve_connector_ends(*args, stub=stub, heads=heads)
+        assert fast == full, (a, (x, y, w2, h2), rot1, rot2, heads)
+        checked += 1
+    assert checked == 1500

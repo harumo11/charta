@@ -20,6 +20,7 @@ from app.graphics.routing import (
     anchor_set_for_object,
     connector_endpoints_from_model,
     connector_route,
+    connector_route_bounding_box,
 )
 from app.model.document import Document
 from app.model.objects import new_object
@@ -42,7 +43,8 @@ _CASES = {
     "rotated_explicit": ("right", "top", 30.0, 0.0, False, 0.0),
     "obstacle": ("right", "left", 0.0, 0.0, True, 0.0),
     "rounded": ("right", "left", 0.0, 0.0, False, 10.0),
-    "rotated_obstacle": ("nearest", "nearest", 25.0, 45.0, True, 0.0),
+    # 斜めの nearest は L 字（下へ出て横から入る）なので、障害物は L 字の横の区間の上に置く。
+    "rotated_obstacle": ("nearest", "nearest", 25.0, 45.0, (120.0, 155.0, 20.0, 20.0), 0.0),
 }
 
 
@@ -51,7 +53,7 @@ def _document(
     target_anchor: str,
     source_rotation: float = 0.0,
     target_rotation: float = 0.0,
-    obstacle: bool = False,
+    obstacle: bool | tuple[float, float, float, float] = False,
     corner_radius: float = 0.0,
     **connector: Any,
 ) -> Document:
@@ -59,7 +61,8 @@ def _document(
     document.add_object(new_object("rect", 1, rotation=source_rotation, **_A))
     document.add_object(new_object("rect", 2, rotation=target_rotation, **_B))
     if obstacle:
-        document.add_object(new_object("rect", 3, x=156.0, y=125.0, width=8.0, height=20.0))
+        ox, oy, ow, oh = (156.0, 125.0, 8.0, 20.0) if obstacle is True else obstacle
+        document.add_object(new_object("rect", 3, x=ox, y=oy, width=ow, height=oh))
     document.add_object(
         new_object(
             "connector",
@@ -301,10 +304,13 @@ def test_agent_endpoints_match_the_screen(
     scene = api.get_scene(ids=[conn.id], detail="full")["objects"][0]
     assert scene["properties"]["source_point"] == list(source)
     assert scene["properties"]["target_point"] == list(target)
-    # bbox は端点 2 点ではなく経路全体の外接矩形（回り込む経路は端点の矩形の外へ出る）。
-    xs = [float(p[0]) for p in item._points]
-    ys = [float(p[1]) for p in item._points]
-    box = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+    # bbox は端点 2 点の矩形（回り込みを含む経路全体ではない）。
+    box = [
+        min(source[0], target[0]),
+        min(source[1], target[1]),
+        abs(target[0] - source[0]),
+        abs(target[1] - source[1]),
+    ]
     assert entry["bbox"] == pytest.approx(box)
     assert scene["bbox"] == pytest.approx(box)
 
@@ -316,8 +322,10 @@ def test_schema_and_method_notes_describe_the_anchor_sides(api: Any) -> None:
     dumped = json.dumps(schema, ensure_ascii=False)
     assert "相手に向いた辺の中点" in dumped
     assert "center は向きを持たない" in dumped
+    assert "接続先の中を通らない" not in dumped
     method = json.dumps(api.describe_schema(method="connect_objects"), ensure_ascii=False)
     assert "相手に向いた辺の中点" in method
+    assert "接続先の中を通らない" not in method
     # line / arrow のアンカー説明には付けない（端の解決は変わっていない）。
     line = json.dumps(api.describe_schema(type="line")["object_types"], ensure_ascii=False)
     assert "相手に向いた辺の中点" not in line
@@ -349,7 +357,7 @@ def test_line_center_screen_matches_svg(qapp) -> None:
 
 
 def test_agent_sees_a_route_outside_the_artboard(api: Any, window: Any) -> None:
-    """経路だけがアートボードの外へ出る線を、get_scene の bbox と critique が拾う。"""
+    """経路だけがアートボードの外へ出る線を critique が拾う（bbox は端点のまま）。"""
     created = api.create_objects(
         items=[
             {"type": "rect", "ref": "A", **_A, "x": 5.0},
@@ -363,7 +371,8 @@ def test_agent_sees_a_route_outside_the_artboard(api: Any, window: Any) -> None:
     assert created["ok"] is True
     assert min(conn.source_point[0], conn.target_point[0]) >= 0.0
     scene = api.get_scene(ids=[conn.id])["objects"][0]
-    assert scene["bbox"][0] < 0.0
+    assert scene["bbox"][0] >= 0.0
+    assert connector_route_bounding_box(api._document, conn)[0] < 0.0
     findings = api.critique(checks=["clipped"])["findings"]
     found = [f for f in findings if f["id"] == conn.id]
     assert [f["code"] for f in found] == ["clipped"]

@@ -34,6 +34,7 @@ __all__ = [
     "Box",
     "ConnectorEnd",
     "LiveEnd",
+    "NEAREST_PAIR_MODE",
     "Point",
     "anchor_set_for_object",
     "anchors_for",
@@ -43,6 +44,7 @@ __all__ = [
     "connector_endpoints_from_model",
     "connector_ends",
     "connector_route",
+    "connector_route_bounding_box",
     "endpoint_direction",
     "line_endpoints_from_model",
     "model_connector_route",
@@ -214,26 +216,33 @@ def model_connector_route(document: Any, conn: Any) -> list[Point]:
 
 
 def resolved_bounding_box(document: Any, obj: Any) -> Box:
-    """`bounding_box` と同じだが、接着済み line/arrow はアンカーから端点を解き直し、
-    コネクタは経路の全点の外接矩形を返す（回り込む経路は端点の矩形の外へ出る）。
+    """`bounding_box` と同じだが、接着済み line/arrow とコネクタはアンカーから端点を
+    解き直し、端点 2 点の矩形を返す。
 
     `conn.source_point`/`target_point` や接着済み line/arrow の `p1`/`p2` は
     接続中は表示側でしか更新されないため、モデルの生の値で bbox を作ると接続先を
     動かしても変わらないように見える。外部（エージェント）へ返す bbox は
-    こちらを使うこと。
+    こちらを使うこと。コネクタの経路全体が要る場合は `connector_route_bounding_box`。
     """
     from app.model.geometry import bounding_box
 
     geometry = getattr(obj, "GEOMETRY", "box")
     if geometry == "connector":
-        points = model_connector_route(document, obj)
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-        return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        return _points_box(list(connector_endpoints_from_model(document, obj)))
     if geometry == "endpoints" and (obj.p1_id is not None or obj.p2_id is not None):
-        (x1, y1), (x2, y2) = line_endpoints_from_model(document, obj)
-        return (min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+        return _points_box(list(line_endpoints_from_model(document, obj)))
     return bounding_box(obj)
+
+
+def connector_route_bounding_box(document: Any, conn: Any) -> Box:
+    """コネクタの経路の全点の外接矩形（回り込む経路は端点の矩形の外へ出る）。"""
+    return _points_box(model_connector_route(document, conn))
+
+
+def _points_box(points: list[Point]) -> Box:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
 
 def nearest_anchor_name(anchor_set: dict[str, Point], toward: Point) -> str | None:
@@ -298,6 +307,17 @@ def resolve_anchor(
 # コネクタの端の解決（点・名前・向き・自分の箱）
 # --------------------------------------------------------------------------
 
+#: 両端 nearest の箱型で、両方の軸にすき間がある（斜めに並んだ）ときの辺の選び方。
+#: "scored"（既定）は L 字 2 組と向かい合う 2 組を障害物なしで採点して選ぶ。実際には
+#: 「すき間の大きい軸の辺から出て、もう一方の軸の辺に入る L 字」になることが多い。
+#: "facing" は常に向かい合う辺の組（右 → 左、下 → 上）。こちらは同じ辺の中点に
+#: 行きと帰りの線が集まり、戻りの線が行きの線に重なって双方向の矢印に見える図が
+#: 多かった（フローチャートの差し戻し・フィードバック・層をまたぐ線。現実的な図
+#: 15 枚で、逆向きに重なる長さが 1898px → 1231px、折れの合計が 219 → 189）。
+#: 木（親 1・子が横に並ぶ）では、子によって上から入るものと横から入るものが混ざる。
+#: そろえたいときはアンカーを明示する（bottom → top）。値を切り替える UI は無い。
+NEAREST_PAIR_MODE: str = "scored"
+
 #: 辺のアンカー。同点のときはこの順で選ぶ。
 _SIDES = ("top", "right", "bottom", "left")
 _CORNERS = ("tl", "tr", "bl", "br")
@@ -311,6 +331,11 @@ class ConnectorEnd:
     anchor: str | None  # 解決後のアンカー名。未接続・アンカー集合が空なら None
     direction: Point | None  # 図形から外へ出る向き (±1,0) / (0,±1)。無い端は None
     box: Box | None  # 自分の接続先の外接矩形（回転後の AABB）。direction が None なら None
+    outline: tuple[Point, ...] | None = None  # 接続先の実形状の 4 隅（box があるとき）
+
+    @property
+    def route_end(self) -> RouteEnd:
+        return RouteEnd(self.direction, self.box, self.outline)
 
 
 @dataclass(frozen=True)
@@ -349,6 +374,10 @@ def _set_box(anchor_set: dict[str, Point]) -> Box:
     xs = [p[0] for name, p in anchor_set.items() if name != "center"]
     ys = [p[1] for name, p in anchor_set.items() if name != "center"]
     return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _set_outline(anchor_set: dict[str, Point]) -> tuple[Point, ...]:
+    return tuple(anchor_set[name] for name in ("tl", "tr", "br", "bl"))
 
 
 def _sign(value: float) -> float:
@@ -442,12 +471,38 @@ def _side_toward(anchor_set: dict[str, Point], u: Point) -> str:
 
 def _side_end(anchor_set: dict[str, Point], name: str) -> ConnectorEnd:
     direction = _direction(anchor_set, name, (0.0, 0.0))
-    box = _set_box(anchor_set) if direction is not None else None
-    return ConnectorEnd(anchor_set[name], name, direction, box)
+    if direction is None:
+        return ConnectorEnd(anchor_set[name], name, None, None)
+    return ConnectorEnd(
+        anchor_set[name], name, direction, _set_box(anchor_set), _set_outline(anchor_set)
+    )
+
+
+def _side_rank(
+    source: ConnectorEnd, target: ConnectorEnd, stub: float, heads: tuple[float, float]
+) -> tuple[Any, ...]:
+    """辺の選択の順位。障害物なしの経路の採点を
+    (違反, 本体の交差, 本体の貫通長, 矢じりが収まらない終端, 折れ数, 総長) の順に並べ替える。"""
+    _route, score = directed_route(
+        source.point,
+        target.point,
+        [],
+        source.route_end,
+        target.route_end,
+        stub,
+        heads=heads,
+    )
+    violations, count, depth, bends, cramped, _margin, length = score
+    return (violations, count, depth, cramped, bends, length)
 
 
 def _side_against(
-    anchor_set: dict[str, Point], other: ConnectorEnd, *, nearest_is_source: bool, stub: float
+    anchor_set: dict[str, Point],
+    other: ConnectorEnd,
+    *,
+    nearest_is_source: bool,
+    stub: float,
+    heads: tuple[float, float],
 ) -> ConnectorEnd:
     """相手が向きを持つ明示アンカーのとき、経路の採点が最小になる辺を選ぶ。
 
@@ -457,18 +512,103 @@ def _side_against(
     qx, qy = other.point
     reach = (qx + other.direction[0] * stub, qy + other.direction[1] * stub)
     preferred = _side_toward(anchor_set, _facing(_set_box(anchor_set), (*reach, 0.0, 0.0)))
-    other_end = RouteEnd(other.direction, other.box)
 
     def rank(name: str) -> tuple[Any, ...]:
         end = _side_end(anchor_set, name)
-        own_end = RouteEnd(end.direction, end.box)
-        if nearest_is_source:
-            _route, score = directed_route(end.point, other.point, [], own_end, other_end, stub)
-        else:
-            _route, score = directed_route(other.point, end.point, [], other_end, own_end, stub)
-        return (score, name != preferred)
+        pair = (end, other) if nearest_is_source else (other, end)
+        return (_side_rank(*pair, stub, heads), name != preferred)
 
     return _side_end(anchor_set, min(_SIDES, key=rank))  # 残る同点は _SIDES の順
+
+
+def _nearest_pair(
+    src_set: dict[str, Point],
+    tgt_set: dict[str, Point],
+    stub: float,
+    heads: tuple[float, float],
+) -> tuple[ConnectorEnd, ConnectorEnd]:
+    """両端 nearest の箱型（重なっていない）の辺の組。"""
+    a, b = _set_box(src_set), _set_box(tgt_set)
+    facing = (
+        _side_end(src_set, _side_toward(src_set, _facing(a, b))),
+        _side_end(tgt_set, _side_toward(tgt_set, _facing(b, a))),
+    )
+    gap_x = max(b[0] - (a[0] + a[2]), a[0] - (b[0] + b[2]))
+    gap_y = max(b[1] - (a[1] + a[3]), a[1] - (b[1] + b[3]))
+    if NEAREST_PAIR_MODE != "scored" or gap_x <= 0.0 or gap_y <= 0.0:
+        return facing
+    dcx = (b[0] + b[2] / 2.0) - (a[0] + a[2] / 2.0)
+    dcy = (b[1] + b[3] / 2.0) - (a[1] + a[3] / 2.0)
+    major: Point = (_sign(dcx), 0.0)
+    minor: Point = (0.0, _sign(dcy))
+    if gap_y > gap_x:
+        major, minor = minor, major
+
+    def pair(out: Point, into: Point) -> tuple[ConnectorEnd, ConnectorEnd]:
+        """始点は `out` の向きの辺、終点は進行方向 `into` を受ける辺。"""
+        return (
+            _side_end(src_set, _side_toward(src_set, out)),
+            _side_end(tgt_set, _side_toward(tgt_set, (-into[0], -into[1]))),
+        )
+
+    elbows = [pair(major, minor), pair(minor, major)]
+    if _NEAREST_PAIR_SHORTCUT:
+        # 近道: 回転していない箱で、L 字 2 組とも両端の区間が stub 以上なら、採点は
+        # 必ず (違反 0, 交差 0, 収まらない終端 0, 折れ 1, 総長) になり、向かい合う組
+        # （折れ 2 以上）には負けない。経路を 4 回解かずに総長だけで決める
+        # （全コネクタの引き直しが 1.7 倍遅くなっていた）。結果が採点と同じであることは
+        # `tests/test_routing_anchor_sides.py` が乱数で固定する。
+        lengths = [_plain_elbow_length(source, target, stub) for source, target in elbows]
+        if lengths[0] is not None and lengths[1] is not None:
+            return elbows[0] if lengths[0] <= lengths[1] else elbows[1]
+    pairs = [*elbows, pair(major, major), pair(minor, minor)]
+    return min(pairs, key=lambda ends: _side_rank(*ends, stub, heads))  # 同点は先のもの
+
+
+#: `_nearest_pair` の近道を使うか（テストが全採点と比べるために切り替える）。
+_NEAREST_PAIR_SHORTCUT: bool = True
+
+
+def _axis_aligned(end: ConnectorEnd) -> bool:
+    """端の自分の形が、回転していない（AABB と同じ）四角形か。"""
+    if end.box is None or end.outline is None or end.direction is None:
+        return False
+    x, y, w, h = end.box
+    corners = {(x, y), (x + w, y), (x + w, y + h), (x, y + h)}
+    return all(
+        any(abs(px - cx) < 1e-9 and abs(py - cy) < 1e-9 for cx, cy in corners)
+        for px, py in end.outline
+    )
+
+
+def _plain_elbow_length(source: ConnectorEnd, target: ConnectorEnd, stub: float) -> float | None:
+    """`source` から出て 1 回だけ折れ、`target` に入る L 字の総長。
+
+    両端の区間が向きどおりで stub 以上あり、箱が回転していないときだけ値を返す
+    （それ以外は None = 採点に任せる）。斜めに離れた 2 つの箱の辺の中点どうしなので、
+    この L 字は自分の箱を通らない。
+    """
+    if not (_axis_aligned(source) and _axis_aligned(target)):
+        return None
+    d1, d2 = source.direction, target.direction
+    assert d1 is not None and d2 is not None
+    if d1[0] * d2[0] + d1[1] * d2[1] != 0.0:
+        return None
+    (x1, y1), (x2, y2) = source.point, target.point
+    corner = (x2, y1) if d1[0] != 0.0 else (x1, y2)
+    first = (corner[0] - x1) * d1[0] + (corner[1] - y1) * d1[1]
+    last = (corner[0] - x2) * d2[0] + (corner[1] - y2) * d2[1]
+    if first < stub or last < stub:
+        return None
+    return round(first + last, 3)
+
+
+def _boxes_touch(a: Box, b: Box) -> bool:
+    """2 つの箱が両方の軸で離れていない（重なる・接する）。"""
+    return (
+        max(b[0] - (a[0] + a[2]), a[0] - (b[0] + b[2])) <= 0.0
+        and max(b[1] - (a[1] + a[3]), a[1] - (b[1] + b[3])) <= 0.0
+    )
 
 
 def resolve_connector_ends(
@@ -481,18 +621,32 @@ def resolve_connector_ends(
     routing: str,
     *,
     stub: float = ROUTE_STUB_MIN,
+    heads: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[ConnectorEnd, ConnectorEnd]:
     """コネクタの両端の点・解決後の名前・向き・自分の箱を決める。
 
     `orthogonal` 以外は点が `compute_endpoints` と同じで、向きと箱は持たない。
     `orthogonal` で箱型につないだ `nearest` の端は、9 点ではなく相手に向いた
-    辺の中点を選ぶ。`stub` は辺の選択で経路を比べるときの出入りの長さ。
+    辺の中点を選ぶ。ただし両端 nearest で箱が重なるときは 9 点のまま向きを持たない。
+    `stub` と `heads`（始端・終端の矢じりの長さ）は辺の選択で経路を比べるときに使う。
     """
     sets = (src_set, tgt_set)
     points = (src_point, tgt_point)
     anchors = (src_anchor, tgt_anchor)
     orthogonal = routing == "orthogonal"
     picks_side = [orthogonal and anchors[i] == "nearest" and _is_box_set(sets[i]) for i in (0, 1)]
+    if picks_side[0] and picks_side[1]:
+        assert src_set is not None and tgt_set is not None
+        if _boxes_touch(_set_box(src_set), _set_box(tgt_set)):
+            source, target = (
+                ConnectorEnd(*_resolve_named(sets[i], points[i], anchors[i], toward), None, None)
+                for i, toward in (
+                    (0, set_reference(tgt_set, tgt_point)),
+                    (1, set_reference(src_set, src_point)),
+                )
+            )
+            return (source, target)
+        return _nearest_pair(src_set, tgt_set, stub, heads)
 
     # 明示アンカー・line/arrow・固定点の端を先に解く（辺を選ぶ端に依存しない）。
     resolved: list[tuple[Point, str | None]] = [(points[0], None), (points[1], None)]
@@ -508,6 +662,7 @@ def resolve_connector_ends(
         point, name = resolved[i]
         direction: Point | None = None
         box: Box | None = None
+        outline: tuple[Point, ...] | None = None
         if orthogonal:
             other_set = sets[1 - i]
             if picks_side[1 - i]:
@@ -520,26 +675,22 @@ def resolve_connector_ends(
             if direction is None:
                 direction = _line_center_direction(anchor_set, name, other)
             elif anchor_set is not None:
-                box = _set_box(anchor_set)
-        ends[i] = ConnectorEnd(point, name, direction, box)
+                box, outline = _set_box(anchor_set), _set_outline(anchor_set)
+        ends[i] = ConnectorEnd(point, name, direction, box, outline)
 
-    if picks_side[0] and picks_side[1]:
-        assert src_set is not None and tgt_set is not None
-        src_box, tgt_box = _set_box(src_set), _set_box(tgt_set)
-        ends[0] = _side_end(src_set, _side_toward(src_set, _facing(src_box, tgt_box)))
-        ends[1] = _side_end(tgt_set, _side_toward(tgt_set, _facing(tgt_box, src_box)))
-    else:
-        for i in (0, 1):
-            if not picks_side[i]:
-                continue
-            anchor_set = sets[i]
-            fixed = ends[1 - i]
-            assert anchor_set is not None and fixed is not None
-            if fixed.direction is None:
-                u = _facing(_set_box(anchor_set), (*fixed.point, 0.0, 0.0))
-                ends[i] = _side_end(anchor_set, _side_toward(anchor_set, u))
-            else:
-                ends[i] = _side_against(anchor_set, fixed, nearest_is_source=i == 0, stub=stub)
+    for i in (0, 1):
+        if not picks_side[i]:
+            continue
+        anchor_set = sets[i]
+        fixed = ends[1 - i]
+        assert anchor_set is not None and fixed is not None
+        if fixed.direction is None:
+            u = _facing(_set_box(anchor_set), (*fixed.point, 0.0, 0.0))
+            ends[i] = _side_end(anchor_set, _side_toward(anchor_set, u))
+        else:
+            ends[i] = _side_against(
+                anchor_set, fixed, nearest_is_source=i == 0, stub=stub, heads=heads
+            )
 
     source, target = ends
     assert source is not None and target is not None
@@ -549,6 +700,15 @@ def resolve_connector_ends(
 def _connector_stub(conn: Any) -> float:
     """矢じりが最後の直線区間に収まる長さ。"""
     return max(ROUTE_STUB_MIN, float(conn.arrow_size) + float(conn.stroke_width))
+
+
+def _connector_heads(conn: Any) -> tuple[float, float]:
+    """始端・終端の矢じりの長さ（矢じりが無ければ 0）。"""
+    length = float(conn.arrow_size) + float(conn.stroke_width)
+    return (
+        length if getattr(conn, "arrow_start", "none") != "none" else 0.0,
+        length if getattr(conn, "arrow_end", "triangle") != "none" else 0.0,
+    )
 
 
 def connector_ends(
@@ -573,7 +733,9 @@ def connector_ends(
 
     src = side(src_set, conn.source_point, conn.source_anchor, live_source)
     tgt = side(tgt_set, conn.target_point, conn.target_anchor, live_target)
-    return resolve_connector_ends(*src, *tgt, conn.routing, stub=_connector_stub(conn))
+    return resolve_connector_ends(
+        *src, *tgt, conn.routing, stub=_connector_stub(conn), heads=_connector_heads(conn)
+    )
 
 
 def connector_route(
@@ -597,9 +759,10 @@ def connector_route(
         source.point,
         target.point,
         obstacles,
-        start=RouteEnd(source.direction, source.box),
-        end=RouteEnd(target.direction, target.box),
+        start=source.route_end,
+        end=target.route_end,
         stub=_connector_stub(conn),
+        heads=_connector_heads(conn),
     )
 
 

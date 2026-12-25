@@ -103,9 +103,14 @@ _ANCHOR_NOTE = (
 
 #: orthogonal の経路とアンカーの関係（コネクタの 3 キーで共有。line / arrow には付けない）。
 _ORTHOGONAL_ANCHOR_NOTE = (
-    "orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りし、"
-    "接続先の中を通らない。nearest は orthogonal では相手に向いた辺の中点を選ぶ。"
-    "center は向きを持たない（図形の中心から引くので、線が図形に重なる）"
+    "orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りする。"
+    "nearest は、箱型の図形では相手に向いた辺の中点を選ぶ"
+    "（line / arrow では最寄りの端点か中点）。"
+    "箱型の center は向きを持たない（図形の中心から引くので線が図形に重なる）。"
+    "line / arrow の center には線に直角に入る。"
+    "行きと帰りの 2 本や戻りの線は、同じ辺の中点に集まって重なるので、"
+    "source_anchor / target_anchor を明示して分ける"
+    "（例: 戻りは right → right、bottom → bottom）"
 )
 
 #: 個別に補うキー注記（エージェントが最も間違えやすい箇所）。

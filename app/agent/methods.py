@@ -259,9 +259,14 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         },
         deprecated_aliases={"connections": "items"},
         notes=(
-            "orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りし、"
-            "接続先の中を通らない。nearest は orthogonal では相手に向いた辺の中点を選ぶ。"
-            "center は向きを持たない（図形の中心から引くので、線が図形に重なる）",
+            "orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りする。"
+            "nearest は、箱型の図形では相手に向いた辺の中点を選ぶ"
+            "（line / arrow では最寄りの端点か中点）。"
+            "箱型の center は向きを持たない（図形の中心から引くので線が図形に重なる）。"
+            "line / arrow の center には線に直角に入る。"
+            "行きと帰りの 2 本や戻りの線は、同じ辺の中点に集まって重なるので、"
+            "source_anchor / target_anchor を明示して分ける"
+            "（例: 戻りは right → right、bottom → bottom）",
             "矢じり arrow_start（既定 none）/ arrow_end（既定 triangle）は "
             "none / triangle / open / circle / bar（bar は抑制を表す T 字）",
             "corner_radius は orthogonal の折れ角を丸める半径（既定 0 = 直角。straight では無効）。"
