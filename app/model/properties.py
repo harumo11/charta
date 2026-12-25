@@ -63,7 +63,7 @@ class PropSpec:
 # ----------------------------------------------------------------------
 # 行グループ（区切り線の単位）。並びは「意味が近いものは近く」（2026-09-25
 # ユーザー要望）: 名前 | 位置と形 | 内容（文字・数式） | 見た目（色・線・不透明度）
-# | 矢じり | マスク | 状態（表示・ロック）。不透明度は見た目グループの末尾＝色の行の下。
+# | 矢じり | マスク | ラベル | 状態（表示・ロック）。不透明度は見た目グループの末尾＝色の行の下。
 # ----------------------------------------------------------------------
 GROUP_NAME = "name"
 GROUP_GEOMETRY = "geometry"
@@ -71,6 +71,7 @@ GROUP_CONTENT = "content"
 GROUP_APPEARANCE = "appearance"
 GROUP_ARROWHEADS = "arrowheads"
 GROUP_MASK = "mask"
+GROUP_LABEL = "label"
 GROUP_STATE = "state"
 
 _DASH_OPTIONS: tuple[str, ...] = ("solid", "dash", "dot")
@@ -174,13 +175,56 @@ _ELLIPSE_PROPS = _compose(
     appearance=_FILL + _stroke_specs(nullable=True),
 )
 
+# 線に付いて動くラベル（line/arrow/connector）。ラベルが空の間は「ラベル」の
+# 1 行だけを出す（他は requires="label" で隠す）。
+_LABEL_PROPS: list[PropSpec] = [
+    PropSpec(key="label", label="ラベル", kind="text", group=GROUP_LABEL),
+    PropSpec(
+        key="label_font_family",
+        label="フォント",
+        kind="text",
+        widget="font_family",
+        requires="label",
+        group=GROUP_LABEL,
+    ),
+    PropSpec(
+        key="label_font_size",
+        label="サイズ",
+        kind="number",
+        minimum=0.01,
+        widget="stepper",
+        requires="label",
+        group=GROUP_LABEL,
+    ),
+    PropSpec(key="label_color", label="文字色", kind="color", requires="label", group=GROUP_LABEL),
+    PropSpec(
+        key="label_background",
+        label="背景色",
+        kind="color_opt",
+        requires="label",
+        group=GROUP_LABEL,
+    ),
+    PropSpec(
+        key="label_position",
+        label="位置",
+        kind="number",
+        minimum=0.0,
+        maximum=1.0,
+        step=0.05,
+        decimals=2,
+        requires="label",
+        group=GROUP_LABEL,
+    ),
+    PropSpec(key="label_offset", label="ずれ", kind="number", requires="label", group=GROUP_LABEL),
+]
+
 # line/arrow は x/y/width/height/rotation を出さない（p1/p2 が幾何の真実源）。
 _LINE_PROPS = _compose(
     geometry=[
         PropSpec(key="p1", label="始点", kind="point", group=GROUP_GEOMETRY),
         PropSpec(key="p2", label="終点", kind="point", group=GROUP_GEOMETRY),
     ],
-    content=[],
+    content=_LABEL_PROPS,
     appearance=_stroke_specs(nullable=False),
     tail=[
         PropSpec(
@@ -380,7 +424,7 @@ _CONNECTOR_PROPS = _compose(
             group=GROUP_GEOMETRY,
         ),
     ],
-    content=[],
+    content=_LABEL_PROPS,
     appearance=_stroke_specs(nullable=False),
     tail=[
         PropSpec(

@@ -38,6 +38,8 @@ CHECK_NAMES = diagnostics.CHECK_NAMES
 _CHECKS_NEEDING_TEXT_METRICS = frozenset({"text_overflow"})
 
 _TEXTUAL_TYPES = frozenset({"text", "math"})
+#: 線に付いて動くラベルを持てる型。
+_LINE_LABEL_TYPES = frozenset({"line", "arrow", "connector"})
 #: `update_objects` で width/height を直接書ける型（幾何が box のもの）。
 #: line/arrow は p1/p2、connector はアンカーが真実源なので縮められない。
 _RESIZABLE_TYPES = frozenset({"rect", "ellipse", "image", "text", "math", "freehand", "curve"})
@@ -68,6 +70,7 @@ def _object_snapshot(
     natural_size: tuple[float, float] | None = None
     if measure_text and obj.type == "text":
         layout_size, natural_size = _text_sizes(obj)
+    labeled = obj.type in _LINE_LABEL_TYPES
     return diagnostics.ObjectSnapshot(
         id=obj.id,
         type=obj.type,
@@ -88,6 +91,10 @@ def _object_snapshot(
         font_size=float(getattr(obj, "font_size", 0.0)),
         text_layout_size=layout_size,
         text_natural_size=natural_size,
+        label=str(getattr(obj, "label", "")) if labeled else "",
+        label_font_size=float(getattr(obj, "label_font_size", 0.0)) if labeled else 0.0,
+        label_color=getattr(obj, "label_color", None) if labeled else None,
+        label_background=getattr(obj, "label_background", None) if labeled else None,
     )
 
 
@@ -192,6 +199,10 @@ def suggest_fix(
     if obj is None:
         return None
     artboard = snapshot.artboard
+
+    # 線のラベルの所見は `label_*` を直す（line/connector に font_size / color は無い）。
+    if finding.get("part") == "label":
+        return _suggest_label_fix(code, obj, artboard)
 
     if code == "offscreen":
         x, y, w, h = obj.box
@@ -387,22 +398,49 @@ def suggest_fix(
             "note": "背景に対してコントラストの取れる文字色にします",
         }
     if code == "small_text":
-        from app.graphics import legibility
-
-        target_px = legibility.point_size_to_px(
-            diagnostics.MIN_EFFECTIVE_PT, artboard.width_px, artboard.width_mm
-        )
-        if target_px <= 0.0:
+        font_size = _readable_font_size(obj.font_size, artboard)
+        if font_size is None:
             return None
-        # 切り上げる。丸めで下振れすると、修正案を送っても同じ警告がもう一度出る
-        # （エージェントが往復し続ける最悪の失敗モード）。
-        font_size = math.ceil(max(target_px, obj.font_size) * 10.0) / 10.0
         return {
             "tool": "update_objects",
             "arguments": {"items": [{"id": obj.id, "font_size": font_size}]},
             "note": f"出力実寸で {diagnostics.MIN_EFFECTIVE_PT}pt になる font_size にします",
         }
     return None
+
+
+def _readable_font_size(current: float, artboard: diagnostics.ArtboardSnapshot) -> float | None:
+    """出力実寸で下限の pt 以上になる font_size(px)。換算できなければ None。"""
+    from app.graphics import legibility
+
+    target_px = legibility.point_size_to_px(
+        diagnostics.MIN_EFFECTIVE_PT, artboard.width_px, artboard.width_mm
+    )
+    if target_px <= 0.0:
+        return None
+    # 切り上げる。丸めで下振れすると、修正案を送っても同じ警告がもう一度出る
+    # （エージェントが往復し続ける最悪の失敗モード）。
+    return math.ceil(max(target_px, current) * 10.0) / 10.0
+
+
+def _suggest_label_fix(
+    code: Any, obj: diagnostics.ObjectSnapshot, artboard: diagnostics.ArtboardSnapshot
+) -> dict[str, Any] | None:
+    """線のラベルの所見に対する修正案。"""
+    if code == "small_text":
+        font_size = _readable_font_size(obj.label_font_size, artboard)
+        if font_size is None:
+            return None
+        item: dict[str, Any] = {"id": obj.id, "label_font_size": font_size}
+        note = f"出力実寸で {diagnostics.MIN_EFFECTIVE_PT}pt になる label_font_size にします"
+    elif code == "low_contrast" and obj.label_background is not None:
+        from app.graphics import legibility
+
+        item = {"id": obj.id, "label_color": legibility.readable_color(obj.label_background)}
+        note = "ラベルの背景に対してコントラストの取れる文字色にします"
+    else:
+        return None
+    return {"tool": "update_objects", "arguments": {"items": [item]}, "note": note}
 
 
 def with_suggestions(

@@ -147,6 +147,16 @@ class LineObject(BaseObject):
     p1_anchor: str = "center"
     p2_id: int | None = None
     p2_anchor: str = "center"
+    # --- 線に付いて動くラベル（1 本につき 1 個。`label == ""` = なし）。
+    # キー名の `label_` は、text の font_size/color/background と同名にすると
+    # 複数選択の共通行・apply_style・箱の追従・文字の診断に巻き込まれるため。
+    label: str = ""
+    label_position: float = 0.5  # 経路の全長に対する割合。0 = 始端、1 = 終端
+    label_offset: float = 0.0  # 線からラベル中心までの符号付き距離(px)。正 = 進行方向の左側
+    label_font_family: str = "Noto Sans CJK JP"
+    label_font_size: float = 18.0
+    label_color: str = "#000000"
+    label_background: str | None = "#FFFFFF"  # None = 背景なし
 
     TYPE: ClassVar[str] = "line"
     GEOMETRY: ClassVar[str] = "endpoints"
@@ -256,6 +266,16 @@ class ConnectorObject(BaseObject):
     arrow_start: str = "none"
     # orthogonal の折れ角を丸める半径。経路計算は変えず描画の段階で効く（0 = 直角）。
     corner_radius: float = 0.0
+    # --- 線に付いて動くラベル（1 本につき 1 個。`label == ""` = なし）。
+    # キー名の `label_` は、text の font_size/color/background と同名にすると
+    # 複数選択の共通行・apply_style・箱の追従・文字の診断に巻き込まれるため。
+    label: str = ""
+    label_position: float = 0.5  # 経路の全長に対する割合。0 = 始端、1 = 終端
+    label_offset: float = 0.0  # 線からラベル中心までの符号付き距離(px)。正 = 進行方向の左側
+    label_font_family: str = "Noto Sans CJK JP"
+    label_font_size: float = 18.0
+    label_color: str = "#000000"
+    label_background: str | None = "#FFFFFF"  # None = 背景なし
 
     TYPE: ClassVar[str] = "connector"
     GEOMETRY: ClassVar[str] = "connector"

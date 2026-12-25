@@ -250,6 +250,8 @@ class MainWindow(QMainWindow):
         self.scene.mask_mode_changed.connect(self._on_mask_mode_changed)
         # 曲線ノード編集モード中の操作ヒントをステータスバーに出す（crop/mask と同じ流儀）。
         self.scene.node_edit_mode_changed.connect(self._on_node_edit_mode_changed)
+        # 線/矢印/コネクタのダブルクリック → パネルの「ラベル」行へ。
+        self.scene.label_edit_requested.connect(self._on_label_edit_requested)
         # テキストのインプレース編集モード中の操作ヒントをステータスバーに出す
         # （crop/mask/ノード編集と同じ流儀）。`text_edit_mode_changed` は
         # `CanvasScene` 側の追加 API（担当B）のため、未実装の scene でも壊れない
@@ -465,6 +467,15 @@ class MainWindow(QMainWindow):
         """
         self._resize_window_to_fit(rect)
         self.view.fit_to_rect(rect, margin_ratio=0.0, clamp_min=False)
+
+    def _on_label_edit_requested(self, obj: BaseObject) -> None:
+        """対象だけを選択し（グループのメンバーならグループに入る）、ラベル欄へ移る。"""
+        selected = self.scene.selected_objects()
+        if len(selected) != 1 or selected[0] is not obj:
+            self.scene.select_exactly([obj])
+        if self._property_dock.isHidden():
+            self._property_dock.show()
+        self.property_panel.focus_field("label")
 
     def _on_undo_index_changed(self, _idx: int) -> None:
         self.property_panel.on_selection_changed()

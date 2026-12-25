@@ -19,6 +19,11 @@ from app.graphics.arrows import (
 from app.graphics.avoid import build_orthogonal_route
 from app.graphics.polyline import (
     arrow_axis,
+    label_anchor,
+    left_normal,
+    point_at_fraction,
+    polyline_length,
+    project_onto_polyline,
     rounded_path,
     segments_to_svg_d,
     shorten_polyline,
@@ -284,3 +289,104 @@ def test_connector_property_order_and_arrow_options() -> None:
     for spec in PROPERTIES["line"]:
         if spec.key in ("arrow_start", "arrow_end"):
             assert spec.options == expected
+
+
+# -- 経路上の位置（線のラベル） -------------------------------------------------
+
+# 100 + 200 の L 字。頂点の割合 1/3 は 2 進で割り切れない。
+_ELL = [(0.0, 0.0), (100.0, 0.0), (100.0, 200.0)]
+
+
+def test_polyline_length_skips_nothing_and_handles_degenerate_input() -> None:
+    assert polyline_length(_ELL) == 300.0
+    assert polyline_length([(0.0, 0.0), (0.0, 0.0), (3.0, 4.0)]) == 5.0
+    assert polyline_length([(1.0, 1.0)]) == 0.0
+    assert polyline_length([]) == 0.0
+
+
+def test_point_at_fraction_clamps_and_uses_the_segment_ending_at_a_vertex() -> None:
+    assert point_at_fraction(_ELL, -1.0) == ((0.0, 0.0), (1.0, 0.0))
+    assert point_at_fraction(_ELL, 0.0) == ((0.0, 0.0), (1.0, 0.0))
+    assert point_at_fraction(_ELL, 2.0) == ((100.0, 200.0), (0.0, 1.0))
+    point, direction = point_at_fraction(_ELL, 1.0 / 3.0)
+    assert point == pytest.approx((100.0, 0.0)) and direction == (1.0, 0.0)
+    point, direction = point_at_fraction(_ELL, 0.5)
+    assert point == pytest.approx((100.0, 50.0)) and direction == (0.0, 1.0)
+
+
+def test_point_at_fraction_skips_zero_length_segments() -> None:
+    points = [(0.0, 0.0), (0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
+    assert point_at_fraction(points, 0.0) == ((0.0, 0.0), (1.0, 0.0))
+    assert point_at_fraction(points, 0.5) == ((10.0, 0.0), (1.0, 0.0))
+    assert point_at_fraction(points, 0.75) == ((10.0, 5.0), (0.0, 1.0))
+
+
+def test_point_at_fraction_without_length() -> None:
+    assert point_at_fraction([(3.0, 4.0)], 0.7) == ((3.0, 4.0), (1.0, 0.0))
+    assert point_at_fraction([(3.0, 4.0)] * 3, 0.7) == ((3.0, 4.0), (1.0, 0.0))
+    assert point_at_fraction([], 0.7) == ((0.0, 0.0), (1.0, 0.0))
+
+
+def test_left_normal_points_up_for_a_rightward_line() -> None:
+    assert left_normal((1.0, 0.0)) == (0.0, -1.0)
+    assert left_normal((0.0, 1.0)) == (1.0, 0.0)
+
+
+def test_label_anchor_offsets_to_the_left_of_travel() -> None:
+    line = [(0.0, 0.0), (100.0, 0.0)]
+    assert label_anchor(line, 0.5, 0.0) == (50.0, 0.0)
+    assert label_anchor(line, 0.5, 10.0) == (50.0, -10.0)
+    assert label_anchor(line[::-1], 0.5, 10.0) == (50.0, 10.0)
+
+
+def test_label_anchor_never_returns_nan() -> None:
+    line = [(0.0, 0.0), (100.0, 0.0)]
+    assert label_anchor(line, float("nan"), float("nan")) == (0.0, 0.0)
+    assert label_anchor(line, float("inf"), float("inf")) == (100.0, 0.0)
+
+
+@pytest.mark.parametrize("t", [0.0, 0.1, 0.5, 0.9, 1.0])
+@pytest.mark.parametrize("offset", [-500.0, -7.5, 0.0, 12.0, 500.0])
+def test_projection_round_trips_on_a_straight_line(t: float, offset: float) -> None:
+    line = [(10.0, 20.0), (130.0, 110.0)]
+    back = project_onto_polyline(line, label_anchor(line, t, offset))
+    assert back == pytest.approx((t, offset), abs=1e-9)
+
+
+@pytest.mark.parametrize("t", [0.1, 0.25, 0.5, 0.8])
+@pytest.mark.parametrize("offset", [-8.0, 0.0, 8.0])
+def test_projection_round_trips_inside_the_segments_of_a_bent_path(t: float, offset: float) -> None:
+    back = project_onto_polyline(_ELL, label_anchor(_ELL, t, offset))
+    assert back == pytest.approx((t, offset), abs=1e-9)
+
+
+@pytest.mark.parametrize("p", [(40.0, -30.0), (40.0, 30.0), (130.0, 120.0), (80.0, 150.0)])
+def test_anchor_of_the_projection_is_the_point_itself_beside_a_segment(
+    p: tuple[float, float],
+) -> None:
+    assert label_anchor(_ELL, *project_onto_polyline(_ELL, p)) == pytest.approx(p)
+
+
+def test_projection_beyond_the_ends_keeps_only_the_normal_component() -> None:
+    line = [(0.0, 0.0), (100.0, 0.0)]
+    assert project_onto_polyline(line, (-30.0, -5.0)) == (0.0, 5.0)
+    assert project_onto_polyline(line, (130.0, 5.0)) == (1.0, -5.0)
+
+
+def test_projection_outside_a_corner_snaps_to_the_vertex() -> None:
+    # 両セグメントから同じ距離。`label_anchor` が頂点で使う向き（先のセグメント）で測る。
+    t, offset = project_onto_polyline(_ELL, (103.0, -4.0))
+    assert t == pytest.approx(1.0 / 3.0) and offset == pytest.approx(4.0)
+    t, offset = project_onto_polyline(_ELL, (110.0, -1.0))
+    assert t == pytest.approx(1.0 / 3.0) and offset == pytest.approx(1.0)
+    assert label_anchor(_ELL, t, offset) == pytest.approx((100.0, -1.0))
+    # 先のセグメントの法線上に外へ出た点は往復する。
+    p = label_anchor(_ELL, 1.0 / 3.0, 20.0)
+    assert label_anchor(_ELL, *project_onto_polyline(_ELL, p)) == pytest.approx(p)
+
+
+def test_projection_ignores_zero_length_segments_and_handles_no_length() -> None:
+    points = [(0.0, 0.0), (0.0, 0.0), (100.0, 0.0), (100.0, 0.0)]
+    assert project_onto_polyline(points, (25.0, -5.0)) == (0.25, 5.0)
+    assert project_onto_polyline([(3.0, 4.0)] * 2, (50.0, 50.0)) == (0.5, 0.0)
+    assert project_onto_polyline([], (50.0, 50.0)) == (0.5, 0.0)

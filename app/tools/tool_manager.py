@@ -144,6 +144,10 @@ _STYLE_KEYS: frozenset[str] = frozenset(
         "background",
         "align",
         "valign",
+        "label_font_family",
+        "label_font_size",
+        "label_color",
+        "label_background",
     }
 )
 
@@ -401,11 +405,13 @@ class ToolManager(QObject):
         適用規則（フィールドを持つ型にのみ・現在値が **dataclass 既定値**の
         ときのみ上書き。ユーザーがダイアログ等で明示的に値を変えていた場合は
         触らない）:
-        - font_family / font_size: `prefs.default_font_family` / `default_font_size`
+        - font_family / font_size（線のラベルの label_font_* も同じ）:
+          `prefs.default_font_family` / `default_font_size`
         - stroke_width: `prefs.default_stroke_width`
         - routing: `prefs.default_connector_routing`
         - `prefs.initial_color` が `None` でなければ、stroke（図形系）と
-          color（text/math）を `initial_color` に（fill は触らない）。ただし
+          color（text/math）・label_color（線のラベル）を `initial_color` に
+          （fill は触らない）。ただし
           **dataclass 既定が None のフィールドは色で上書きしない**（2026-09-25:
           rect/ellipse の stroke 既定が None＝線なしになったため。さもないと
           「現在値 None == 既定 None」の判定で線なしの既定が初期色の線に化ける）。
@@ -420,12 +426,15 @@ class ToolManager(QObject):
         overrides: dict[str, Any] = {
             "font_family": prefs.default_font_family,
             "font_size": prefs.default_font_size,
+            "label_font_family": prefs.default_font_family,
+            "label_font_size": prefs.default_font_size,
             "stroke_width": prefs.default_stroke_width,
             "routing": prefs.default_connector_routing,
         }
         if prefs.initial_color is not None:
             overrides["stroke"] = prefs.initial_color
             overrides["color"] = prefs.initial_color
+            overrides["label_color"] = prefs.initial_color
         fields_by_name = {f.name: f for f in dataclass_fields(obj)}
         for name, value in overrides.items():
             field = fields_by_name.get(name)

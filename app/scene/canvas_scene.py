@@ -91,6 +91,9 @@ class CanvasScene(QGraphicsScene):
     #: 「入っているグループ」が変わった（グループ id か None）。ステータスバー等の
     #: 表示用（グループ内個別編集契約 §F-1）。
     entered_group_changed = Signal(object)
+    #: line / arrow / connector がダブルクリックされた（対象オブジェクト）。
+    #: MainWindow がプロパティパネルの「ラベル」行へフォーカスを移す。
+    label_edit_requested = Signal(object)
 
     def __init__(self, document: Document) -> None:
         super().__init__()

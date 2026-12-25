@@ -274,7 +274,10 @@ def test_property_panel_handles_arrow_selection_without_keyerror(
     app.processEvents()
 
     window.property_panel.on_selection_changed()  # KeyError が出ないこと
-    assert window.property_panel.keys_in_form() == tuple(s.key for s in PROPERTIES["arrow"])
+    # ラベルが空なので、requires="label" の行は出ない。
+    assert window.property_panel.keys_in_form() == tuple(
+        s.key for s in PROPERTIES["arrow"] if s.requires is None
+    )
 
 
 # --------------------------------------------------------------------------

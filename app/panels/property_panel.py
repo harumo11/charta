@@ -39,6 +39,7 @@ import shiboken6
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -604,6 +605,10 @@ class PropertyPanel(QWidget):
         """フォームを（必要なら）破棄して選択状態どおりに再構築する。"""
         if len(selected) == 1:
             obj = selected[0]
+            # 同じオブジェクトの行構成だけが変わる作り直し（ラベルの有無・マスクの
+            # 付与等）では、フォーカスを同じ行へ戻す。
+            same_object = self._current_mode == "object" and self._current_obj_id == obj.id
+            focused_key = self._focused_key() if same_object else None
             self._current_mode = "object"
             self._current_obj_id = obj.id
             self._current_type = obj.type
@@ -616,6 +621,8 @@ class PropertyPanel(QWidget):
             self._form_widget.show()
             self._set_align_row_visible(True)
             self._update_align_enabled(1)
+            if focused_key is not None and focused_key in self._field_widgets:
+                self._give_focus(self._field_widgets[focused_key])
             return
 
         if len(selected) >= 2:
@@ -812,6 +819,39 @@ class PropertyPanel(QWidget):
         if current_group is not None:
             result.append((current_group, tuple(current_keys)))
         return tuple(result)
+
+    def _focused_key(self) -> str | None:
+        """入力フォーカスを持つ行の key（フォーム外なら None）。"""
+        focused = QApplication.focusWidget()
+        if focused is None:
+            return None
+        for key, widget in self._field_widgets.items():
+            if shiboken6.isValid(widget) and (widget is focused or widget.isAncestorOf(focused)):
+                return key
+        return None
+
+    @staticmethod
+    def _give_focus(widget: QWidget) -> None:
+        # フォームを作り直した直後の部品はまだ表示前（表示は次のイベントループ）で、
+        # そのまま setFocus してもフォーカスは移らない。
+        parent = widget.parentWidget()
+        if parent is not None and parent.isHidden():
+            parent.show()
+        widget.show()
+        widget.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def focus_field(self, key: str) -> bool:
+        """`key` の行へフォーカスを移し、行入力なら全選択する。行が無ければ False。"""
+        widget = self._field_widgets.get(key)
+        if widget is None or not shiboken6.isValid(widget):
+            return False
+        self._give_focus(widget)
+        if isinstance(widget, (QLineEdit, QAbstractSpinBox)):
+            widget.selectAll()
+        # 作り直した直後はレイアウトが未確定なので、確定後にもう一度スクロールする。
+        self._form_scroll.ensureWidgetVisible(widget)
+        QTimer.singleShot(0, widget, lambda: self._form_scroll.ensureWidgetVisible(widget))
+        return True
 
     # ------------------------------------------------------------------
     # object モード: フォーム構築（PROPERTIES 駆動）

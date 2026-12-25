@@ -55,6 +55,11 @@ STYLE_KEYS: tuple[str, ...] = (
     "valign",
     # フリーハンド
     "smoothing",
+    # 線のラベル（本文と位置 label/label_position/label_offset は内容・幾何なので含めない）
+    "label_font_family",
+    "label_font_size",
+    "label_color",
+    "label_background",
 )
 
 _STYLE_KEY_SET = frozenset(STYLE_KEYS)

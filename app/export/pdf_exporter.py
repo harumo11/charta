@@ -12,6 +12,7 @@ from PySide6.QtPrintSupport import QPrinter
 
 from app.model.document import Document
 from app.scene.canvas_scene import CanvasScene
+from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.items.text_item import TextItem
 
 
@@ -39,7 +40,7 @@ def export_pdf(document: Document, path: str, outline_text: bool = False) -> Non
         if outline_text:
             for obj in document.objects:
                 item = scene.item_for(obj)
-                if isinstance(item, TextItem):
+                if isinstance(item, (TextItem, LineLabelMixin)):
                     item.set_export_outline(True)
 
         painter = QPainter(printer)

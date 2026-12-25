@@ -43,6 +43,7 @@ from app.scene.handles import ConnectorHandleSet
 from app.scene.items.arrow_paint import paint_line
 from app.scene.items.base_item import BaseItem
 from app.scene.items.line_hit import hit_tolerance, line_hit_shape
+from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.items.registry import register_item
 from app.scene.items.shape_item import pen_for
 from app.scene.snapping import magnet_active
@@ -58,7 +59,7 @@ if TYPE_CHECKING:
 
 
 @register_item("connector")
-class ConnectorItem(BaseItem):
+class ConnectorItem(LineLabelMixin, BaseItem):
     """connector オブジェクトを描画するアイテム。pos=(0,0) 固定・移動不可。"""
 
     #: 当たり判定の許容幅（シーン距離）。`boundingRect`/`shape` はこれだけを読む
@@ -92,6 +93,7 @@ class ConnectorItem(BaseItem):
     # ------------------------------------------------------------------
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
+        self._clear_live_label()
         super().sync_from_model()
         self._syncing = True
         try:
@@ -616,12 +618,15 @@ class ConnectorItem(BaseItem):
 
     def ink_rect(self) -> QRectF:
         """インク境界（許容幅を含まない。`LineItem.ink_rect` と同じ理由）。"""
-        return self._ink_bounds(0.0)
+        return self._with_label_rect(self._ink_bounds(0.0))
+
+    def _label_points(self) -> list[Point]:
+        return self._points
 
     def _current_bounds(self) -> QRectF:
         # shape() は画面 px の許容幅だけインクの外へ広がる（ズームで変わる）。
         # boundingRect は常に shape を内包する（`LineItem.boundingRect` と同じ理由）。
-        return self._ink_bounds(self._hit_tol)
+        return self._with_label_rect(self._ink_bounds(self._hit_tol))
 
     def shape(self) -> QPainterPath:
         """当たり判定 = 実際に描かれるインク（角丸込みの折れ線＋両端の矢じり）± 画面 4px（要望3）。
@@ -632,7 +637,9 @@ class ConnectorItem(BaseItem):
         if len(points) < 2:
             return QPainterPath()
         tol = self._hit_tol
+        label = self.label_rect()
         key = (
+            None if label is None else label.getRect(),
             tuple(points),
             float(self.obj.stroke_width),
             self.obj.arrow_start,
@@ -654,6 +661,7 @@ class ConnectorItem(BaseItem):
             miter=True,
             corner_radius=float(self.obj.corner_radius),
         )
+        path = self._with_label_shape(path)
         self._shape_cache = (key, path)
         return path
 
@@ -704,6 +712,7 @@ class ConnectorItem(BaseItem):
             corner_radius=float(self.obj.corner_radius),
             miter=True,
         )
+        self._paint_label(painter)
 
     def create_handles(self) -> ConnectorHandleSet:
         return ConnectorHandleSet(self)

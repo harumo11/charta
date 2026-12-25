@@ -28,6 +28,7 @@ from app.scene.items.arrow_paint import paint_line
 from app.scene.items.base_item import BaseItem
 from app.scene.items.box_item import BoxItem
 from app.scene.items.line_hit import hit_tolerance, line_hit_shape
+from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.items.registry import register_item
 from app.scene.snapping import magnet_active
 
@@ -156,7 +157,7 @@ class RectEllipseItem(BoxItem):
 
 
 @register_item("line", "arrow")
-class LineItem(BaseItem):
+class LineItem(LineLabelMixin, BaseItem):
     """line / arrow を描画するアイテム。pos は (0,0) 固定、p1/p2 を scene 座標で描画する。
 
     `p1_id`/`p2_id`（項目8）が非 None の間、接着先アイテムの `geometryChanged` を
@@ -212,6 +213,7 @@ class LineItem(BaseItem):
         # 常にライブより優先されるべきなので、ここで無条件に解除する。
         self._live_p1 = None
         self._live_p2 = None
+        self._clear_live_label()
         self._recompute_points()
         super().sync_from_model()
         # line/arrow は p1/p2 が幾何の真実源。pos/rotation は常に恒等のまま、
@@ -252,12 +254,15 @@ class LineItem(BaseItem):
         「選択範囲を画像としてコピー」の切り出しが表示ズームで変わらないように、
         `boundingRect()`（shape 用の画面 px 許容幅を含む）とは分ける。
         """
-        return self._ink_bounds(0.0)
+        return self._with_label_rect(self._ink_bounds(0.0))
+
+    def _label_points(self) -> list[Point]:
+        return [(self._p1[0], self._p1[1]), (self._p2[0], self._p2[1])]
 
     def _current_bounds(self) -> QRectF:
         # shape() は画面 px の許容幅だけインクの外へ広がる（ズームで変わる）。
         # boundingRect は常に shape を内包しないと Qt の BSP が縁のヒットを落とす。
-        return self._ink_bounds(self._hit_tol)
+        return self._with_label_rect(self._ink_bounds(self._hit_tol))
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:
         arrow_size = max(float(self.obj.arrow_size), 0.0)
@@ -276,6 +281,7 @@ class LineItem(BaseItem):
             ((self.obj.arrow_end, end), (self.obj.arrow_start, start)),
             arrow_size,
         )
+        self._paint_label(painter)
 
     def shape(self) -> QPainterPath:
         """当たり判定 = 実際に描かれるインク（軸＋矢じり）± 画面 4px（要望3）。
@@ -286,7 +292,9 @@ class LineItem(BaseItem):
         許容幅は画面 px なのでズームで変わる（`refresh_hit_shape` を CanvasView が呼ぶ）。
         """
         tol = self._hit_tol
+        label = self.label_rect()
         key = (
+            None if label is None else label.getRect(),
             tuple(self._p1),
             tuple(self._p2),
             float(self.obj.stroke_width),
@@ -306,6 +314,7 @@ class LineItem(BaseItem):
             max(float(self.obj.arrow_size), 0.0),
             tol,
         )
+        path = self._with_label_shape(path)
         self._shape_cache = (key, path)
         return path
 
@@ -721,6 +730,9 @@ class LineItem(BaseItem):
             self._live_p1 = (float(p1[0]), float(p1[1]))
         if p2 is not None:
             self._live_p2 = (float(p2[0]), float(p2[1]))
+        # 矩形を変える前に通知する（線から離れたラベルが、ドラッグ中に索引の
+        # 旧矩形の外へ出て描かれなくなるのを防ぐ）。
+        self.prepareGeometryChange()
         self._recompute_points()
         self.update()
         if self._handles is not None:

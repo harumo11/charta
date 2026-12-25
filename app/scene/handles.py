@@ -1,7 +1,8 @@
 """選択ハンドル（契約 §6.3）。
 
 `BoxHandleSet`（矩形/楕円: 8方向リサイズ+回転）、`EndpointHandleSet`（line: 2端点）、
-`ConnectorHandleSet`（connector: 端点+アンカードット）。ハンドルは画面上で一定サイズ
+`ConnectorHandleSet`（connector: 端点+アンカードット）。line / connector にラベルが
+あるときは、両者が `_LabelHandle`（role "label"）も 1 個持つ。ハンドルは画面上で一定サイズ
 （`ItemIgnoresTransformations`）とし、自身で mousePress/Move/Release を処理して
 親アイテムの幾何を「ライブ更新」する（モデルは書かない）。ドラッグ終了時に
 `parent_item.commit_geometry(old, new)`（`ConnectorHandleSet` は
@@ -19,6 +20,7 @@ from PySide6.QtGui import QBrush, QColor, QPen
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
 
 from app.graphics.constraints import constrain_to_axis_or_diagonal
+from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import Point
 from app.scene.anchor_snap import scene_threshold
 from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, guides_active, snap_edge
@@ -178,6 +180,7 @@ _CURSOR_FOR_ROLE = {
     "rotate": Qt.CursorShape.CrossCursor,
     "p1": Qt.CursorShape.CrossCursor,
     "p2": Qt.CursorShape.CrossCursor,
+    "label": Qt.CursorShape.SizeAllCursor,
 }
 
 
@@ -220,8 +223,13 @@ class _HandleItem(QGraphicsItem):
         # line の p1/p2 にも同じ罠が当てはまるため拡張した）。他ロール(tl/tm/...)は
         # 非重複なので既定の1000のまま。
         # 層の基準は `HANDLE_LAYER_Z`（全ドキュメントオブジェクトの上）。端点ハンドルは
-        # +1 して相対順（端点ハンドル > アンカードット）を従来どおり保つ。
-        self.setZValue(HANDLE_LAYER_Z + (1.0 if role in ("source", "target", "p1", "p2") else 0.0))
+        # +1 して相対順（端点ハンドル > アンカードット）を従来どおり保つ。ラベルの
+        # ハンドルはその間（短いラベルを端へ寄せても端点は掴める）。
+        if role in ("source", "target", "p1", "p2"):
+            above = 1.0
+        else:
+            above = 0.5 if role == "label" else 0.0
+        self.setZValue(HANDLE_LAYER_Z + above)
         cursor = _CURSOR_FOR_ROLE.get(role)
         if cursor is None and role.startswith("anchor:"):
             cursor = Qt.CursorShape.PointingHandCursor
@@ -980,6 +988,137 @@ class _AnchorDotSet:
         return True
 
 
+_LABEL_HANDLE_COLOR = "#AA00FF"  # 端点(青四角)・アンカードット(橙/緑の円)と区別する紫。
+_LABEL_SNAP_SCREEN_PX = 6.0  # ラベルが線の上へ吸着する距離(画面px)。
+_LABEL_DRAG_START_SCREEN_PX = 3.0  # これ未満の揺れはクリック扱い(`ToolManager` と同じ)。
+
+
+class _LabelHandle:
+    """線のラベル用ハンドル（role "label"）の生成・追従・ドラッグを担う共有ヘルパー。
+
+    `EndpointHandleSet` と `ConnectorHandleSet` が持つ。ハンドルはラベルがある間だけ
+    存在し、位置はラベルの箱の上辺の中点。`parent_item` は `LineLabelMixin` を継承した
+    item、`owner` はハンドルの `_HandleItem.owner`（呼び出し元のハンドル集合）。
+    """
+
+    _destroyed = False
+
+    def __init__(self, parent_item: Any, owner: Any) -> None:
+        self.parent_item = parent_item
+        self.owner = owner
+        self.handle: _HandleItem | None = None
+        # ドラッグ中だけ非 None: (押下位置, その時点のラベル中心)。
+        self._drag: tuple[QPointF, Point] | None = None
+        self._moved = False
+
+    def sync(self) -> None:
+        """ラベルの有無と位置に合わせてハンドルを生成・移動・破棄する。
+
+        ここから `set_live_label` を呼ばない（`set_live_label` がここを呼ぶ）。
+        """
+        if self._destroyed:
+            return  # 破棄後に作り直すと孤児ハンドルになる（R5-1）
+        rect = self.parent_item.label_rect()
+        if rect is None:
+            self._remove()
+            return
+        if self.handle is None:
+            self.handle = _HandleItem(
+                self.owner,
+                "label",
+                self.parent_item,
+                shape="circle",
+                pen_color=_LABEL_HANDLE_COLOR,
+                brush_color=_LABEL_HANDLE_COLOR,
+            )
+        self.handle.place(QPointF(rect.center().x(), rect.top()))
+
+    def _remove(self) -> None:
+        """ハンドルだけを外す（セットは生きている）。"""
+        if self.handle is None:
+            return
+        scene = self.parent_item.scene()
+        active = getattr(scene, "active_handle_owner", None)
+        self.handle.detach()
+        self.handle = None
+        if self._drag is not None:
+            # ラベル自身のドラッグ中に消えた（Ctrl+Z 等）。release は届かない。
+            self._drag = None
+            self._moved = False
+        elif active is self.owner:
+            # `detach()` が消した端点ドラッグの登録を戻す（`_AnchorDotSet._rebuild` と同じ）。
+            scene.active_handle_owner = active
+
+    def destroy(self) -> None:
+        self._destroyed = True
+        if self.handle is not None:
+            self.handle.detach()
+            self.handle = None
+        self.cancel()
+
+    def cancel(self) -> None:
+        """ドラッグ中ならモデル変更なし・undo なしで捨てる。"""
+        if self._drag is None:
+            return
+        self._drag = None
+        self._moved = False
+        if shiboken6.isValid(self.parent_item):
+            self.parent_item.set_live_label(None, None)
+
+    def begin_drag(self, scene_pos: QPointF) -> None:
+        obj = self.parent_item.obj
+        center = label_anchor(
+            self.parent_item._label_points(), obj.label_position, obj.label_offset
+        )
+        self._drag = (QPointF(scene_pos), center)
+        self._moved = False
+
+    def drag_to(self, scene_pos: QPointF) -> None:
+        if self._drag is None:
+            return
+        press, center = self._drag
+        scene = self.parent_item.scene()
+        dx = scene_pos.x() - press.x()
+        dy = scene_pos.y() - press.y()
+        if not self._moved:
+            if math.hypot(dx, dy) < scene_threshold(scene, _LABEL_DRAG_START_SCREEN_PX):
+                return
+            self._moved = True
+        position, offset = project_onto_polyline(
+            self.parent_item._label_points(), (center[0] + dx, center[1] + dy)
+        )
+        if abs(offset) < scene_threshold(scene, _LABEL_SNAP_SCREEN_PX) and not getattr(
+            scene, "snap_bypassed", False
+        ):
+            offset = 0.0
+        self.parent_item.set_live_label(position, offset)
+
+    def end_drag(self) -> None:
+        """見えていた位置を 1 undo で確定する。"""
+        if self._drag is None:
+            return
+        self._drag = None
+        self._moved = False
+        item = self.parent_item
+        # 一度も動かしていない、または途中のモデル同期（undo 等）で解除されていれば None。
+        position, offset = item.live_label()
+        item.set_live_label(None, None)
+        obj = item.obj
+        if position is None or offset is None or obj.locked or not obj.visible or not obj.label:
+            return
+        new = {"label_position": position, "label_offset": offset}
+        old = {key: getattr(obj, key) for key in new}
+        if all(math.isclose(new[key], old[key], rel_tol=0.0, abs_tol=1e-6) for key in new):
+            return
+        undo_stack = getattr(item.scene(), "undo_stack", None)
+        if undo_stack is None:
+            return
+        from app.commands.commands import SetGeometryCommand
+
+        # 2 キーで 1 エントリ。mergeable=False なのでドラッグごとに別の undo になる。
+        undo_stack.push(SetGeometryCommand(item._document, obj, new, old, text="move label"))
+
+
 class EndpointHandleSet:
     """line/arrow 用: p1/p2 の2端点ハンドル + アンカードット（B-3）。
 
@@ -1015,6 +1154,7 @@ class EndpointHandleSet:
         # 変わらないのにモデルの p1_id/p2_id が消える(advisor 指摘のバグ)。
         self._drag_moved: bool = False
         self._dot_set = _AnchorDotSet(parent_item, self, sides=("p1", "p2"))
+        self._label = _LabelHandle(parent_item, self)
         self.update_positions()
 
     @property
@@ -1028,6 +1168,7 @@ class EndpointHandleSet:
         for h in self._handles.values():
             h.detach()
         self._dot_set.destroy()
+        self._label.destroy()
         if dragging:
             self._discard_drag()
 
@@ -1038,6 +1179,7 @@ class EndpointHandleSet:
         self._handles["p1"].place(QPointF(*geom["p1"]))
         self._handles["p2"].place(QPointF(*geom["p2"]))
         self._dot_set.sync()
+        self._label.sync()
 
     def set_endpoint_snapped(self, which: str, snapped: bool) -> None:
         """`which`（"p1"/"p2"）の端点ハンドルの見た目をスナップ中/非スナップで
@@ -1049,6 +1191,9 @@ class EndpointHandleSet:
 
     def begin_drag(self, role: str, scene_pos: QPointF) -> None:
         if self._dot_set.begin_drag(role):
+            return
+        if role == "label":
+            self._label.begin_drag(scene_pos)
             return
         if role not in ("p1", "p2"):
             return
@@ -1065,6 +1210,9 @@ class EndpointHandleSet:
         scene_pos: QPointF,
         modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
     ) -> None:
+        if role == "label":
+            self._label.drag_to(scene_pos)
+            return
         if role not in ("p1", "p2") or self._old_geom is None:
             return
         self._drag_moved = True
@@ -1097,6 +1245,7 @@ class EndpointHandleSet:
         """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
         if self._destroyed:
             return  # 破棄済み（後始末は `destroy()` が済ませている）
+        self._label.cancel()
         self._discard_drag()
 
     def _discard_drag(self) -> None:
@@ -1114,6 +1263,9 @@ class EndpointHandleSet:
         _clear_snap_guides(self.parent_item.scene())
 
     def end_drag(self, role: str) -> None:
+        if role == "label":
+            self._label.end_drag()
+            return
         if role not in ("p1", "p2") or self._old_geom is None:
             return
         old_geom = self._old_geom
@@ -1161,6 +1313,7 @@ class ConnectorHandleSet:
             "target": _HandleItem(self, "target", parent_item),
         }
         self._dot_set = _AnchorDotSet(parent_item, self, sides=("source", "target"))
+        self._label = _LabelHandle(parent_item, self)
         # 端点ドラッグで `drag_to` が一度でも呼ばれたか（`EndpointHandleSet._drag_moved` と
         # 同型）。クリックだけで `commit_endpoint_drop` を呼ぶと、Alt 押下中は胴体
         # ドロップの再接続が止まっているため、接着済み端点がクリック 1 つで外れる。
@@ -1184,6 +1337,7 @@ class ConnectorHandleSet:
         for handle in self._endpoint_handles.values():
             handle.detach()
         self._dot_set.destroy()
+        self._label.destroy()
         if dragging:
             self._discard_drag()
 
@@ -1194,6 +1348,7 @@ class ConnectorHandleSet:
         self._endpoint_handles["source"].place(QPointF(*p1))
         self._endpoint_handles["target"].place(QPointF(*p2))
         self._dot_set.sync()
+        self._label.sync()
 
     def _auto_dot_offset(self) -> float:
         """自動ドットのオフセット（画面上で一定距離）。`_AnchorDotSet.auto_dot_offset`
@@ -1208,6 +1363,9 @@ class ConnectorHandleSet:
     def begin_drag(self, role: str, scene_pos: QPointF) -> None:
         if self._dot_set.begin_drag(role):
             return
+        if role == "label":
+            self._label.begin_drag(scene_pos)
+            return
         if role in ("source", "target"):
             # 新しいドラッグセッションの開始。前回セッションのスナップ先を持ち
             # 越さないようリセットする（コネクタ端点スナップ契約 §4）。
@@ -1221,6 +1379,9 @@ class ConnectorHandleSet:
         scene_pos: QPointF,
         modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
     ) -> None:
+        if role == "label":
+            self._label.drag_to(scene_pos)
+            return
         if role in ("source", "target"):
             self._drag_moved = True
             self.parent_item.drag_endpoint(role, (scene_pos.x(), scene_pos.y()))
@@ -1237,6 +1398,7 @@ class ConnectorHandleSet:
         """左 release を取りこぼしたドラッグをモデル変更なしで破棄する（R4-ABORT-2）。"""
         if self._destroyed:
             return  # 破棄済み（後始末は `destroy()` が済ませている）
+        self._label.cancel()
         self._discard_drag()
 
     def _discard_drag(self) -> None:
@@ -1253,6 +1415,9 @@ class ConnectorHandleSet:
         _clear_snap_guides(self.parent_item.scene())
 
     def end_drag(self, role: str) -> None:
+        if role == "label":
+            self._label.end_drag()
+            return
         if role not in ("source", "target"):
             return
         self._dragging = False

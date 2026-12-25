@@ -283,7 +283,8 @@ def test_only_font_size_specs_use_stepper() -> None:
     users = {
         (typ, s.key) for typ, specs in PROPERTIES.items() for s in specs if s.widget == "stepper"
     }
-    assert users == {("text", "font_size"), ("math", "font_size")}
+    labels = {(typ, "label_font_size") for typ in ("line", "arrow", "connector")}
+    assert users == {("text", "font_size"), ("math", "font_size")} | labels
 
 
 def _wheel_down(spin: Any) -> None:

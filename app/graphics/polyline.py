@@ -180,3 +180,99 @@ def segments_to_svg_d(segments: Sequence[Segment], fmt: Callable[[float], str]) 
             tokens.append(fmt(x))
             tokens.append(fmt(y))
     return " ".join(tokens)
+
+
+# --------------------------------------------------------------------------
+# 経路上の位置（線のラベル。画面・SVG・ドラッグハンドルが共有する）
+# --------------------------------------------------------------------------
+
+# 頂点の判定と「より近い」の判定に使う許容幅(px)。割合 -> 距離の往復で生じる丸め誤差より
+# 十分大きく、見た目には現れない大きさ。
+_POSITION_EPS = 1e-7
+
+
+def _segments(points: Sequence[Point]) -> list[tuple[Point, Point, Point, float]]:
+    """長さ 0 を除いたセグメント列 `(始点, 終点, 単位方向, 長さ)`。"""
+    result: list[tuple[Point, Point, Point, float]] = []
+    for a, b in zip(points, points[1:], strict=False):
+        length = math.dist(a, b)
+        if length >= _COINCIDENT_EPS:
+            result.append((a, b, ((b[0] - a[0]) / length, (b[1] - a[1]) / length), length))
+    return result
+
+
+def polyline_length(points: Sequence[Point]) -> float:
+    """折れ線の全長。"""
+    return sum(length for *_, length in _segments(points))
+
+
+def point_at_fraction(points: Sequence[Point], t: float) -> tuple[Point, Point]:
+    """全長に対する割合 t（[0,1] にクランプ）の位置と、その位置のセグメントの単位方向ベクトル。
+
+    - 長さ 0 のセグメントは飛ばす。頂点ちょうどのときは、そこで**終わる**セグメントの向き。
+    - 全長が 0（点が 1 個・全点が同じ）なら (points[0], (1.0, 0.0))。点が無ければ
+      ((0.0, 0.0), (1.0, 0.0))。
+    - NaN の t は 0 として扱う（手編集の project.json から届きうる）。
+    """
+    if not points:
+        return (0.0, 0.0), (1.0, 0.0)
+    segments = _segments(points)
+    if not segments:
+        return (float(points[0][0]), float(points[0][1])), (1.0, 0.0)
+    t = min(t, 1.0) if t > 0.0 else 0.0
+    remaining = t * sum(length for *_, length in segments)
+    for segment in segments:
+        if remaining <= segment[3] + _POSITION_EPS:
+            break
+        remaining -= segment[3]
+    else:  # 丸め誤差で抜け切った場合は最後のセグメントの終点に寄せる。
+        remaining = segment[3]
+    a, _b, direction, length = segment
+    along = min(max(remaining, 0.0), length)
+    return (a[0] + direction[0] * along, a[1] + direction[1] * along), direction
+
+
+def left_normal(direction: Point) -> Point:
+    """進行方向の左側を向く単位法線。(dx, dy) -> (dy, -dx)（画面座標は y が下向き）。"""
+    return (direction[1], -direction[0])
+
+
+def label_anchor(points: Sequence[Point], position: float, offset: float) -> Point:
+    """ラベルの中心。`point_at_fraction` の位置から `left_normal` の向きへ `offset` だけ離した点。
+
+    有限でない offset は 0 として扱う。
+    """
+    point, direction = point_at_fraction(points, position)
+    if not math.isfinite(offset):
+        offset = 0.0
+    normal = left_normal(direction)
+    return (point[0] + normal[0] * offset, point[1] + normal[1] * offset)
+
+
+def project_onto_polyline(points: Sequence[Point], p: Point) -> tuple[float, float]:
+    """p に最も近い経路上の点の割合 t と、その点のセグメントの `left_normal` に沿った符号付き距離。
+
+    `label_anchor(points, t, offset)` は、p の真横に足が下りる場合は p 自身を返す
+    （端や角の外側では最も近い位置へ寄る）。同じ距離のセグメントが複数あるとき（頂点）は
+    先の（そこで終わる）セグメントを採る。`point_at_fraction` が頂点で使う向きと同じで、
+    符号付き距離が `label_anchor` の使う法線で測られる。全長 0 なら (0.5, 0.0)。
+    """
+    segments = _segments(points)
+    total = sum(length for *_, length in segments)
+    if not segments:
+        return 0.5, 0.0
+    best_distance = math.inf
+    best = (0.5, 0.0)
+    travelled = 0.0
+    for a, b, direction, length in segments:
+        along = (p[0] - a[0]) * direction[0] + (p[1] - a[1]) * direction[1]
+        along = min(max(along, 0.0), length)
+        foot = b if along >= length else (a[0] + direction[0] * along, a[1] + direction[1] * along)
+        distance = math.dist(p, foot)
+        normal = left_normal(direction)
+        offset = (p[0] - foot[0]) * normal[0] + (p[1] - foot[1]) * normal[1]
+        if distance < best_distance - _POSITION_EPS:
+            best_distance = distance
+            best = ((travelled + along) / total, offset)
+        travelled += length
+    return min(best[0], 1.0), best[1]

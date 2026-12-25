@@ -23,6 +23,7 @@ from xml.sax.saxutils import escape, quoteattr
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QFont, QFontInfo, QPainterPath
 
+from app.export.line_label import label_text_object
 from app.export.text_outline import text_to_path, valign_offset, wrapped_lines
 from app.graphics import curves
 from app.graphics.arrows import (
@@ -33,7 +34,7 @@ from app.graphics.arrows import (
 )
 from app.graphics.avoid import collect_obstacles
 from app.graphics.image_pipeline import processed_png_base64
-from app.graphics.polyline import Head, arrow_axis, rounded_path, segments_to_svg_d
+from app.graphics.polyline import Head, Point, arrow_axis, rounded_path, segments_to_svg_d
 from app.graphics.routing import (
     build_routing,
     connector_endpoints_from_model,
@@ -328,9 +329,10 @@ def _render_arrowhead(
     return ""  # pragma: no cover - 未知形状は描かない（"none" 相当）
 
 
-def _render_line(document: Document, obj: BaseObject) -> str:
+def _render_line(document: Document, obj: BaseObject, outline_text: bool = False) -> str:
     """line/arrow をモデルから描画する。接着端は `line_endpoints_from_model`
     （Qt 非依存の共有経路、項目8）で実効座標に解決してから描く。
+    不透明度の `<g>` とラベルは `_compose_line` が付ける。
     """
     p1, p2 = line_endpoints_from_model(document, obj)
     arrow_size = max(float(obj.arrow_size), 0.0)
@@ -344,7 +346,9 @@ def _render_line(document: Document, obj: BaseObject) -> str:
             f'<path d="M {_fmt(lx1)} {_fmt(ly1)} L {_fmt(lx2)} {_fmt(ly2)}" fill="none"'
             f"{_stroke_attrs(obj)}{_LINE_CAP_JOIN}/>"
         )
-    return body + _render_heads(obj, start, end, arrow_size)
+    return _compose_line(
+        body + _render_heads(obj, start, end, arrow_size), obj, [p1, p2], outline_text
+    )
 
 
 def _render_heads(obj: BaseObject, start: Head | None, end: Head | None, size: float) -> str:
@@ -360,7 +364,27 @@ def _render_heads(obj: BaseObject, start: Head | None, end: Head | None, size: f
     return "".join(parts)
 
 
-def _render_connector(document: Document, obj: BaseObject) -> str:
+def _compose_line(strokes: str, obj: BaseObject, points: list[Point], outline_text: bool) -> str:
+    """軸と矢じり（`strokes`）に不透明度を付け、ラベルがあれば後ろに重ねる。
+
+    `points` は矢じりの短縮や角丸を掛ける前の経路。ラベルの位置と寸法は画面と同じ
+    `label_text_object` だけから決める。
+
+    ラベルは不透明度の `<g>` の**外**に置き、背景と文字の要素ごとに opacity を付ける。
+    Qt は item の不透明度を描画命令ごとに合成する（線は半透明の背景越しに見える）ので、
+    全体を 1 つの `<g opacity>` で 1 回合成すると線が背景に隠れて画面と食い違う
+    （text の背景と同じ規則。`_render_text` 参照）。
+    """
+    body = _wrap_opacity(strokes, obj.opacity)
+    label = label_text_object(obj, points)
+    if label is None:
+        return body
+    element_opacity = obj.opacity if obj.opacity != 1.0 else None
+    inner = _render_text(label, outline_text, element_opacity=element_opacity)
+    return f'{body}<g transform="translate({_fmt(label.x)},{_fmt(label.y)})">{inner}</g>'
+
+
+def _render_connector(document: Document, obj: BaseObject, outline_text: bool = False) -> str:
     """connector を `app.graphics.routing` でモデルから端点/ルーティングを解いて描画する。
 
     端点解決は `connector_endpoints_from_model`（Qt 非依存の共有経路）に委譲する。
@@ -382,7 +406,9 @@ def _render_connector(document: Document, obj: BaseObject) -> str:
     if axis:  # 空 = 矢じりの分で軸が残らなかった（矢じりだけを出す）
         d = segments_to_svg_d(rounded_path(axis, obj.corner_radius), _fmt)
         body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{_CONNECTOR_BODY_CAP_JOIN}/>'
-    return _wrap_opacity(body + _render_heads(obj, start, end, arrow_size), obj.opacity)
+    return _compose_line(
+        body + _render_heads(obj, start, end, arrow_size), obj, points, outline_text
+    )
 
 
 def _build_text_font(obj: BaseObject) -> QFont:
@@ -606,7 +632,7 @@ def _render_ellipse_entry(document: Document, obj: BaseObject, outline_text: boo
 
 @register_svg_renderer("line", "arrow")
 def _render_line_entry(document: Document, obj: BaseObject, outline_text: bool) -> str:
-    return _wrap_opacity(_render_line(document, obj), obj.opacity)
+    return _render_line(document, obj, outline_text)
 
 
 @register_svg_renderer("freehand")
@@ -639,7 +665,7 @@ def _render_math_entry(document: Document, obj: BaseObject, outline_text: bool) 
 
 @register_svg_renderer("connector")
 def _render_connector_entry(document: Document, obj: BaseObject, outline_text: bool) -> str:
-    return _render_connector(document, obj)
+    return _render_connector(document, obj, outline_text)
 
 
 @register_svg_renderer("curve")

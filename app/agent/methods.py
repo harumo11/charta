@@ -229,6 +229,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         notes=(
             "作る → つなぐは items の ref + connections で 1 往復（作成後に id を "
             "見て connect_objects を呼ぶ 2 往復が不要になる）",
+            "line / arrow の items と connections は label で線に付いて動くラベルを持てる"
+            "（label_position は 0〜1、label_offset は線からのずれ(px)・正が進行方向の左、"
+            "label_background の null は背景なし）",
         ),
     ),
     "place_image": MethodSpec(
@@ -262,6 +265,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "create_objects の connections でも指定できる",
             "これから作る図形も一緒に結ぶなら create_objects の items（ref 付き）+ "
             "connections のほうが 1 往復で済む",
+            'label で線に付いて動くラベルを付ける（例: {"source_id": 3, "target_id": 5, '
+            '"label": "yes"}）。label_position は 0〜1、label_offset は線からのずれ(px)・'
+            "正が進行方向の左、label_background の null は背景なし",
         ),
     ),
     "update_objects": MethodSpec(

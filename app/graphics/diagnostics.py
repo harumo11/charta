@@ -80,6 +80,8 @@ _SIDE_LABELS = {"left": "左", "top": "上", "right": "右", "bottom": "下"}
 _AREALESS_TYPES = frozenset({"line", "arrow", "freehand", "connector", "curve"})
 #: 文字を持つ型。
 _TEXTUAL_TYPES = frozenset({"text", "math"})
+#: 線に付いて動くラベル（`label`）を持てる型。
+_LINE_LABEL_TYPES = frozenset({"line", "arrow", "connector"})
 #: 塗り(fill)と線(stroke)を持つ型（`invisible` 判定の対象）。
 #: `app.graphics.strokes.FILL_TYPES` が唯一の真実源（2026-09-25 finding #1/#7 で一本化）。
 #: `app.tools.tool_manager`/`app.agent.diagnose` もこの同じオブジェクトを直接 import
@@ -119,6 +121,12 @@ class ObjectSnapshot:
     text_layout_size: tuple[float, float] | None = None
     #: 内容にちょうど合う既定寸法 (w, h)。修正案の width/height に使う。
     text_natural_size: tuple[float, float] | None = None
+    #: line / arrow / connector のラベル。空ならラベルなし。
+    label: str = ""
+    label_font_size: float = 0.0
+    label_color: str | None = None
+    #: ラベルの背景色。None は背景なし。
+    label_background: str | None = None
 
     @property
     def areal(self) -> bool:
@@ -472,12 +480,21 @@ def check_text(
     low_contrast: bool,
     small_text: bool,
 ) -> list[dict]:
-    """文字のあふれ・コントラスト・実寸サイズ。"""
+    """文字のあふれ・コントラスト・実寸サイズ。
+
+    線のラベルはコントラストと実寸サイズだけを見る（所見に `part="label"`）。
+    """
     if not (text_overflow or low_contrast or small_text):
         return []
     artboard = snapshot.artboard
     findings: list[dict[str, Any]] = []
     for obj in snapshot.objects:
+        if obj.type in _LINE_LABEL_TYPES and obj.visible and obj.label:
+            findings.extend(
+                _line_label_findings(
+                    snapshot, obj, low_contrast=low_contrast, small_text=small_text
+                )
+            )
         if obj.type not in _TEXTUAL_TYPES or not obj.visible:
             continue
         if obj.type == "text" and not obj.text:
@@ -508,6 +525,62 @@ def check_text(
                 )
         if low_contrast and obj.color:
             findings.extend(_contrast_findings(snapshot, obj))
+    return findings
+
+
+def _line_label_findings(
+    snapshot: DocumentSnapshot, obj: ObjectSnapshot, *, low_contrast: bool, small_text: bool
+) -> list[dict[str, Any]]:
+    """線のラベルの実寸サイズとコントラスト。
+
+    コントラストは、ラベル自身の背景が下を隠しきるときだけ見る。背景なし・半透明の
+    ラベルは下地（線や図形）が分からないので黙る。
+    """
+    artboard = snapshot.artboard
+    effective_pt = legibility.effective_point_size(
+        obj.label_font_size, artboard.width_px, artboard.width_mm
+    )
+    findings: list[dict[str, Any]] = []
+    if small_text and obj.label_font_size > 0.0 and 0.0 < effective_pt < MIN_EFFECTIVE_PT:
+        findings.append(
+            _finding(
+                "small_text",
+                obj,
+                f"オブジェクト {obj.id} ({obj.type}) のラベルは出力実寸で"
+                f" {effective_pt:.1f}pt になり、{MIN_EFFECTIVE_PT}pt を下回ります",
+                part="label",
+                effective_pt=round(effective_pt, 2),
+                threshold_pt=MIN_EFFECTIVE_PT,
+                font_size_px=obj.label_font_size,
+                px_per_mm=round(legibility.px_per_mm(artboard.width_px, artboard.width_mm), 4),
+                approximate=False,
+            )
+        )
+    background = obj.label_background
+    if not (low_contrast and obj.label_color and background and obj.opacity >= OPAQUE_THRESHOLD):
+        return findings
+    try:
+        ratio = legibility.contrast_ratio(obj.label_color, background)
+    except ValueError:
+        return findings  # 色が壊れている。値の検証は validate.py の仕事
+    required = legibility.required_ratio(
+        effective_pt if effective_pt > 0.0 else obj.label_font_size
+    )
+    if ratio < required:
+        findings.append(
+            _finding(
+                "low_contrast",
+                obj,
+                f"オブジェクト {obj.id} のラベルの文字色 {obj.label_color} は背景 {background}"
+                f" に対してコントラスト比 {ratio:.2f}（必要 {required}）で読みにくい状態です",
+                part="label",
+                ratio=round(ratio, 2),
+                required=required,
+                foreground=obj.label_color,
+                background=background,
+                background_source=f"object:{obj.id}",
+            )
+        )
     return findings
 
 
