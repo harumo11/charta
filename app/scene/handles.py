@@ -352,8 +352,13 @@ class _LabelGrabItem(_HandleItem):
             self.prepareGeometryChange()
             self._box = box
         self.place(rect.center())
-        # z 順の変更は `BaseItem.itemChange` 経由でここへ来る。
-        self.setZValue(self.owner_item.zValue() + 0.5)
+        self.sync_z()
+
+    def sync_z(self) -> None:
+        """持ち主の線のすぐ上へ。z 順の変更は `BaseItem.itemChange` 経由でここへ来る。"""
+        z = self.owner_item.zValue() + 0.5
+        if self.zValue() != z:
+            self.setZValue(z)
 
     def set_hovered(self, hovered: bool) -> None:
         """掴める所にポインタがある間だけ移動カーソルを持つ。"""
@@ -381,8 +386,14 @@ class _LabelGrabItem(_HandleItem):
         ):
             event.ignore()  # 下の線の item へ渡す
             return
-        # 未選択の線を押した場合はホバーを経ずに現れるので、ここでも付ける。
-        self.set_hovered(True)
+        # 未選択の線を押した場合はホバーを経ずに現れるので、ここでも付ける。ビューに
+        # 登録して、離れたときに外れるようにする（登録しないと、手前の図形に覆われた
+        # 所でも移動カーソルが出続ける）。
+        note = getattr(view, "note_label_hover", None)
+        if note is not None:
+            note(self)
+        else:
+            self.set_hovered(True)
         super().mousePressEvent(event)
 
 
@@ -1239,6 +1250,12 @@ class EndpointHandleSet:
         if dragging:
             self._discard_drag()
 
+    def sync_label_z(self) -> None:
+        """持ち主の z が変わったとき、ラベルの掴み用 item だけを付いて行かせる。"""
+        handle = self._label.handle
+        if handle is not None:
+            handle.sync_z()
+
     def update_positions(self) -> None:
         if self._destroyed:
             return  # 切り離したハンドルを place() がシーンへ戻さないように（R5-1）
@@ -1407,6 +1424,12 @@ class ConnectorHandleSet:
         self._label.destroy()
         if dragging:
             self._discard_drag()
+
+    def sync_label_z(self) -> None:
+        """持ち主の z が変わったとき、ラベルの掴み用 item だけを付いて行かせる。"""
+        handle = self._label.handle
+        if handle is not None:
+            handle.sync_z()
 
     def update_positions(self) -> None:
         if self._destroyed:

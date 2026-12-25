@@ -1346,17 +1346,39 @@ class CanvasView(QGraphicsView):
         top = topmost_item_at(
             scene, self.mapToScene(event.pos()), event, button=Qt.MouseButton.LeftButton
         )
+        if getattr(getattr(top, "obj", None), "locked", False):
+            # ロック済みの図形は press を無視して下へ流す（ドラッグは下のラベルに届く）。
+            # カーソルとダブルクリックも同じ相手にそろえる。
+            for item in self.items(event.pos()):
+                if getattr(getattr(item, "obj", None), "locked", False):
+                    continue
+                if item.acceptedMouseButtons() & Qt.MouseButton.LeftButton:
+                    top = item
+                    break
         return top if getattr(top, "role", None) == "label" else None
 
-    def _update_label_cursor(self, event: QMouseEvent) -> None:
-        """掴める所にある間だけ、掴み用 item に移動カーソルを持たせる。"""
-        grab = None if self._space_panning else self._label_grab_at(event)
+    def note_label_hover(self, grab: QGraphicsItem | None) -> None:
+        """移動カーソルを持つ掴み用 item を 1 個に保つ（None で外す）。"""
         previous = self._hovered_label
         if previous is not None and previous is not grab and shiboken6.isValid(previous):
             previous.set_hovered(False)
         if grab is not None:
             grab.set_hovered(True)
         self._hovered_label = grab
+
+    def _update_label_cursor(self, event: QMouseEvent) -> None:
+        """掴める所にある間だけ、掴み用 item に移動カーソルを持たせる。
+
+        選択ツールのときだけ。作図ツールは move を消費して Qt のカーソル復帰が走らず、
+        移動カーソルがキャンバス全体に残る（ラベルは選択ツールでしか掴めない）。
+        """
+        tm = self.tool_manager
+        selecting = tm is None or tm.current_tool() == "select"
+        if not selecting or self._space_panning:
+            if self._hovered_label is not None:
+                self.note_label_hover(None)
+            return
+        self.note_label_hover(self._label_grab_at(event))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._sync_snap_bypass(event.modifiers())

@@ -310,3 +310,118 @@ def test_scribble_over_the_label_does_not_freeze_selection_or_hover(win: Any) ->
     for dx in range(5):
         _hover(w, _vp(w, 390 + 5 * dx, 260))
     assert time.perf_counter() - start < 2.0
+
+
+# -- 最終レビュー（G-1〜G-5）: z の連番・作図ツール中のカーソル・ロック済みの手前 ----------
+
+
+def _delete(w: Any, obj: Any) -> None:
+    from app.commands.commands import RemoveObjectCommand
+
+    w.undo_stack.push(RemoveObjectCommand(w.scene.document, obj))
+    QTest.qWait(1)
+
+
+def _z_is_the_document_order(w: Any) -> bool:
+    items = [w.scene.item_for(o) for o in w.scene.document.objects]
+    return [i.zValue() for i in items] == [float(n) for n in range(len(items))]
+
+
+@pytest.mark.parametrize("deleted", [1, 2])
+@pytest.mark.parametrize("mods", [None, SHIFT, CTRL])
+def test_front_object_added_after_a_deletion_still_wins(win: Any, deleted: int, mods: Any) -> None:
+    """下のオブジェクトを消すと、残った item の z が古いままになり、次に足した図形と
+    線の z が重なった（掴み用 item が手前の図形より上に出て、操作を取っていた）。"""
+    w = win
+    below = [_front(w, x=600.0 + 60 * n, y=500.0)[0] for n in range(2)]
+    line, line_item = _add(w, "arrow", label="activates", label_offset=[0.0, -40.0])
+    for obj in below[:deleted]:
+        _delete(w, obj)
+    assert _z_is_the_document_order(w)
+    rect, rect_item = _front(w)
+    assert _z_is_the_document_order(w) and rect_item.zValue() > line_item.zValue()
+    w.scene.select_exactly([line])
+    QTest.qWait(1)
+    p = _vp(w, 410, 265)
+    assert w._topmost_object_at(w.view.mapToScene(p)) is rect
+    if mods is None:
+        _drag(w, p, 40, 60)
+        assert _selected(w) == [rect.id] and (rect.x, rect.y) != (390.0, 250.0)
+    else:
+        _drag(w, p, 60, 80, mods)
+    assert _shown(rect_item) == (rect.x, rect.y)
+    assert line.label_offset == [0.0, -40.0]
+
+
+def test_z_stays_the_document_order_through_delete_and_undo(win: Any) -> None:
+    """画面の重なり（z）と書き出しの重なり（並び順）が食い違わない。"""
+    w = win
+    objs = [_front(w, x=100.0 + 50 * n, y=100.0)[0] for n in range(4)]
+    _delete(w, objs[0])
+    _delete(w, objs[1])
+    _front(w, x=400.0, y=400.0)
+    assert _z_is_the_document_order(w)
+    w.undo_stack.undo()
+    w.undo_stack.undo()
+    QTest.qWait(1)
+    assert _z_is_the_document_order(w)
+
+
+@pytest.mark.parametrize("tool", ["rect", "arrow", "text", "curve"])
+def test_drawing_tools_never_show_the_move_cursor_on_a_label(win: Any, tool: str) -> None:
+    """作図ツールは move を消費するので、付けた移動カーソルを Qt が戻さず全体に残っていた。"""
+    w = win
+    line, line_item = _add(w, "arrow", label="activates", label_offset=[0.0, -40.0])
+    (handle,) = _label_handles(w, line_item)
+    box = line_item.label_rect()
+    on_label = _vp(w, box.center().x(), box.center().y())
+    w.tool_manager.set_tool(tool)
+    QTest.qWait(1)
+    for p in (on_label, on_label + QPoint(2, 1), _vp(w, 100, 600)):
+        _event(w, MOVE, p, NOB, NOB)
+        assert not handle.hasCursor()
+    w.tool_manager.set_tool("select")
+    _event(w, MOVE, on_label, NOB, NOB)
+    assert handle.hasCursor()
+    w.tool_manager.set_tool(tool)  # 付いたままツールを替えても、次の move で外れる
+    _event(w, MOVE, on_label + QPoint(1, 0), NOB, NOB)
+    assert not handle.hasCursor()
+
+
+def test_press_on_an_unselected_label_registers_the_hover(win: Any) -> None:
+    """press で付けた移動カーソルが、手前の図形に覆われた所へ移っても残っていた。"""
+    w = win
+    line, line_item, rect, rect_item = _setup(w)
+    w.scene.clearSelection()
+    QTest.qWait(1)
+    box = line_item.label_rect()
+    free = _vp(w, box.left() + 3, box.center().y())
+    _press(w, free)
+    _release(w, free)
+    (handle,) = _label_handles(w, line_item)
+    assert handle.hasCursor() and w.view._hovered_label is handle
+    _event(w, MOVE, _vp(w, 410, 265), NOB, NOB)  # 手前の矩形の上
+    assert not handle.hasCursor()
+
+
+def test_a_locked_front_object_does_not_hide_the_label_from_hover_and_double_click(
+    win: Any,
+) -> None:
+    """ロック済みの図形は press を下へ流す。カーソルとダブルクリックも同じ相手に届ける。"""
+    from app.commands.commands import SetPropertyCommand
+
+    w = win
+    line, line_item, rect, rect_item = _setup(w)
+    w.undo_stack.push(SetPropertyCommand(w.scene.document, rect, "locked", True, False))
+    w.scene.select_exactly([line])
+    QTest.qWait(1)
+    p = _vp(w, 410, 265)
+    (handle,) = _label_handles(w, line_item)
+    _event(w, MOVE, p, NOB, NOB)
+    assert handle.hasCursor()
+    asked: list[Any] = []
+    w.scene.label_edit_requested.connect(asked.append)
+    _double_click(w, p)
+    assert asked == [line]
+    _drag(w, p, 0, 30)
+    assert line.label_offset != [0.0, -40.0]

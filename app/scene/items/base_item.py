@@ -31,8 +31,6 @@ _HANDLE_FOLLOW_CHANGES = (
     QGraphicsItem.GraphicsItemChange.ItemTransformHasChanged,
     QGraphicsItem.GraphicsItemChange.ItemVisibleHasChanged,
     QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged,
-    # ラベルの掴み用 item は持ち主の z に付いて動く。
-    QGraphicsItem.GraphicsItemChange.ItemZValueHasChanged,
 )
 
 
@@ -180,6 +178,12 @@ class BaseItem(StableBoundsMixin, QGraphicsObject):
                 self.geometryChanged.emit()
         elif change in _HANDLE_FOLLOW_CHANGES:
             self._sync_handle_layer()
+        elif change == QGraphicsItem.GraphicsItemChange.ItemZValueHasChanged:
+            # ラベルの掴み用 item だけが持ち主の z に付いて動く。ハンドル全部を
+            # 置き直すと、多数選択の z 順操作が選択数に比例して遅くなる。
+            sync_z = getattr(getattr(self, "_handles", None), "sync_label_z", None)
+            if sync_z is not None:
+                sync_z()
         elif change == QGraphicsItem.GraphicsItemChange.ItemSceneChange:
             if value is None:
                 # シーンから外れる。ハンドルはトップレベル item（所有者の子ではない）

@@ -185,13 +185,14 @@ class CanvasScene(QGraphicsScene):
     # DocumentListener 実装（Stage B: モデル→ビュー同期の唯一の経路）
     # ------------------------------------------------------------------
     def on_object_added(self, obj: BaseObject, index: int) -> None:
-        """`document.add_object` の通知。item を生成する（resync_z は呼ばない）。
+        """`document.add_object` の通知。item を生成し、z を並び順に合わせ直す。
 
         未知 type でも例外を投げない（`_try_add_item_for`）。ここで例外が飛ぶと
         document には入ったが scene には無いという恒久的な desync が残り、
         後続のリスナー（LayerPanel 等）にも通知が届かなくなる。
         """
         self._try_add_item_for(obj)
+        self.resync_z()  # 途中へ挿入された（削除の undo 等）場合、後ろの item の z がずれる
         if getattr(obj, "group_id", None) is not None:
             # 削除の undo で（入っていない）グループのメンバーが復元された場合
             # （round2 finding #1）: 復元前から選択されていた残りのメンバーは
@@ -217,6 +218,7 @@ class CanvasScene(QGraphicsScene):
         # が、判定はこの時点の値で行う（finding #5）。
         group_id = getattr(obj, "group_id", None)
         self.remove_item_for(obj)
+        self.resync_z()  # 残った item の z を詰める（次に足す item と重ならないように）
         if self._entered_group_id is not None and group_id == self._entered_group_id:
             # 入っているグループの枠は削除されたメンバー分だけ縮む。「汚れた item
             # 領域」だけの再描画では縮んだ辺が古いまま残るため、明示的にフル
@@ -785,11 +787,16 @@ class CanvasScene(QGraphicsScene):
     # z順再同期（M7契約 §5）
     # ------------------------------------------------------------------
     def resync_z(self) -> None:
-        """各 item の Z 値を document 上の現在の並び順に合わせ直す。"""
-        for obj in self.document.objects:
+        """各 item の Z 値を document 上の現在の並び順（0, 1, 2, …）に合わせ直す。
+
+        並べ替えだけでなく**追加と削除の後にも呼ぶ**。削除で残った item が古い z の
+        ままだと、次に足した item と z が重なる（画面の重なりが書き出しと食い違い、
+        「線の z の直上」に置くラベルの掴み用 item が手前の図形より上に出る）。
+        """
+        for index, obj in enumerate(self.document.objects):
             item = self._items.get(obj.id)
-            if item is not None:
-                item.setZValue(float(self.document.index_of(obj)))
+            if item is not None and item.zValue() != float(index):
+                item.setZValue(float(index))
 
     # ------------------------------------------------------------------
     # アートボード変更（M7契約 §5）
