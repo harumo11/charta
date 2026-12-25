@@ -618,8 +618,13 @@ class CanvasView(QGraphicsView):
         tm.tool_changed.connect(self._on_tool_changed)
         self._update_drag_mode()
 
-    def _on_tool_changed(self, _name: str) -> None:
+    def _on_tool_changed(self, name: str) -> None:
         self._update_drag_mode()
+        if name != "select":
+            # ハンドルやラベルにホバーしたままショートカットでツールを替えると、作図ツールは
+            # move を消費して Qt のカーソル復帰が走らず、リサイズ/移動カーソルが残る。
+            self.note_label_hover(None)
+            self.viewport().unsetCursor()
 
     def _update_drag_mode(self) -> None:
         if self._space_panning or self._middle_panning:

@@ -383,9 +383,13 @@ def test_drawing_tools_never_show_the_move_cursor_on_a_label(win: Any, tool: str
     w.tool_manager.set_tool("select")
     _event(w, MOVE, on_label, NOB, NOB)
     assert handle.hasCursor()
-    w.tool_manager.set_tool(tool)  # 付いたままツールを替えても、次の move で外れる
+    assert w.view.viewport().cursor().shape() == Qt.CursorShape.SizeAllCursor
+    w.tool_manager.set_tool(tool)  # 付いたままツールを替えたら、その場で外れる
+    assert not handle.hasCursor()
+    assert w.view.viewport().cursor().shape() != Qt.CursorShape.SizeAllCursor
     _event(w, MOVE, on_label + QPoint(1, 0), NOB, NOB)
     assert not handle.hasCursor()
+    assert w.view.viewport().cursor().shape() != Qt.CursorShape.SizeAllCursor
 
 
 def test_press_on_an_unselected_label_registers_the_hover(win: Any) -> None:
