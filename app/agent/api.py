@@ -55,8 +55,8 @@ from app.export.svg_exporter import document_to_svg, export_svg
 from app.graphics import diagnostics
 from app.graphics.routing import (
     anchor_set_for_object,
-    compute_endpoints,
     connector_endpoints_from_model,
+    connector_ends,
     line_endpoints_from_model,
     resolved_bounding_box,
 )
@@ -1151,16 +1151,9 @@ class AgentAPI:
                 document.object_by_id(obj.target_id) if obj.target_id is not None else None,
                 document,
             )
-            p1, p2 = compute_endpoints(
-                src_set,
-                (obj.source_point[0], obj.source_point[1]),
-                obj.source_anchor,
-                tgt_set,
-                (obj.target_point[0], obj.target_point[1]),
-                obj.target_anchor,
-            )
-            obj.source_point = [p1[0], p1[1]]
-            obj.target_point = [p2[0], p2[1]]
+            source, target = connector_ends(obj, src_set, tgt_set)
+            obj.source_point = list(source.point)
+            obj.target_point = list(target.point)
             macro.push(AddObjectCommand(document, obj, text=UNDO_PREFIX + "コネクタを作成"))
             created.append(obj)
         return created

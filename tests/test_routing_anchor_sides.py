@@ -1,0 +1,495 @@
+"""orthogonal の経路がアンカーの向きを守る／`nearest` は辺を選ぶ（純関数）。
+
+`app/graphics/routing.py` の `resolve_connector_ends` / `connector_route` と
+`app/graphics/avoid.py` の向きのある経路計算を固定する。
+"""
+
+from __future__ import annotations
+
+import random
+from types import SimpleNamespace
+
+import pytest
+
+from app.graphics import avoid
+from app.graphics import boxes as bx
+from app.graphics.routing import (
+    LiveEnd,
+    anchor_set_for_object,
+    anchors_for,
+    build_routing,
+    compute_endpoints,
+    connector_endpoints_from_model,
+    connector_ends,
+    connector_route,
+    resolve_connector_ends,
+)
+from app.model.document import Document
+from app.model.objects import ConnectorObject, LineObject, RectObject
+
+SIDES = ("top", "right", "bottom", "left")
+OUTWARD = {"top": (0.0, -1.0), "right": (1.0, 0.0), "bottom": (0.0, 1.0), "left": (-1.0, 0.0)}
+BOX_A = (40.0, 60.0, 100.0, 60.0)
+BOX_B = (180.0, 170.0, 100.0, 60.0)
+#: 8 方向（B が A のどちら側か）。
+AROUND = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if (dx, dy) != (0, 0)]
+
+
+def _set(box, rotation: float = 0.0):
+    return anchors_for("rect", box, None, None, rotation)
+
+
+def _conn(source: str, target: str, routing: str = "orthogonal", arrow_size: float = 12.0):
+    return SimpleNamespace(
+        source_point=[0.0, 0.0],
+        target_point=[0.0, 0.0],
+        source_anchor=source,
+        target_anchor=target,
+        routing=routing,
+        arrow_size=arrow_size,
+        stroke_width=2.0,
+    )
+
+
+def _unit(p, q):
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    return ((dx > 1e-6) - (dx < -1e-6), (dy > 1e-6) - (dy < -1e-6))
+
+
+def _assert_well_formed(route, p1, p2) -> None:
+    assert len(route) >= 2
+    assert route[0] == p1 and route[-1] == p2
+    if p1 == p2 and len(route) == 2:
+        return
+    for a, b in zip(route, route[1:], strict=False):
+        assert abs(a[0] - b[0]) < 1e-6 or abs(a[1] - b[1]) < 1e-6, route
+        assert not (abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6), route
+    for a, b, c in zip(route, route[1:], route[2:], strict=False):
+        assert not (abs(a[0] - b[0]) < 1e-6 and abs(b[0] - c[0]) < 1e-6), route
+        assert not (abs(a[1] - b[1]) < 1e-6 and abs(b[1] - c[1]) < 1e-6), route
+
+
+def _inside_own(route, box) -> bool:
+    return avoid.crossings(route, [bx.inflate(box, -1.0)]) > 0
+
+
+# --------------------------------------------------------------------------
+# 契約の表: 箱 A が左上、箱 B が右下
+# --------------------------------------------------------------------------
+
+
+def _table_route(source: str, target: str):
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    conn = _conn(source, target)
+    route = connector_route(conn, set_a, set_b, [])
+    ends = connector_ends(conn, set_a, set_b)
+    _assert_well_formed(route, ends[0].point, ends[1].point)
+    # 違反 0・どちらの箱の中も通らない。
+    assert _unit(route[0], route[1]) == ends[0].direction
+    assert _unit(route[-1], route[-2]) == ends[1].direction
+    assert not _inside_own(route, BOX_A) and not _inside_own(route, BOX_B)
+    return route
+
+
+def _headings(route):
+    return [_unit(a, b) for a, b in zip(route, route[1:], strict=False)]
+
+
+R, L, D, U = (1, 0), (-1, 0), (0, 1), (0, -1)
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "headings"),
+    [
+        ("right", "left", [R, D, R]),
+        ("bottom", "top", [D, R, D]),
+        ("right", "top", [R, D]),
+        ("bottom", "left", [D, R]),
+        ("right", "right", [R, D, L]),
+        ("left", "left", [L, D, R]),
+        ("top", "top", [U, R, D]),
+        ("bottom", "bottom", [D, R, U]),
+        ("left", "right", [L, D, R, D, L]),
+        ("top", "bottom", [U, R, D, R, U]),
+    ],
+)
+def test_table_row(source: str, target: str, headings) -> None:
+    assert _headings(_table_route(source, target)) == headings
+
+
+def test_table_right_left_turns_between_boxes() -> None:
+    assert _table_route("right", "left")[1][0] == pytest.approx(160.0)
+
+
+def test_table_bottom_top_turns_between_boxes() -> None:
+    assert _table_route("bottom", "top")[1][1] == pytest.approx(145.0)
+
+
+def test_table_right_right_goes_around_the_far_side() -> None:
+    assert _table_route("right", "right")[1][0] > BOX_B[0] + BOX_B[2]
+
+
+def test_table_nearest_equals_bottom_top() -> None:
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    assert connector_route(_conn("nearest", "nearest"), set_a, set_b, []) == _table_route(
+        "bottom", "top"
+    )
+
+
+def test_close_facing_sides_do_not_overshoot() -> None:
+    near = (150.0, 80.0, 100.0, 60.0)  # すき間 10px < 2 * stub
+    route = connector_route(_conn("right", "left"), _set(BOX_A), _set(near), [])
+    assert route == [(140.0, 90.0), (145.0, 90.0), (145.0, 110.0), (150.0, 110.0)]
+
+
+def test_aligned_facing_sides_give_one_straight_segment() -> None:
+    aligned = (240.0, 60.0, 100.0, 60.0)
+    route = connector_route(_conn("right", "left"), _set(BOX_A), _set(aligned), [])
+    assert route == [(140.0, 90.0), (240.0, 90.0)]
+
+
+def test_stub_grows_with_the_arrowhead() -> None:
+    conn = _conn("left", "right", arrow_size=50.0)  # stub = 50 + 線幅 2
+    route = connector_route(conn, _set(BOX_A), _set(BOX_B), [])
+    assert _unit(route[0], route[1]) == (-1, 0) and _unit(route[-1], route[-2]) == (1, 0)
+    assert route[0][0] - route[1][0] == pytest.approx(52.0)
+    assert route[-2][0] - route[-1][0] == pytest.approx(52.0)
+
+
+# --------------------------------------------------------------------------
+# 総当たり
+# --------------------------------------------------------------------------
+
+
+def _placed(dx: int, dy: int, gap: float):
+    a = (300.0, 300.0, 100.0, 60.0)
+    w, h = 100.0, 60.0
+    x = {1: a[0] + a[2] + gap, -1: a[0] - gap - w, 0: a[0]}[dx]
+    y = {1: a[1] + a[3] + gap, -1: a[1] - gap - h, 0: a[1]}[dy]
+    return a, (x, y, w, h)
+
+
+@pytest.mark.parametrize("gap", [150.0, 10.0, -40.0])
+@pytest.mark.parametrize(("dx", "dy"), AROUND)
+def test_every_side_pair(dx: int, dy: int, gap: float) -> None:
+    box_a, box_b = _placed(dx, dy, gap)
+    set_a, set_b = _set(box_a), _set(box_b)
+    for source in SIDES:
+        for target in SIDES:
+            route = connector_route(_conn(source, target), set_a, set_b, [])
+            _assert_well_formed(route, set_a[source], set_b[target])
+            if gap < 2 * avoid.ROUTE_STUB_MIN + 2 * avoid.DEFAULT_PADDING:
+                continue
+            assert _unit(route[0], route[1]) == OUTWARD[source], (source, target, route)
+            assert _unit(route[-1], route[-2]) == OUTWARD[target], (source, target, route)
+            assert not _inside_own(route, box_a), (source, target, route)
+            assert not _inside_own(route, box_b), (source, target, route)
+            # 途中の 180 度の折り返しも含めて違反 0。
+            assert avoid._violations(route, OUTWARD[source], OUTWARD[target]) == 0, route
+
+
+def test_directed_route_avoids_obstacles() -> None:
+    wall = bx.inflate((155.0, 120.0, 10.0, 40.0), 2.0)
+    route = connector_route(_conn("right", "left"), _set(BOX_A), _set(BOX_B), [wall])
+    assert avoid.crossings(route, [wall]) == 0
+    assert _unit(route[0], route[1]) == (1, 0) and _unit(route[-1], route[-2]) == (-1, 0)
+
+
+# --------------------------------------------------------------------------
+# nearest の辺の選択
+# --------------------------------------------------------------------------
+
+
+def _names(set_a, set_b, source="nearest", target="nearest", point=(0.0, 0.0)):
+    ends = resolve_connector_ends(set_a, point, source, set_b, point, target, "orthogonal")
+    return ends[0].anchor, ends[1].anchor
+
+
+@pytest.mark.parametrize("gap", [150.0, 10.0])
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [
+        ((1, 0), ("right", "left")),
+        ((-1, 0), ("left", "right")),
+        ((0, 1), ("bottom", "top")),
+        ((0, -1), ("top", "bottom")),
+    ],
+)
+def test_nearest_pair_aligned(offset, expected, gap) -> None:
+    box_a, box_b = _placed(*offset, gap)
+    assert _names(_set(box_a), _set(box_b)) == expected
+
+
+@pytest.mark.parametrize(("dx", "dy"), [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_nearest_pair_diagonal_uses_the_wider_gap(dx: int, dy: int) -> None:
+    a = (300.0, 300.0, 100.0, 60.0)
+    x = a[0] + dx * (a[2] + 80.0)
+    y = a[1] + dy * (a[3] + 40.0)
+    expected = ("right", "left") if dx > 0 else ("left", "right")
+    assert _names(_set(a), _set((x, y, 100.0, 60.0))) == expected
+    y = a[1] + dy * (a[3] + 90.0)
+    expected = ("bottom", "top") if dy > 0 else ("top", "bottom")
+    assert _names(_set(a), _set((x, y, 100.0, 60.0))) == expected
+
+
+def test_nearest_pair_overlapping_uses_center_difference() -> None:
+    a = (300.0, 300.0, 100.0, 60.0)
+    assert _names(_set(a), _set((360.0, 310.0, 100.0, 60.0))) == ("right", "left")
+    assert _names(_set(a), _set((310.0, 270.0, 100.0, 60.0))) == ("top", "bottom")
+
+
+@pytest.mark.parametrize(
+    ("point", "expected"),
+    [
+        ((900.0, 330.0), "right"),
+        ((0.0, 330.0), "left"),
+        ((350.0, 900.0), "bottom"),
+        ((350.0, 0.0), "top"),
+        ((600.0, 420.0), "right"),
+        ((440.0, 700.0), "bottom"),
+    ],
+)
+def test_nearest_against_fixed_point(point, expected) -> None:
+    box = _set((300.0, 300.0, 100.0, 60.0))
+    ends = resolve_connector_ends(box, (0.0, 0.0), "nearest", None, point, "center", "orthogonal")
+    assert ends[0].anchor == expected
+    assert ends[1].anchor is None and ends[1].direction is None and ends[1].box is None
+
+
+def test_nearest_against_center_and_line_anchor() -> None:
+    a = _set((300.0, 300.0, 100.0, 60.0))
+    b = _set((600.0, 300.0, 100.0, 60.0))
+    assert _names(a, b, "nearest", "center") == ("right", "center")
+    line = anchors_for("line", None, (0.0, 330.0), (10.0, 330.0))
+    assert _names(a, line, "nearest", "end") == ("left", "end")
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("left", "bottom"), ("top", "right"), ("right", "right"), ("bottom", "bottom")],
+)
+def test_nearest_against_explicit_side(target: str, expected: str) -> None:
+    ends = resolve_connector_ends(
+        _set(BOX_A), (0.0, 0.0), "nearest", _set(BOX_B), (0.0, 0.0), target, "orthogonal"
+    )
+    assert (ends[0].anchor, ends[1].anchor) == (expected, target)
+    # 向きが逆（source が明示）でも同じ辺を選ぶ。
+    swapped = resolve_connector_ends(
+        _set(BOX_B), (0.0, 0.0), target, _set(BOX_A), (0.0, 0.0), "nearest", "orthogonal"
+    )
+    assert swapped[1].anchor == expected
+
+
+@pytest.mark.parametrize("rotation", [25.0, 45.0, 90.0])
+def test_nearest_on_rotated_boxes(rotation: float) -> None:
+    box_a = (300.0, 300.0, 100.0, 60.0)
+    box_b = (700.0, 300.0, 100.0, 60.0)
+    set_a, set_b = _set(box_a, rotation), _set(box_b, rotation)
+    ends = resolve_connector_ends(
+        set_a, (0.0, 0.0), "nearest", set_b, (0.0, 0.0), "nearest", "orthogonal"
+    )
+    # 画面で相手側にある辺が選ばれ、向きは外向き。
+    assert ends[0].direction == (1.0, 0.0) and ends[1].direction == (-1.0, 0.0)
+    assert ends[0].point[0] > set_a["center"][0]
+    assert ends[1].point[0] < set_b["center"][0]
+    for end, box in ((ends[0], box_a), (ends[1], box_b)):
+        assert end.box == pytest.approx(bx.rotated_aabb(box, rotation))
+        assert end.point == set_a[end.anchor] or end.point == set_b[end.anchor]
+    conn = _conn("nearest", "nearest")
+    route = connector_route(conn, set_a, set_b, [])
+    _assert_well_formed(route, ends[0].point, ends[1].point)
+    assert _unit(route[0], route[1]) == (1, 0) and _unit(route[-1], route[-2]) == (-1, 0)
+
+
+def test_nearest_choice_ignores_obstacles() -> None:
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    conn = _conn("nearest", "nearest")
+    free = connector_route(conn, set_a, set_b, [])
+    for wall in [(60.0, 130.0, 60.0, 20.0), (150.0, 40.0, 40.0, 200.0), (200.0, 140.0, 60.0, 20.0)]:
+        route = connector_route(conn, set_a, set_b, [bx.inflate(wall, 12.0)])
+        assert (route[0], route[-1]) == (free[0], free[-1])
+
+
+def test_corner_direction_follows_the_other_end() -> None:
+    set_a = _set(BOX_A)
+
+    def direction(point):
+        ends = resolve_connector_ends(set_a, (0.0, 0.0), "br", None, point, "center", "orthogonal")
+        return ends[0].direction
+
+    assert direction((500.0, 130.0)) == (1.0, 0.0)
+    assert direction((150.0, 500.0)) == (0.0, 1.0)
+    assert direction((240.0, 220.0)) == (1.0, 0.0)  # 同じなら水平
+
+
+def test_explicit_anchor_fallback_keeps_point_and_name_together() -> None:
+    line = anchors_for("line", None, (0.0, 0.0), (100.0, 0.0))
+    ends = resolve_connector_ends(line, (0.0, 0.0), "top", None, (9.0, 9.0), "center", "orthogonal")
+    assert (ends[0].anchor, ends[0].point) == ("center", line["center"])
+    assert ends[0].direction is None
+
+
+def test_live_end_matches_connected_end() -> None:
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    conn = _conn("right", "left")
+    live = LiveEnd((999.0, 999.0), set_b, "top")
+    assert connector_route(conn, set_a, None, [], live_target=live) == connector_route(
+        _conn("right", "top"), set_a, set_b, []
+    )
+    free = connector_route(conn, set_a, set_b, [], live_target=LiveEnd((400.0, 90.0)))
+    assert free == [(140.0, 90.0), (400.0, 90.0)]
+
+
+def test_connector_endpoints_from_model_follows_routing() -> None:
+    document = Document()
+    rects = [
+        RectObject(id=i, type="rect", x=b[0], y=b[1], width=b[2], height=b[3])
+        for i, b in ((1, BOX_A), (2, BOX_B))
+    ]
+    for rect in rects:
+        document.add_object(rect)
+    conn = ConnectorObject(
+        id=3,
+        type="connector",
+        source_id=1,
+        target_id=2,
+        source_anchor="nearest",
+        target_anchor="nearest",
+    )
+    document.add_object(conn)
+    assert connector_endpoints_from_model(document, conn) == ((90.0, 120.0), (230.0, 170.0))
+    route = connector_route(
+        conn, anchor_set_for_object(rects[0]), anchor_set_for_object(rects[1]), []
+    )
+    assert (route[0], route[-1]) == connector_endpoints_from_model(document, conn)
+    conn.routing = "straight"
+    assert connector_endpoints_from_model(document, conn) == ((140.0, 120.0), (180.0, 170.0))
+
+
+# --------------------------------------------------------------------------
+# 変えないもの
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("p1", "p2", "obstacles", "expected"),
+    [
+        ((0.0, 0.0), (200.0, 80.0), [], [(0, 0), (100, 0), (100, 80), (200, 80)]),
+        ((0.0, 0.0), (80.0, 200.0), [], [(0, 0), (0, 100), (80, 100), (80, 200)]),
+        (
+            (0.0, 0.0),
+            (400.0, 0.0),
+            [(150.0, -100.0, 100.0, 200.0)],
+            [(0, 0), (0, -101), (400, -101), (400, 0)],
+        ),
+        (
+            (0.0, 0.0),
+            (400.0, 200.0),
+            [(150.0, -50.0, 100.0, 400.0)],
+            [(0, 0), (0, -51), (400, -51), (400, 200)],
+        ),
+        (
+            (10.0, 20.0),
+            (300.0, 260.0),
+            [(100.0, 0.0, 60.0, 180.0), (200.0, 120.0, 60.0, 200.0)],
+            [(10, 20), (10, -1), (300, -1), (300, 260)],
+        ),
+    ],
+)
+def test_undirected_route_is_unchanged(p1, p2, obstacles, expected) -> None:
+    """期待値は向きの対応を入れる前の実装の出力。"""
+    none = avoid.RouteEnd(None, None)
+    assert avoid.build_orthogonal_route(p1, p2, obstacles) == expected
+    assert avoid.build_orthogonal_route(p1, p2, obstacles, start=none, end=none) == expected
+    assert build_routing(p1, p2, "orthogonal", obstacles) == expected
+
+
+def test_straight_and_line_endpoints_are_unchanged() -> None:
+    set_a, set_b = _set(BOX_A), _set(BOX_B, 30.0)
+    names = ["nearest", "center", "tl", "right", "start"]
+    for source in names:
+        for target in names:
+            expected = compute_endpoints(set_a, (1.0, 2.0), source, set_b, (3.0, 4.0), target)
+            ends = resolve_connector_ends(
+                set_a, (1.0, 2.0), source, set_b, (3.0, 4.0), target, "straight"
+            )
+            assert (ends[0].point, ends[1].point) == expected
+            assert all(end.direction is None and end.box is None for end in ends)
+    # line / arrow の接着は従来の 9 点（角を含む）のまま。
+    assert compute_endpoints(set_a, (0.0, 0.0), "nearest", None, (500.0, 500.0), "center")[0] == (
+        140.0,
+        120.0,
+    )
+    document = Document()
+    document.add_object(RectObject(id=1, type="rect", x=40, y=60, width=100, height=60))
+    line = LineObject(id=2, type="line", p1=[0, 0], p2=[500, 500], p1_id=1, p1_anchor="nearest")
+    document.add_object(line)
+    assert anchor_set_for_object(line, document)["start"] == (140.0, 120.0)
+
+
+# --------------------------------------------------------------------------
+# 近道・決定性・退化した入力
+# --------------------------------------------------------------------------
+
+
+def _random_case(rng: random.Random):
+    def coord() -> float:
+        return rng.choice([rng.uniform(0.0, 600.0), float(rng.randrange(0, 30) * 20)])
+
+    def box():
+        return (coord(), coord(), float(rng.randrange(0, 200)), float(rng.randrange(0, 200)))
+
+    def end():
+        if rng.random() < 0.2:
+            return (coord(), coord()), avoid.RouteEnd(None, None)
+        own = box()
+        anchors = _set(own, rng.choice([0.0, 0.0, 30.0, 45.0]))
+        name = rng.choice(SIDES)
+        xs = [p[0] for p in anchors.values()]
+        ys = [p[1] for p in anchors.values()]
+        aabb = (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        return anchors[name], avoid.RouteEnd(OUTWARD[name], aabb)
+
+    (p1, start), (p2, finish) = end(), end()
+    obstacles = [box() for _ in range(rng.randrange(0, 9))]
+    return p1, p2, obstacles, start, finish
+
+
+def test_shortcut_matches_full_enumeration() -> None:
+    rng = random.Random(20261225)
+    for _ in range(2000):
+        p1, p2, obstacles, start, end = _random_case(rng)
+        fast = avoid.directed_route(p1, p2, obstacles, start, end)
+        full = avoid.directed_route(p1, p2, obstacles, start, end, shortcut=False)
+        assert fast == full, (p1, p2, obstacles, start, end)
+        _assert_well_formed(fast[0], p1, p2)
+        assert avoid.directed_route(p1, p2, obstacles, start, end) == fast
+        assert avoid.directed_route(p1, p2, obstacles[::-1], start, end) == fast
+
+
+@pytest.mark.parametrize("rotation", [0.0, 45.0, 137.0])
+def test_degenerate_inputs_do_not_raise(rotation: float) -> None:
+    anchors = _set(BOX_A, rotation)
+    inside = _set((80.0, 80.0, 10.0, 10.0))
+    flat = _set((80.0, 80.0, 0.0, 0.0))
+    names = ["tl", "tr", "bl", "br", "center", "nearest", "top", "left"]
+    for other in (anchors, inside, flat, None):
+        for source in names:
+            for target in names:
+                conn = _conn(source, target)
+                conn.source_point = conn.target_point = [90.0, 90.0]
+                route = connector_route(conn, anchors, other, [])
+                ends = connector_ends(conn, anchors, other)
+                if ends[0].direction is None and ends[1].direction is None:
+                    # 向きなしは従来の経路計算そのもの（重複点の扱いも変えない）。
+                    assert route[0] == ends[0].point and route[-1] == ends[1].point
+                else:
+                    _assert_well_formed(route, ends[0].point, ends[1].point)
+    same = avoid.RouteEnd((1.0, 0.0), BOX_A)
+    route = avoid.build_orthogonal_route((140.0, 90.0), (140.0, 90.0), [], start=same, end=same)
+    assert len(route) >= 2 and route[0] == route[-1] == (140.0, 90.0)
+
+
+def test_unknown_routing_raises() -> None:
+    with pytest.raises(ValueError):
+        connector_route(_conn("right", "left", routing="curvy"), _set(BOX_A), _set(BOX_B), [])

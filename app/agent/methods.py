@@ -259,6 +259,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         },
         deprecated_aliases={"connections": "items"},
         notes=(
+            "orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りし、"
+            "接続先の中を通らない。nearest は orthogonal では相手に向いた辺の中点を選ぶ。"
+            "center は向きを持たない（図形の中心から引くので、線が図形に重なる）",
             "矢じり arrow_start（既定 none）/ arrow_end（既定 triangle）は "
             "none / triangle / open / circle / bar（bar は抑制を表す T 字）",
             "corner_radius は orthogonal の折れ角を丸める半径（既定 0 = 直角。straight では無効）。"

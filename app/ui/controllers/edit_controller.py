@@ -37,6 +37,7 @@ from app.graphics.routing import (
     anchors_for,
     compute_endpoints,
     connector_endpoints_from_model,
+    connector_ends,
     line_endpoints_from_model,
     resolved_bounding_box,
 )
@@ -736,9 +737,10 @@ class EditController:
         `_fix_connector_endpoints`（旧名）を一般化したもの。`binding_slots
         (holder.type)` から `(id_key, anchor_key, point_key)` を型を問わず引くため、
         connector と line（項目8）が同一実装を共有する（**再実装しない**、
-        B-5 契約）。`BINDINGS` は現行の全型（connector/line）でちょうど 2 スロット
-        なので、`compute_endpoints` の相互参照（相手の `center` を toward にする）
-        をそのまま使う。push 順は **point → id**（id を先に消すと、その時点で
+        B-5 契約）。`BINDINGS` は現行の全型（connector/line）でちょうど 2 スロット。
+        端点は画面と同じ解き方で求める（connector は routing で辺の選び方が変わる
+        ので `connector_ends`、line/arrow は `compute_endpoints`）。
+        push 順は **point → id**（id を先に消すと、その時点で
         `_object_anchor_set` が None を返し point が解けなくなるため）。
         """
         if len(binding_slots(holder.type)) != 2:
@@ -753,11 +755,15 @@ class EditController:
         set2 = _object_anchor_set(scene, document, id2)
         raw_point1 = getattr(holder, point_key1)
         raw_point2 = getattr(holder, point_key2)
-        point1: Point = (float(raw_point1[0]), float(raw_point1[1]))
-        point2: Point = (float(raw_point2[0]), float(raw_point2[1]))
-        anchor1 = getattr(holder, anchor_key1)
-        anchor2 = getattr(holder, anchor_key2)
-        pt1, pt2 = compute_endpoints(set1, point1, anchor1, set2, point2, anchor2)
+        if geometry_kind(holder.type) == "connector":
+            end1, end2 = connector_ends(holder, set1, set2)
+            pt1, pt2 = end1.point, end2.point
+        else:
+            point1: Point = (float(raw_point1[0]), float(raw_point1[1]))
+            point2: Point = (float(raw_point2[0]), float(raw_point2[1]))
+            anchor1 = getattr(holder, anchor_key1)
+            anchor2 = getattr(holder, anchor_key2)
+            pt1, pt2 = compute_endpoints(set1, point1, anchor1, set2, point2, anchor2)
         if id1 in deleted_ids:
             self._undo_stack.push(
                 SetPropertyCommand(document, holder, point_key1, [pt1[0], pt1[1]], list(raw_point1))

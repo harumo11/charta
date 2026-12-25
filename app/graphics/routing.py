@@ -7,20 +7,32 @@ Qt 非依存の純 Python 関数群。表示（`connector_item.py`）と SVG エ
 - 箱型(rect/ellipse/image/text/math/freehand): 9点
   (`tl`/`top`/`tr`/`left`/`center`/`right`/`bl`/`bottom`/`br`)。
 - 直線/矢印(line/arrow): 3点 (`start`=p1 / `center`=中点 / `end`=p2)。
+
+コネクタの端点と経路は `connector_ends` / `connector_route` が唯一の入口
+（画面・SVG・ラベル・診断・端点の固定化が共有する）。
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
-from app.graphics.boxes import Box, Point
+from app.graphics.avoid import (
+    ROUTE_STUB_MIN,
+    RouteEnd,
+    build_orthogonal_route,
+    directed_route,
+)
+from app.graphics.boxes import EPS, Box, Point
 from app.graphics.boxes import box_center as _box_center
 from app.graphics.boxes import rotate_point as _rotate_point
 from app.model.objects import binding_slots, geometry_kind
 
 __all__ = [
     "Box",
+    "ConnectorEnd",
+    "LiveEnd",
     "Point",
     "anchor_set_for_object",
     "anchors_for",
@@ -28,10 +40,13 @@ __all__ = [
     "build_routing",
     "compute_endpoints",
     "connector_endpoints_from_model",
+    "connector_ends",
+    "connector_route",
     "endpoint_direction",
     "line_endpoints_from_model",
     "nearest_anchor_name",
     "resolve_anchor",
+    "resolve_connector_ends",
     "resolved_bounding_box",
     "set_reference",
 ]
@@ -168,10 +183,10 @@ def connector_endpoints_from_model(document: Any, conn: Any) -> tuple[Point, Poi
     """コネクタの実際の始点・終点をモデルだけから解く（シーン不要・Qt 非依存）。
 
     `conn.source_point`/`target_point` は接続中は更新が遅れることがあるため、
-    接続先が生きている側はアンカーから解き直す。SVG 書き出しとエージェント向け
-    レンダリングが同じ座標を返すことを保証する共有経路。接続先が接着済みの
-    line/arrow の場合は `document` を渡すことで、その line 自身の実効端点まで
-    連鎖して解決する（項目8）。
+    接続先が生きている側はアンカーから解き直す（routing に応じて
+    `connector_ends` が解く＝画面と同じ端点）。接続先が接着済みの line/arrow の
+    場合は `document` を渡すことで、その line 自身の実効端点まで連鎖して解決する
+    （項目8）。
     """
     src_set = anchor_set_for_object(
         document.object_by_id(conn.source_id) if conn.source_id is not None else None,
@@ -181,11 +196,8 @@ def connector_endpoints_from_model(document: Any, conn: Any) -> tuple[Point, Poi
         document.object_by_id(conn.target_id) if conn.target_id is not None else None,
         document,
     )
-    src_point: Point = (float(conn.source_point[0]), float(conn.source_point[1]))
-    tgt_point: Point = (float(conn.target_point[0]), float(conn.target_point[1]))
-    return compute_endpoints(
-        src_set, src_point, conn.source_anchor, tgt_set, tgt_point, conn.target_anchor
-    )
+    source, target = connector_ends(conn, src_set, tgt_set)
+    return (source.point, target.point)
 
 
 def resolved_bounding_box(document: Any, obj: Any) -> Box:
@@ -267,6 +279,277 @@ def resolve_anchor(
     return fixed_point
 
 
+# --------------------------------------------------------------------------
+# コネクタの端の解決（点・名前・向き・自分の箱）
+# --------------------------------------------------------------------------
+
+#: 辺のアンカー。同点のときはこの順で選ぶ。
+_SIDES = ("top", "right", "bottom", "left")
+_CORNERS = ("tl", "tr", "bl", "br")
+
+
+@dataclass(frozen=True)
+class ConnectorEnd:
+    """解決済みのコネクタの端。"""
+
+    point: Point  # 端点の座標
+    anchor: str | None  # 解決後のアンカー名。未接続・アンカー集合が空なら None
+    direction: Point | None  # 図形から外へ出る向き (±1,0) / (0,±1)。無い端は None
+    box: Box | None  # 自分の接続先の外接矩形（回転後の AABB）。direction が None なら None
+
+
+@dataclass(frozen=True)
+class LiveEnd:
+    """ドラッグ中の端の上書き。`anchor_set` があれば「その図形の `anchor` に
+    つないだ」ものとして、無ければ `point` の固定点として解く。"""
+
+    point: Point
+    anchor_set: dict[str, Point] | None = None
+    anchor: str | None = None
+
+
+def _resolve_named(
+    anchor_set: dict[str, Point] | None, fixed_point: Point, anchor: str, toward: Point
+) -> tuple[Point, str | None]:
+    """`resolve_anchor` と同じ規則で、点と解決後の名前を 1 回の解決から返す。"""
+    if not anchor_set:
+        return fixed_point, None
+    if anchor != "nearest":
+        if anchor in anchor_set:
+            return anchor_set[anchor], anchor
+        if "center" in anchor_set:
+            return anchor_set["center"], "center"
+    name = nearest_anchor_name(anchor_set, toward)
+    if name is None:
+        return fixed_point, None
+    return anchor_set[name], name
+
+
+def _is_box_set(anchor_set: dict[str, Point] | None) -> bool:
+    return anchor_set is not None and all(name in anchor_set for name in _SIDES)
+
+
+def _set_box(anchor_set: dict[str, Point]) -> Box:
+    """箱型のアンカー集合の外接矩形（回転後の AABB）。"""
+    xs = [p[0] for name, p in anchor_set.items() if name != "center"]
+    ys = [p[1] for name, p in anchor_set.items() if name != "center"]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _sign(value: float) -> float:
+    return 1.0 if value > 0.0 else -1.0
+
+
+def _direction(anchor_set: dict[str, Point] | None, name: str | None, other: Point) -> Point | None:
+    """解決後のアンカー名から「外へ出る向き」を決める（`other` は相手の端の点）。"""
+    if anchor_set is None or not _is_box_set(anchor_set):
+        return None
+    if name not in _SIDES and name not in _CORNERS:
+        return None
+    px, py = anchor_set[name]
+    cx, cy = anchor_set.get("center", _box_center(_set_box(anchor_set)))
+    vx, vy = px - cx, py - cy
+    horizontal = (_sign(vx), 0.0) if abs(vx) > EPS else None
+    vertical = (0.0, _sign(vy)) if abs(vy) > EPS else None
+    if horizontal is None or vertical is None:
+        return horizontal or vertical
+    if name in _SIDES:
+        # 45 度回した箱の丸め誤差で向きが揺れないよう、ほぼ等しければ水平。
+        return horizontal if abs(vx) >= abs(vy) - EPS else vertical
+    tx, ty = other[0] - px, other[1] - py
+    along_x = horizontal[0] * tx
+    along_y = vertical[1] * ty
+    return vertical if along_y > along_x else horizontal
+
+
+def _facing(own: Box, other: Box) -> Point:
+    """箱 `own` が箱 `other` へ向けたい外向き（軸に平行な単位ベクトル）。"""
+    ax, ay, aw, ah = own
+    bx, by, bw, bh = other
+    gap_x = max(bx - (ax + aw), ax - (bx + bw))
+    gap_y = max(by - (ay + ah), ay - (by + bh))
+    dcx = (bx + bw / 2.0) - (ax + aw / 2.0)
+    dcy = (by + bh / 2.0) - (ay + ah / 2.0)
+    if gap_x > 0.0 or gap_y > 0.0:
+        horizontal = gap_x >= gap_y
+    else:
+        horizontal = abs(dcx) >= abs(dcy)
+    if horizontal:
+        return (1.0 if dcx >= 0.0 else -1.0, 0.0)
+    return (0.0, 1.0 if dcy >= 0.0 else -1.0)
+
+
+def _side_toward(anchor_set: dict[str, Point], u: Point) -> str:
+    """4 辺のうち外向きが `u` の辺。無い／複数（回転した箱）なら内積が最大の辺。"""
+    matches = [name for name in _SIDES if _direction(anchor_set, name, (0.0, 0.0)) == u]
+    if len(matches) == 1:
+        return matches[0]
+    cx, cy = anchor_set.get("center", _box_center(_set_box(anchor_set)))
+
+    def dot(name: str) -> float:
+        px, py = anchor_set[name]
+        return round((px - cx) * u[0] + (py - cy) * u[1], 6)
+
+    return max(_SIDES, key=dot)  # 同点は _SIDES の順で先のもの
+
+
+def _side_end(anchor_set: dict[str, Point], name: str) -> ConnectorEnd:
+    direction = _direction(anchor_set, name, (0.0, 0.0))
+    box = _set_box(anchor_set) if direction is not None else None
+    return ConnectorEnd(anchor_set[name], name, direction, box)
+
+
+def _side_against(
+    anchor_set: dict[str, Point], other: ConnectorEnd, *, nearest_is_source: bool
+) -> ConnectorEnd:
+    """相手が向きを持つ明示アンカーのとき、経路の採点が最小になる辺を選ぶ。
+
+    障害物は見ない（無関係な図形を動かしただけで接続する辺が変わらないように）。
+    """
+    assert other.direction is not None
+    qx, qy = other.point
+    reach = (qx + other.direction[0] * ROUTE_STUB_MIN, qy + other.direction[1] * ROUTE_STUB_MIN)
+    preferred = _side_toward(anchor_set, _facing(_set_box(anchor_set), (*reach, 0.0, 0.0)))
+    other_end = RouteEnd(other.direction, other.box)
+
+    def rank(name: str) -> tuple[Any, ...]:
+        end = _side_end(anchor_set, name)
+        own_end = RouteEnd(end.direction, end.box)
+        if nearest_is_source:
+            _route, score = directed_route(end.point, other.point, [], own_end, other_end)
+        else:
+            _route, score = directed_route(other.point, end.point, [], other_end, own_end)
+        return (score, name != preferred)
+
+    return _side_end(anchor_set, min(_SIDES, key=rank))  # 残る同点は _SIDES の順
+
+
+def resolve_connector_ends(
+    src_set: dict[str, Point] | None,
+    src_point: Point,
+    src_anchor: str,
+    tgt_set: dict[str, Point] | None,
+    tgt_point: Point,
+    tgt_anchor: str,
+    routing: str,
+) -> tuple[ConnectorEnd, ConnectorEnd]:
+    """コネクタの両端の点・解決後の名前・向き・自分の箱を決める。
+
+    `orthogonal` 以外は点が `compute_endpoints` と同じで、向きと箱は持たない。
+    `orthogonal` で箱型につないだ `nearest` の端は、9 点ではなく相手に向いた
+    辺の中点を選ぶ。
+    """
+    sets = (src_set, tgt_set)
+    points = (src_point, tgt_point)
+    anchors = (src_anchor, tgt_anchor)
+    orthogonal = routing == "orthogonal"
+    picks_side = [orthogonal and anchors[i] == "nearest" and _is_box_set(sets[i]) for i in (0, 1)]
+
+    # 明示アンカー・line/arrow・固定点の端を先に解く（辺を選ぶ端に依存しない）。
+    resolved: list[tuple[Point, str | None]] = [(points[0], None), (points[1], None)]
+    for i in (0, 1):
+        if not picks_side[i]:
+            toward = set_reference(sets[1 - i], points[1 - i])
+            resolved[i] = _resolve_named(sets[i], points[i], anchors[i], toward)
+
+    ends: list[ConnectorEnd | None] = [None, None]
+    for i in (0, 1):
+        if picks_side[i]:
+            continue
+        point, name = resolved[i]
+        direction: Point | None = None
+        box: Box | None = None
+        if orthogonal:
+            other_set = sets[1 - i]
+            if picks_side[1 - i]:
+                assert other_set is not None
+                other = set_reference(other_set, points[1 - i])
+            else:
+                other = resolved[1 - i][0]
+            direction = _direction(sets[i], name, other)
+            if direction is not None:
+                anchor_set = sets[i]
+                assert anchor_set is not None
+                box = _set_box(anchor_set)
+        ends[i] = ConnectorEnd(point, name, direction, box)
+
+    if picks_side[0] and picks_side[1]:
+        assert src_set is not None and tgt_set is not None
+        src_box, tgt_box = _set_box(src_set), _set_box(tgt_set)
+        ends[0] = _side_end(src_set, _side_toward(src_set, _facing(src_box, tgt_box)))
+        ends[1] = _side_end(tgt_set, _side_toward(tgt_set, _facing(tgt_box, src_box)))
+    else:
+        for i in (0, 1):
+            if not picks_side[i]:
+                continue
+            anchor_set = sets[i]
+            fixed = ends[1 - i]
+            assert anchor_set is not None and fixed is not None
+            if fixed.direction is None:
+                u = _facing(_set_box(anchor_set), (*fixed.point, 0.0, 0.0))
+                ends[i] = _side_end(anchor_set, _side_toward(anchor_set, u))
+            else:
+                ends[i] = _side_against(anchor_set, fixed, nearest_is_source=i == 0)
+
+    source, target = ends
+    assert source is not None and target is not None
+    return (source, target)
+
+
+def connector_ends(
+    conn: Any,
+    src_set: dict[str, Point] | None,
+    tgt_set: dict[str, Point] | None,
+    *,
+    live_source: LiveEnd | None = None,
+    live_target: LiveEnd | None = None,
+) -> tuple[ConnectorEnd, ConnectorEnd]:
+    """`conn` の両端を解く。`live_*` を渡した端はモデルの接続の代わりにそれを使う。"""
+
+    def side(
+        anchor_set: dict[str, Point] | None,
+        point: Point,
+        anchor: str,
+        live: LiveEnd | None,
+    ) -> tuple[dict[str, Point] | None, Point, str]:
+        if live is None:
+            return anchor_set, (float(point[0]), float(point[1])), anchor
+        return live.anchor_set, live.point, live.anchor or "center"
+
+    src = side(src_set, conn.source_point, conn.source_anchor, live_source)
+    tgt = side(tgt_set, conn.target_point, conn.target_anchor, live_target)
+    return resolve_connector_ends(*src, *tgt, conn.routing)
+
+
+def connector_route(
+    conn: Any,
+    src_set: dict[str, Point] | None,
+    tgt_set: dict[str, Point] | None,
+    obstacles: list[Box],
+    *,
+    live_source: LiveEnd | None = None,
+    live_target: LiveEnd | None = None,
+) -> list[Point]:
+    """端の解決 → stub の決定 → 経路、を 1 か所で行う。"""
+    source, target = connector_ends(
+        conn, src_set, tgt_set, live_source=live_source, live_target=live_target
+    )
+    if conn.routing == "straight":
+        return [source.point, target.point]
+    if conn.routing != "orthogonal":
+        raise ValueError(f"unknown routing: {conn.routing!r}")
+    # 矢じりが最後の直線区間に収まる長さを確保する。
+    stub = max(ROUTE_STUB_MIN, float(conn.arrow_size) + float(conn.stroke_width))
+    return build_orthogonal_route(
+        source.point,
+        target.point,
+        obstacles,
+        start=RouteEnd(source.direction, source.box),
+        end=RouteEnd(target.direction, target.box),
+        stub=stub,
+    )
+
+
 def build_routing(
     p1: Point, p2: Point, routing: str, obstacles: list[Box] | None = None
 ) -> list[Point]:
@@ -283,8 +566,6 @@ def build_routing(
     if routing == "straight":
         return [p1, p2]
     if routing == "orthogonal":
-        from app.graphics.avoid import build_orthogonal_route
-
         return build_orthogonal_route(p1, p2, obstacles or [])
     raise ValueError(f"unknown routing: {routing!r}")
 

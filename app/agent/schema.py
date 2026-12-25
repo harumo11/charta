@@ -101,6 +101,13 @@ _ANCHOR_NOTE = (
     " line・arrow: start|center|end / 共通: nearest"
 )
 
+#: orthogonal の経路とアンカーの関係（コネクタの 3 キーで共有。line / arrow には付けない）。
+_ORTHOGONAL_ANCHOR_NOTE = (
+    "orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りし、"
+    "接続先の中を通らない。nearest は orthogonal では相手に向いた辺の中点を選ぶ。"
+    "center は向きを持たない（図形の中心から引くので、線が図形に重なる）"
+)
+
 #: 個別に補うキー注記（エージェントが最も間違えやすい箇所）。
 _KEY_NOTES: dict[str, str] = {
     "fill": "null = 塗りなし",
@@ -110,8 +117,8 @@ _KEY_NOTES: dict[str, str] = {
     "crop": "[x, y, w, h]（元画像座標）または null",
     "points": "[[x, y], ...] 絶対アートボード px",
     "z": "配列順から導出される派生キャッシュ。書いてはいけない（order_objects を使う）",
-    "source_anchor": _ANCHOR_NOTE,
-    "target_anchor": _ANCHOR_NOTE,
+    "source_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
+    "target_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
     "p1_anchor": _ANCHOR_NOTE,
     "p2_anchor": _ANCHOR_NOTE,
     # pN_id/source_id・target_id が非 None の間、pN/source_point・target_point は
@@ -130,7 +137,8 @@ _KEY_NOTES: dict[str, str] = {
     "label_background": "null = 背景なし（線が文字の下を通る）",
     "latex": "matplotlib mathtext（LaTeX のサブセット）。\\usepackage 不可・日本語不可",
     "routing": "straight = 直線（何も避けない）/ orthogonal = 直角折れ線で"
-    "間にある図形を避ける（近似。避けきれない配置では交差の少ない経路になる）",
+    "間にある図形を避ける（近似。避けきれない配置では交差の少ない経路になる）。"
+    + _ORTHOGONAL_ANCHOR_NOTE,
 }
 
 #: 幾何が endpoints/connector の型で、box 系キーを書こうとしたときの誘導先。

@@ -14,10 +14,16 @@
 **例外を投げない**（SVG エクスポータにエラー経路が無いため、これは要件）。
 避けきれない配置では「交差の少ない経路」に劣化する — 近似であることを
 `_KEY_NOTES` とドキュメントに明記してある。
+
+**端の向き**（`RouteEnd`）: 辺・角のアンカーにつないだ端は「外へ出る向き」を持つ。
+どちらかの端に向きがあるときは `directed_route` が候補と採点を広げる
+（外向きに出て、外向きの逆で入り、自分の接続先の中を通らない）。両端とも向きが
+無いときは上の従来の経路計算そのもので、点列は変わらない。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from app.graphics import boxes as bx
@@ -30,6 +36,20 @@ DEFAULT_PADDING = 12.0
 MAX_OBSTACLES = 40
 #: 候補座標の上限（x 方向・y 方向それぞれ）。
 MAX_COORDS = 12
+#: 辺から垂直に出る標準の長さ(px)。DEFAULT_PADDING の 2 倍。
+ROUTE_STUB_MIN = 24.0
+
+#: `directed_route` の採点: (向きの違反数, 交差数, 貫通長, 折れ数, 総長)。小さいほど良い。
+RouteScore = tuple[int, int, float, int, float]
+
+
+@dataclass(frozen=True)
+class RouteEnd:
+    """経路の端の条件。`direction` は図形から外へ出る向き（軸に平行な単位ベクトル）、
+    `box` はその端の接続先の外接矩形。向きを持たない端は両方 None。"""
+
+    direction: Point | None
+    box: Box | None
 
 
 def collect_obstacles(
@@ -162,6 +182,33 @@ def _relevant_obstacles(p1: Point, p2: Point, obstacles: list[Box]) -> list[Box]
     return sorted(near, key=distance)[:MAX_OBSTACLES]
 
 
+def _directed_obstacles(p1: Point, p2: Point, obstacles: list[Box], span: list[Point]) -> list[Box]:
+    """向きのある経路の対象障害物（`_relevant_obstacles` と同じ考え方）。
+
+    見込み範囲は `span`（p1・p2・stub の先・自分の箱の角）の外接矩形を膨らませたもの。
+    """
+    survivors = [
+        box for box in obstacles if not bx.point_in_box(p1, box) and not bx.point_in_box(p2, box)
+    ]
+    xs = [point[0] for point in span]
+    ys = [point[1] for point in span]
+    corridor = bx.inflate(
+        (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)),
+        2.0 * DEFAULT_PADDING,
+    )
+    near = [box for box in survivors if bx.boxes_overlap(box, corridor)]
+    if len(near) <= MAX_OBSTACLES:
+        return near
+    mid = ((p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0)
+
+    def distance(box: Box) -> float:
+        cx, cy = bx.box_center(box)
+        return (cx - mid[0]) ** 2 + (cy - mid[1]) ** 2
+
+    # 安定ソートなので、同距離なら document 順が保たれる = 結果が決定的。
+    return sorted(near, key=distance)[:MAX_OBSTACLES]
+
+
 def _candidate_coords(values: tuple[float, float], obstacles: list[Box], axis: int) -> list[float]:
     """折れ点の候補座標（端点・中点・各障害物の外側の辺）。"""
     a, b = values
@@ -173,11 +220,217 @@ def _candidate_coords(values: tuple[float, float], obstacles: list[Box], axis: i
     return sorted(coords, key=lambda v: abs(v - mid))[:MAX_COORDS]
 
 
-def build_orthogonal_route(p1: Point, p2: Point, obstacles: list[Box]) -> list[Point]:
+def _tidy(points: list[Point]) -> list[Point]:
+    """`_simplify` を変化しなくなるまで掛け、両端を必ず元の p1 / p2 にする。
+
+    行って戻る点列は 1 回の単純化で重複点が残ることがあるため繰り返す。
+    """
+    result = _simplify(points)
+    while len(result) > 2:
+        again = _simplify(result)
+        if again == result:
+            break
+        result = again
+    if len(result) < 2:
+        return [points[0], points[-1]]
+    result[0] = points[0]
+    result[-1] = points[-1]
+    return result
+
+
+def _heads(a: Point, b: Point, direction: Point) -> bool:
+    """区間 a→b が `direction`（軸に平行な単位ベクトル）の向きに進むか。"""
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    along = dx * direction[0] + dy * direction[1]
+    across = dx * direction[1] - dy * direction[0]
+    return along > bx.EPS and abs(across) < bx.EPS
+
+
+def _violations(points: list[Point], d1: Point | None, d2: Point | None) -> int:
+    """向きの違反数（出る向き・入る向き・途中の 180° の折り返し）。"""
+    count = 0
+    if d1 is not None and not _heads(points[0], points[1], d1):
+        count += 1
+    if d2 is not None and not _heads(points[-1], points[-2], d2):
+        count += 1
+    for i in range(1, len(points) - 1):
+        ax = points[i][0] - points[i - 1][0]
+        ay = points[i][1] - points[i - 1][1]
+        cx = points[i + 1][0] - points[i][0]
+        cy = points[i + 1][1] - points[i][1]
+        if ax * cx + ay * cy < 0.0 and abs(ax * cy - ay * cx) < bx.EPS:
+            count += 1
+    return count
+
+
+def _hits(points: list[Point], boxes: list[Box]) -> tuple[int, float]:
+    """(交差数, 貫通長)。`crossings` / `_penetration` と同じ値を 1 回の走査で出す。"""
+    count = 0
+    total = 0.0
+    for i in range(len(points) - 1):
+        p, q = points[i], points[i + 1]
+        low_x, high_x = (p[0], q[0]) if p[0] <= q[0] else (q[0], p[0])
+        low_y, high_y = (p[1], q[1]) if p[1] <= q[1] else (q[1], p[1])
+        for box in boxes:
+            # 区間の外接矩形が箱の内部に掛からなければ、詳しく調べるまでもない。
+            x, y, w, h = box
+            if high_x <= x or low_x >= x + w or high_y <= y or low_y >= y + h:
+                continue
+            if bx.segment_intersects_box(p, q, box):
+                count += 1
+                total += bx.segment_box_penetration(p, q, box)
+    return count, total
+
+
+def _own_box(point: Point, end: RouteEnd) -> Box | None:
+    """交差の判定に使う「自分の箱」（1px 縮めたもの）。判定から外すなら None。
+
+    回転した箱の辺の中点は外接矩形の内側に入るので、アンカー点が縮めた箱の内側に
+    ある端は、その箱を数えない（どの経路も必ず交差になり採点が無意味になる）。
+    """
+    if end.direction is None or end.box is None:
+        return None
+    x, y, w, h = bx.normalized(end.box)
+    if w <= 2.0 or h <= 2.0:
+        return None
+    left, top, right, bottom = x + 1.0, y + 1.0, x + w - 1.0, y + h - 1.0
+    if left < point[0] < right and top < point[1] < bottom:
+        return None
+    return (left, top, right - left, bottom - top)
+
+
+def _directed_coords(
+    values: tuple[float, float], obstacles: list[Box], own: list[Box], axis: int
+) -> list[float]:
+    """向きのある経路の折れ点の候補座標。
+
+    端点と中点・自分の箱を膨らませた外側の辺は常に残し、障害物の辺だけを
+    中点に近い順に `MAX_COORDS` で打ち切る。
+    """
+    a, b = values
+    mid = (a + b) / 2.0
+
+    def nearness(value: float) -> tuple[float, float]:
+        return (abs(value - mid), value)
+
+    outer: set[float] = set()
+    for box in obstacles:
+        outer.add(box[axis] - 1.0)
+        outer.add(box[axis] + box[axis + 2] + 1.0)
+    coords = {a, b, mid, *sorted(outer, key=nearness)[:MAX_COORDS]}
+    for box in own:
+        grown = bx.inflate(box, DEFAULT_PADDING)
+        coords.add(grown[axis] - 1.0)
+        coords.add(grown[axis] + grown[axis + 2] + 1.0)
+    return sorted(coords, key=nearness)
+
+
+def _shapes(a: Point, b: Point, obstacles: list[Box], own: list[Box]) -> list[list[Point]]:
+    """a→b の候補（素の肘 2 → L 字 2 → HVH → VHV）。"""
+    ax, ay = a
+    bx_, by = b
+    shapes: list[list[Point]] = [*_plain_elbows(a, b), [a, (bx_, ay), b], [a, (ax, by), b]]
+    for x in _directed_coords((ax, bx_), obstacles, own, 0):
+        shapes.append([a, (x, ay), (x, by), b])
+    for y in _directed_coords((ay, by), obstacles, own, 1):
+        shapes.append([a, (ax, y), (bx_, y), b])
+    return shapes
+
+
+def directed_route(
+    p1: Point,
+    p2: Point,
+    obstacles: list[Box],
+    start: RouteEnd,
+    end: RouteEnd,
+    stub: float = ROUTE_STUB_MIN,
+    *,
+    shortcut: bool = True,
+) -> tuple[list[Point], RouteScore]:
+    """端の向きを守る直角折れ線と、その採点を返す（例外を投げない）。
+
+    `shortcut=False` は全候補を省略せず採点する（近道の検証用）。近道は
+    「後の候補が best を厳密に下回れない」場合だけを飛ばすので結果は同じ。
+    """
+    d1, d2 = start.direction, end.direction
+    s: Point = p1 if d1 is None else (p1[0] + d1[0] * stub, p1[1] + d1[1] * stub)
+    e: Point = p2 if d2 is None else (p2[0] + d2[0] * stub, p2[1] + d2[1] * stub)
+
+    own = [box for box in (start.box if d1 else None, end.box if d2 else None) if box is not None]
+    walls = [box for box in (_own_box(p1, start), _own_box(p2, end)) if box is not None]
+    span: list[Point] = [p1, p2, s, e]
+    for box in own:
+        x, y, w, h = bx.normalized(box)
+        span += [(x, y), (x + w, y + h)]
+    relevant = _directed_obstacles(p1, p2, obstacles, span)
+    blockers = [bx.normalized(box) for box in relevant] + walls
+
+    candidates = _shapes(p1, p2, relevant, own)
+    candidates += [[p1, *shape, p2] for shape in _shapes(s, e, relevant, own)]
+
+    best: list[Point] = []
+    best_score: RouteScore | None = None
+    seen: set[tuple[Point, ...]] = set()
+    for candidate in candidates:
+        path = _tidy(candidate)
+        if shortcut:
+            key = tuple(path)
+            if key in seen:
+                continue
+            seen.add(key)
+        violations = _violations(path, d1, d2)
+        if shortcut and best_score is not None and violations > best_score[0]:
+            continue
+        bends = len(path) - 2
+        length = round(_length(path), 3)
+        if (
+            shortcut
+            and best_score is not None
+            and violations == best_score[0]
+            and best_score[1] == 0
+            and (bends, length) >= (best_score[3], best_score[4])
+        ):
+            continue
+        count, depth = _hits(path, blockers)
+        score = (violations, count, round(depth, 3), bends, length)
+        if best_score is None or score < best_score:
+            best, best_score = path, score
+    assert best_score is not None  # 候補は空にならない
+    return best, best_score
+
+
+def build_orthogonal_route(
+    p1: Point,
+    p2: Point,
+    obstacles: list[Box],
+    *,
+    start: RouteEnd | None = None,
+    end: RouteEnd | None = None,
+    stub: float = ROUTE_STUB_MIN,
+    shortcut: bool = True,
+) -> list[Point]:
     """障害物を避ける直角折れ線。**必ず点列を返す（例外を投げない）。**
 
-    障害物が素の肘曲がりを塞いでいなければ、従来と同一の点列を返す。
+    両端とも向きなし（`start` / `end` の `direction` が None）なら、障害物が素の
+    肘曲がりを塞いでいないかぎり中点で折れる従来の点列を返す。どちらかに向きが
+    あれば、その端からは向きの方へ出る（入る）経路を選ぶ。
     """
+    if (start is not None and start.direction is not None) or (
+        end is not None and end.direction is not None
+    ):
+        unspecified = RouteEnd(None, None)
+        route, _score = directed_route(
+            p1,
+            p2,
+            obstacles,
+            start or unspecified,
+            end or unspecified,
+            stub,
+            shortcut=shortcut,
+        )
+        return route
+
     plain = _plain_elbows(p1, p2)
     relevant = _relevant_obstacles(p1, p2, obstacles)
     if not relevant or crossings(plain[0], relevant) == 0:

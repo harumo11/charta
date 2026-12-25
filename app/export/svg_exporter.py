@@ -384,11 +384,9 @@ def _compose_line(strokes: str, obj: BaseObject, points: list[Point], outline_te
 def _render_connector(document: Document, obj: BaseObject, outline_text: bool = False) -> str:
     """connector を `app.graphics.routing` でモデルから端点/ルーティングを解いて描画する。
 
-    端点解決は `connector_endpoints_from_model`（Qt 非依存の共有経路）に委譲する。
-    エージェント向けレンダリングの注釈オーバーレイも同じ関数を使うので、
-    SVG と画面注釈で座標がずれない。
+    端の解決と経路は `connector_route`（画面と共有する入口）が作る。
     """
-    # 経路の解き方（障害物の回避を含む）は `label_path` に一本化してある。診断や
+    # 経路の解き方（アンカーの向き・障害物の回避を含む）は `label_path` に一本化してある。診断や
     # 切り出しと同じ関数なので、ラベルの位置が経路ごとに食い違わない。
     points = label_path(document, obj)
 

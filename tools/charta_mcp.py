@@ -732,6 +732,9 @@ def connect_objects(
     表す T 字）。`corner_radius` は orthogonal の折れ角を丸める半径（0 = 直角）。
     アンカーは box 型が tl/top/tr/left/center/right/bl/bottom/br、line が start/center/end、
     共通で "nearest"（既定）。
+    orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りし、接続先の中を
+    通らない。`nearest` は orthogonal では相手に向いた辺の中点を選ぶ。`center` は向きを持たない
+    （図形の中心から引くので、線が図形に重なる）。
     `label` で線に付いて動くラベルを付ける（例: `{"source_id": 3, "target_id": 5,
     "label": "yes"}`。空白だけはラベルなし。`label_position` は 0〜1、`label_offset` は
     `[dx, dy]`(px)・+y が下（線の上側は dy が負）、`label_bold` / `label_italic` は bool、

@@ -18,8 +18,8 @@ from app.export.text_outline import normalize_text
 from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import Point, label_anchor
 from app.graphics.routing import (
-    build_routing,
-    connector_endpoints_from_model,
+    anchor_set_for_object,
+    connector_route,
     line_endpoints_from_model,
     resolved_bounding_box,
 )
@@ -59,9 +59,17 @@ def label_font(obj: Any) -> QFont:
 def label_path(document: Any, obj: Any) -> list[Point]:
     """line / arrow / connector の、モデルから解いたラベル用の経路（短縮・角丸の前）。"""
     if obj.type == "connector":
-        src, tgt = connector_endpoints_from_model(document, obj)
+        source, target = (
+            document.object_by_id(end_id) if end_id is not None else None
+            for end_id in (obj.source_id, obj.target_id)
+        )
         obstacles = collect_obstacles(document, obj) if obj.routing == "orthogonal" else []
-        return build_routing(src, tgt, obj.routing, obstacles)
+        return connector_route(
+            obj,
+            anchor_set_for_object(source, document),
+            anchor_set_for_object(target, document),
+            obstacles,
+        )
     p1, p2 = line_endpoints_from_model(document, obj)
     return [p1, p2]
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
@@ -21,9 +22,9 @@ from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import arrow_axis
 from app.graphics.routing import (
     Box,
+    LiveEnd,
     Point,
-    build_routing,
-    compute_endpoints,
+    connector_route,
     nearest_anchor_name,
     resolve_anchor,
 )
@@ -79,9 +80,13 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         self._bound_source_id: int | None = None
         self._bound_target_id: int | None = None
         # ドラッグ中の端点オーバーライド（コネクタ編集UX契約 §2.1）。非 None の間は
-        # `_recompute_points()` がモデル値より優先してこの点を使う。モデルは書き換えない。
-        self._live_source: Point | None = None
-        self._live_target: Point | None = None
+        # `_recompute_points()` がモデルの接続より優先してこの端を解く。モデルは書き換えない。
+        # アンカーへ吸着中は吸着先のアンカー集合と名前を持つ（プレビュー == 確定後）。
+        self._live_source: LiveEnd | None = None
+        self._live_target: LiveEnd | None = None
+        # ライブ上書き中の端の接続先 id（固定点なら None）。障害物の除外に使う。
+        self._live_source_id: int | None = None
+        self._live_target_id: int | None = None
         # ドラッグ中のアンカー磁石スナップ先（コネクタ端点スナップ契約 §4）。
         # 非 None の間は `commit_endpoint_drop` がドロップ位置のヒットテストより
         # 優先してこの (obj_id, anchor_name) へ直接接続する。
@@ -168,27 +173,29 @@ class ConnectorItem(LineLabelMixin, BaseItem):
 
     def _recompute_points(self) -> None:
         conn = self.obj
-        src_set = self._anchor_set_for("source")
-        tgt_set = self._anchor_set_for("target")
-        src_point: Point = (float(conn.source_point[0]), float(conn.source_point[1]))
-        tgt_point: Point = (float(conn.target_point[0]), float(conn.target_point[1]))
-        p1, p2 = compute_endpoints(
-            src_set, src_point, conn.source_anchor, tgt_set, tgt_point, conn.target_anchor
-        )
-        # ライブドラッグ中はモデル計算結果より優先してオーバーライドする（モデルは書かない）。
-        if self._live_source is not None:
-            p1 = self._live_source
-        if self._live_target is not None:
-            p2 = self._live_target
         # orthogonal は間にある図形を避ける。ライブ box（ドラッグ中の見かけの位置）を
         # 渡すのはキャンバス側だけで、エクスポータはモデル値を使う。回転の適用は
         # `collect_obstacles` の中に閉じ込めてあるので、確定状態では両者が一致する。
-        obstacles = (
-            collect_obstacles(self._document, conn, live_boxes=self._live_obstacle_boxes())
-            if conn.routing == "orthogonal" and self._document is not None
-            else []
+        obstacles: list[Box] = []
+        if conn.routing == "orthogonal" and self._document is not None:
+            # 除外するのは「いま経路がつながっている図形」。端点ドラッグ中は
+            # モデルの接続先ではなく吸着先（固定点なら無し）で、確定後と同じになる。
+            effective = SimpleNamespace(
+                id=conn.id,
+                source_id=conn.source_id if self._live_source is None else self._live_source_id,
+                target_id=conn.target_id if self._live_target is None else self._live_target_id,
+            )
+            obstacles = collect_obstacles(
+                self._document, effective, live_boxes=self._live_obstacle_boxes()
+            )
+        points = connector_route(
+            conn,
+            self._anchor_set_for("source"),
+            self._anchor_set_for("target"),
+            obstacles,
+            live_source=self._live_source,
+            live_target=self._live_target,
         )
-        points = build_routing(p1, p2, conn.routing, obstacles)
         if points != self._points:
             # 経路＝boundingRect。どの呼び出し元（`bind_endpoints` を含む）からでも
             # 矩形を変える前に必ず通知する（BSP の古い参照・取りこぼしを防ぐ）。
@@ -235,16 +242,30 @@ class ConnectorItem(LineLabelMixin, BaseItem):
     # ------------------------------------------------------------------
     # ライブ端点オーバーライド（コネクタ編集UX契約 §2.1）
     # ------------------------------------------------------------------
-    def set_live_endpoint(self, which: str, point: Point | None) -> None:
+    def set_live_endpoint(
+        self,
+        which: str,
+        point: Point | None,
+        *,
+        obj_id: int | None = None,
+        anchor_set: dict[str, Point] | None = None,
+        anchor: str | None = None,
+    ) -> None:
         """端点ドラッグ中の視覚追従。`point=None` でその端のオーバーライドを解除する。
+
+        アンカーへ吸着中は `obj_id` / `anchor_set` / `anchor` に吸着先を渡す
+        （その図形につないだものとして経路を解く）。省略すれば `point` の固定点。
 
         Qt の `pos()` は動かさない（`ItemIsMovable=False` のまま）。`_points` 経由で
         描画・ハンドル位置のみを更新する。
         """
+        live = None if point is None else LiveEnd(point, anchor_set, anchor)
         if which == "source":
-            self._live_source = point
+            self._live_source = live
+            self._live_source_id = obj_id
         elif which == "target":
-            self._live_target = point
+            self._live_target = live
+            self._live_target_id = obj_id
         else:
             raise ValueError(f"unknown which: {which!r}")
         self.prepareGeometryChange()
@@ -259,14 +280,16 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         （図形追従を維持するため）。`(dx, dy) == (0, 0)` で実質的な解除になる。
         """
         conn = self.obj
+        self._live_source_id = None
+        self._live_target_id = None
         if conn.source_id is None:
             base_x, base_y = float(conn.source_point[0]), float(conn.source_point[1])
-            self._live_source = (base_x + dx, base_y + dy)
+            self._live_source = LiveEnd((base_x + dx, base_y + dy))
         else:
             self._live_source = None
         if conn.target_id is None:
             base_x, base_y = float(conn.target_point[0]), float(conn.target_point[1])
-            self._live_target = (base_x + dx, base_y + dy)
+            self._live_target = LiveEnd((base_x + dx, base_y + dy))
         else:
             self._live_target = None
         self.prepareGeometryChange()
@@ -279,6 +302,8 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         """ライブ端点オーバーライドをすべて解除する（コミット後・確定後に呼ぶ）。"""
         self._live_source = None
         self._live_target = None
+        self._live_source_id = None
+        self._live_target_id = None
         self.prepareGeometryChange()
         self._recompute_points()
         self.update()
@@ -412,7 +437,14 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         snap = self._find_snap(which, point) if magnet_active(self.scene()) else None
         if snap is not None:
             anchor_point, obj_id, anchor_name = snap
-            self.set_live_endpoint(which, anchor_point)
+            snap_item = self._item_for_id(obj_id)
+            self.set_live_endpoint(
+                which,
+                anchor_point,
+                obj_id=obj_id,
+                anchor_set=None if snap_item is None else _anchor_set_for_item(snap_item),
+                anchor=anchor_name,
+            )
             self._snap_target = (obj_id, anchor_name)
         else:
             self.set_live_endpoint(which, point)
