@@ -23,6 +23,7 @@ from app.graphics.routing import (
     connector_ends,
     connector_route,
     resolve_connector_ends,
+    resolved_bounding_box,
 )
 from app.model.document import Document
 from app.model.objects import ConnectorObject, LineObject, RectObject
@@ -326,7 +327,8 @@ def test_explicit_anchor_fallback_keeps_point_and_name_together() -> None:
     line = anchors_for("line", None, (0.0, 0.0), (100.0, 0.0))
     ends = resolve_connector_ends(line, (0.0, 0.0), "top", None, (9.0, 9.0), "center", "orthogonal")
     assert (ends[0].anchor, ends[0].point) == ("center", line["center"])
-    assert ends[0].direction is None
+    # フォールバック先が線の center なので、相手の側の法線を向きに持つ（箱は持たない）。
+    assert (ends[0].direction, ends[0].box) == ((0.0, 1.0), None)
 
 
 def test_live_end_matches_connected_end() -> None:
@@ -493,3 +495,147 @@ def test_degenerate_inputs_do_not_raise(rotation: float) -> None:
 def test_unknown_routing_raises() -> None:
     with pytest.raises(ValueError):
         connector_route(_conn("right", "left", routing="curvy"), _set(BOX_A), _set(BOX_B), [])
+
+
+# --------------------------------------------------------------------------
+# 短い終端・障害物の手前の stub・線の center の向き
+# --------------------------------------------------------------------------
+
+
+def _segment(a, b) -> float:
+    return abs(b[0] - a[0]) + abs(b[1] - a[1])
+
+
+@pytest.mark.parametrize("gap", [2.0, 10.0, 26.0, 37.0, 40.0, 47.0])
+@pytest.mark.parametrize("vertical", [False, True])
+def test_close_facing_sides_keep_the_midpoint_bend(gap: float, vertical: bool) -> None:
+    """すき間が 2 * stub 未満でも、折れ位置は中点のまま（片側へ寄せない）。"""
+    set_a = _set((40.0, 60.0, 100.0, 60.0))
+    if vertical:
+        set_b = _set((250.0, 120.0 + gap, 100.0, 60.0))
+        conn = _conn("bottom", "top")
+    else:
+        set_b = _set((140.0 + gap, 170.0, 100.0, 60.0))
+        conn = _conn("right", "left")
+    p1 = set_a[conn.source_anchor]
+    p2 = set_b[conn.target_anchor]
+    mid_x, mid_y = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
+    elbow = [(p1[0], mid_y), (p2[0], mid_y)] if vertical else [(mid_x, p1[1]), (mid_x, p2[1])]
+    assert connector_route(conn, set_a, set_b, []) == [p1, *elbow, p2]
+
+
+@pytest.mark.parametrize("arrow_size", [12.0, 20.0, 50.0])
+@pytest.mark.parametrize(
+    "anchor",
+    [("right", "right"), ("left", "left"), ("top", "top"), ("bottom", "bottom")]
+    + [("left", "right"), ("top", "bottom")],
+)
+def test_detour_ends_are_at_least_the_stub(anchor: tuple[str, str], arrow_size: float) -> None:
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    route = connector_route(_conn(*anchor, arrow_size=arrow_size), set_a, set_b, [])
+    stub = max(avoid.ROUTE_STUB_MIN, arrow_size + 2.0)
+    assert _segment(route[0], route[1]) >= stub - 1e-6
+    assert _segment(route[-2], route[-1]) >= stub - 1e-6
+
+
+#: text(10, 8, 290, 20) を余白 12 で膨らませたもの（箱 A のすぐ上のキャプション）。
+_CAPTION = (-2.0, -4.0, 314.0, 44.0)
+
+
+@pytest.mark.parametrize("target", ["bottom", "left"])
+def test_stub_stops_before_a_nearby_obstacle(target: str) -> None:
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    route = connector_route(_conn("top", target), set_a, set_b, [_CAPTION])
+    assert min(x for x, _y in route) >= 0.0
+    assert _segment(route[0], route[1]) >= avoid.ROUTE_STUB_FLOOR
+    assert not bx.segment_intersects_box(route[0], route[1], _CAPTION)
+    assert avoid.crossings(route, [_CAPTION]) == 0
+
+
+def test_stub_floor_when_the_obstacle_is_very_close() -> None:
+    point, up = (90.0, 60.0), (0.0, -1.0)
+    stub = avoid.ROUTE_STUB_MIN
+    assert avoid._effective_stub(point, up, [_CAPTION], stub) == 19.0
+    close = (0.0, 0.0, 200.0, 57.0)
+    assert avoid._effective_stub(point, up, [close], stub) == avoid.ROUTE_STUB_FLOOR
+    assert avoid._effective_stub(point, up, [(200.0, 0.0, 10.0, 57.0)], stub) == stub
+
+
+_BOX_C = (160.0, 680.0, 90.0, 50.0)
+
+
+def _line(p1, p2):
+    return anchors_for("line", None, p1, p2)
+
+
+@pytest.mark.parametrize(
+    ("p1", "p2", "direction"),
+    [
+        ((320.0, 670.0), (320.0, 790.0), (-1.0, 0.0)),
+        ((320.0, 790.0), (320.0, 670.0), (-1.0, 0.0)),
+        ((260.0, 800.0), (380.0, 800.0), (0.0, -1.0)),
+        ((270.0, 690.0), (370.0, 790.0), None),  # 斜め 45 度
+        ((320.0, 730.0), (320.0, 730.0), None),  # 長さ 0
+    ],
+)
+def test_line_center_direction_is_the_normal(p1, p2, direction) -> None:
+    box, line = _set(_BOX_C), _line(p1, p2)
+    conn = _conn("nearest", "center")
+    ends = connector_ends(conn, box, line)
+    assert (ends[1].direction, ends[1].box) == (direction, None)
+    route = connector_route(conn, box, line, [])
+    _assert_well_formed(route, ends[0].point, ends[1].point)
+    if direction is not None:
+        assert _unit(route[-1], route[-2]) == direction  # 線に直角に当たる
+
+
+@pytest.mark.parametrize("anchor", ["start", "end"])
+def test_line_ends_have_no_direction(anchor: str) -> None:
+    line = _line((320.0, 670.0), (320.0, 790.0))
+    assert connector_ends(_conn("nearest", anchor), _set(_BOX_C), line)[1].direction is None
+
+
+def test_line_center_against_fixed_point() -> None:
+    line = _line((320.0, 670.0), (320.0, 790.0))
+    conn = _conn("center", "center")
+    for x, direction in ((500.0, (1.0, 0.0)), (100.0, (-1.0, 0.0)), (320.0, (1.0, 0.0))):
+        conn.target_point = [x, 900.0]
+        ends = connector_ends(conn, line, None)
+        assert ends[0].direction == direction
+        _assert_well_formed(connector_route(conn, line, None, []), ends[0].point, ends[1].point)
+
+
+def test_side_choice_uses_the_connector_stub() -> None:
+    """辺の選択（相手が明示アンカー）に、矢じりの大きさから決まる stub を渡す。"""
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    conn = _conn("nearest", "left", arrow_size=50.0)
+    expected = resolve_connector_ends(
+        set_a, (0.0, 0.0), "nearest", set_b, (0.0, 0.0), "left", "orthogonal", stub=52.0
+    )
+    assert connector_ends(conn, set_a, set_b) == expected
+
+
+def test_connector_bounding_box_covers_the_route() -> None:
+    document = Document()
+    for oid, box in ((1, BOX_A), (2, BOX_B)):
+        x, y, w, h = box
+        document.add_object(RectObject(id=oid, x=x, y=y, width=w, height=h))
+    conn = ConnectorObject(
+        id=3, source_id=1, target_id=2, source_anchor="left", target_anchor="right"
+    )
+    document.add_object(conn)
+    route = connector_route(conn, _set(BOX_A), _set(BOX_B), [])
+    x, y, w, h = resolved_bounding_box(document, conn)
+    xs, ys = [p[0] for p in route], [p[1] for p in route]
+    assert (x, y, x + w, y + h) == (min(xs), min(ys), max(xs), max(ys))
+    assert x < BOX_A[0] and x + w > BOX_B[0] + BOX_B[2]
+
+
+@pytest.mark.parametrize("target", ["bottom", "left", "right", "top"])
+def test_far_obstacle_does_not_change_the_stub_route(target: str) -> None:
+    """stub の線分に掛からない（遠い）障害物は、経路を変えない。"""
+    set_a, set_b = _set(BOX_A), _set(BOX_B)
+    conn = _conn("top", target)
+    route = connector_route(conn, set_a, set_b, [])
+    assert _segment(route[0], route[1]) >= avoid.ROUTE_STUB_MIN
+    assert connector_route(conn, set_a, set_b, [(2000.0, 2000.0, 50.0, 50.0)]) == route

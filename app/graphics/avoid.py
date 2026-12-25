@@ -38,9 +38,12 @@ MAX_OBSTACLES = 40
 MAX_COORDS = 12
 #: 辺から垂直に出る標準の長さ(px)。DEFAULT_PADDING の 2 倍。
 ROUTE_STUB_MIN = 24.0
+#: 障害物の手前で stub を縮めるときの下限(px)。
+ROUTE_STUB_FLOOR = 8.0
 
-#: `directed_route` の採点: (向きの違反数, 交差数, 貫通長, 折れ数, 総長)。小さいほど良い。
-RouteScore = tuple[int, int, float, int, float]
+#: `directed_route` の採点: (向きの違反数, 交差数, 貫通長, 折れ数, 短い終端の数, 総長)。
+#: 小さいほど良い。
+RouteScore = tuple[int, int, float, int, int, float]
 
 
 @dataclass(frozen=True)
@@ -283,6 +286,58 @@ def _hits(points: list[Point], boxes: list[Box]) -> tuple[int, float]:
     return count, total
 
 
+def _effective_stub(point: Point, direction: Point | None, walls: list[Box], stub: float) -> float:
+    """`point` から `direction` へ出る長さ。stub の線分が障害物（余白つき）に入るなら
+    入口の 1px 手前まで（下限 `ROUTE_STUB_FLOOR`）に縮める。"""
+    if direction is None:
+        return stub
+    tip = (point[0] + direction[0] * stub, point[1] + direction[1] * stub)
+    axis = 0 if direction[0] != 0.0 else 1
+    entry: float | None = None
+    for box in walls:
+        if not bx.segment_intersects_box(point, tip, box):
+            continue
+        face = box[axis] if direction[axis] > 0.0 else box[axis] + box[axis + 2]
+        distance = (face - point[axis]) * direction[axis]
+        entry = distance if entry is None else min(entry, distance)
+    if entry is None:
+        return stub
+    return min(stub, max(ROUTE_STUB_FLOOR, entry - 1.0))
+
+
+def _facing_half_gap(p1: Point, p2: Point, d1: Point | None, d2: Point | None) -> float | None:
+    """両端の向きが向かい合い、相手が前方にあるときの間隔の半分。それ以外は None。"""
+    if d1 is None or d2 is None or d1[0] != -d2[0] or d1[1] != -d2[1]:
+        return None
+    gap = (p2[0] - p1[0]) * d1[0] + (p2[1] - p1[1]) * d1[1]
+    return gap / 2.0 if gap > 0.0 else None
+
+
+def _short_ends(
+    points: list[Point],
+    d1: Point | None,
+    d2: Point | None,
+    need1: float,
+    need2: float,
+    half_gap: float | None,
+) -> int:
+    """接する区間が必要な長さに足りない端の数（向きのある端 1 つにつき 1）。
+
+    向かい合う端を直接つなぐ経路（区間 3 本以下）は、両端が同時に取れる長さが間隔の
+    半分までなので、そこを上限にする（中点で折れる経路が偏った折れ位置に負けない）。
+    """
+    if half_gap is not None and len(points) <= 4:
+        need1, need2 = min(need1, half_gap), min(need2, half_gap)
+    count = 0
+    for direction, need, a, b in (
+        (d1, need1, points[0], points[1]),
+        (d2, need2, points[-1], points[-2]),
+    ):
+        if direction is not None and abs(b[0] - a[0]) + abs(b[1] - a[1]) < need - 1e-6:
+            count += 1
+    return count
+
+
 def _own_box(point: Point, end: RouteEnd) -> Box | None:
     """交差の判定に使う「自分の箱」（1px 縮めたもの）。判定から外すなら None。
 
@@ -364,7 +419,15 @@ def directed_route(
         x, y, w, h = bx.normalized(box)
         span += [(x, y), (x + w, y + h)]
     relevant = _directed_obstacles(p1, p2, obstacles, span)
-    blockers = [bx.normalized(box) for box in relevant] + walls
+    solid = [bx.normalized(box) for box in relevant]
+    blockers = solid + walls
+
+    # 図形のすぐ外に別の図形があるときは、stub をその手前までに縮める。
+    need1 = _effective_stub(p1, d1, solid, stub)
+    need2 = _effective_stub(p2, d2, solid, stub)
+    s = p1 if d1 is None else (p1[0] + d1[0] * need1, p1[1] + d1[1] * need1)
+    e = p2 if d2 is None else (p2[0] + d2[0] * need2, p2[1] + d2[1] * need2)
+    half_gap = _facing_half_gap(p1, p2, d1, d2)
 
     candidates = _shapes(p1, p2, relevant, own)
     candidates += [[p1, *shape, p2] for shape in _shapes(s, e, relevant, own)]
@@ -383,17 +446,18 @@ def directed_route(
         if shortcut and best_score is not None and violations > best_score[0]:
             continue
         bends = len(path) - 2
+        short = _short_ends(path, d1, d2, need1, need2, half_gap)
         length = round(_length(path), 3)
         if (
             shortcut
             and best_score is not None
             and violations == best_score[0]
             and best_score[1] == 0
-            and (bends, length) >= (best_score[3], best_score[4])
+            and (bends, short, length) >= best_score[3:]
         ):
             continue
         count, depth = _hits(path, blockers)
-        score = (violations, count, round(depth, 3), bends, length)
+        score = (violations, count, round(depth, 3), bends, short, length)
         if best_score is None or score < best_score:
             best, best_score = path, score
     assert best_score is not None  # 候補は空にならない

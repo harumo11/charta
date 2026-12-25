@@ -202,14 +202,8 @@ def test_screen_points_match_the_svg(qapp, case: str) -> None:
     ],
 )
 def test_arrowhead_sits_on_the_last_straight_segment(
-    qapp, request: pytest.FixtureRequest, source_anchor: str, target_anchor: str, shape: str
+    qapp, source_anchor: str, target_anchor: str, shape: str
 ) -> None:
-    if shape == "triangle" and source_anchor == target_anchor:
-        # コの字の行は接続先に接する区間が 13px（自分の箱 ±13px の候補が総長で勝つ）で、
-        # 20px の三角は収まらない（bar は 10px 手前なので収まる）。直ったら XPASS で気付く。
-        request.applymarker(
-            pytest.mark.xfail(reason="コの字の最後の区間が stub より短い 13px", strict=True)
-        )
     document = _document(source_anchor, target_anchor, arrow_end=shape, arrow_size=20.0)
     conn = document.object_by_id(4)
     route = _route(document)
@@ -307,12 +301,10 @@ def test_agent_endpoints_match_the_screen(
     scene = api.get_scene(ids=[conn.id], detail="full")["objects"][0]
     assert scene["properties"]["source_point"] == list(source)
     assert scene["properties"]["target_point"] == list(target)
-    box = [
-        min(source[0], target[0]),
-        min(source[1], target[1]),
-        abs(target[0] - source[0]),
-        abs(target[1] - source[1]),
-    ]
+    # bbox は端点 2 点ではなく経路全体の外接矩形（回り込む経路は端点の矩形の外へ出る）。
+    xs = [float(p[0]) for p in item._points]
+    ys = [float(p[1]) for p in item._points]
+    box = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
     assert entry["bbox"] == pytest.approx(box)
     assert scene["bbox"] == pytest.approx(box)
 
@@ -329,3 +321,51 @@ def test_schema_and_method_notes_describe_the_anchor_sides(api: Any) -> None:
     # line / arrow のアンカー説明には付けない（端の解決は変わっていない）。
     line = json.dumps(api.describe_schema(type="line")["object_types"], ensure_ascii=False)
     assert "相手に向いた辺の中点" not in line
+
+
+def test_line_center_screen_matches_svg(qapp) -> None:
+    from app.scene.canvas_scene import CanvasScene
+
+    document = Document()
+    document.add_object(new_object("rect", 1, x=160.0, y=680.0, width=90.0, height=50.0))
+    document.add_object(new_object("line", 2, p1=[320.0, 670.0], p2=[320.0, 790.0]))
+    document.add_object(
+        new_object(
+            "connector",
+            4,
+            source_id=1,
+            target_id=2,
+            source_anchor="nearest",
+            target_anchor="center",
+        )
+    )
+    with CanvasScene(document) as scene:
+        item = scene.item_for(document.object_by_id(4))
+        item.refresh_route()
+        screen = [(float(x), float(y)) for x, y in item._points]
+    assert screen[-1] == (320.0, 730.0)
+    assert screen[-2][1] == 730.0  # 最後の区間は線に直角（水平）
+    assert f'<path d="{_expected_d(document, screen)}"' in document_to_svg(document)
+
+
+def test_agent_sees_a_route_outside_the_artboard(api: Any, window: Any) -> None:
+    """経路だけがアートボードの外へ出る線を、get_scene の bbox と critique が拾う。"""
+    created = api.create_objects(
+        items=[
+            {"type": "rect", "ref": "A", **_A, "x": 5.0},
+            {"type": "rect", "ref": "B", **_B},
+        ],
+        connections=[
+            {"source_ref": "A", "target_ref": "B", "source_anchor": "left", "target_anchor": "left"}
+        ],
+    )
+    conn = next(o for o in api._document.objects if o.type == "connector")
+    assert created["ok"] is True
+    assert min(conn.source_point[0], conn.target_point[0]) >= 0.0
+    scene = api.get_scene(ids=[conn.id])["objects"][0]
+    assert scene["bbox"][0] < 0.0
+    findings = api.critique(checks=["clipped"])["findings"]
+    found = [f for f in findings if f["id"] == conn.id]
+    assert [f["code"] for f in found] == ["clipped"]
+    # 接着したコネクタは move_objects で動かないので、収束しない修正案は付けない。
+    assert "corrected_call" not in found[0]
