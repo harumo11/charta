@@ -37,7 +37,6 @@ from app.graphics.routing import (
     anchors_for,
     compute_endpoints,
     connector_endpoints_from_model,
-    connector_ends,
     line_endpoints_from_model,
     resolved_bounding_box,
 )
@@ -45,6 +44,7 @@ from app.model.document import Document
 from app.model.geometry import bounding_box, translate_geom
 from app.model.objects import BaseObject, binding_slots, geometry_kind
 from app.scene import arrange
+from app.scene.items.connector_item import ConnectorItem
 
 if TYPE_CHECKING:
     from app.scene.canvas_scene import CanvasScene
@@ -738,8 +738,9 @@ class EditController:
         (holder.type)` から `(id_key, anchor_key, point_key)` を型を問わず引くため、
         connector と line（項目8）が同一実装を共有する（**再実装しない**、
         B-5 契約）。`BINDINGS` は現行の全型（connector/line）でちょうど 2 スロット。
-        端点は画面と同じ解き方で求める（connector は routing で辺の選び方が変わる
-        ので `connector_ends`、line/arrow は `compute_endpoints`）。
+        端点は画面と同じ解き方で求める。connector は辺の選び方が routing と障害物に
+        依存するので、item があればそれが表示している経路の両端をそのまま使う
+        （無ければモデルから解く）。line/arrow は `compute_endpoints`。
         push 順は **point → id**（id を先に消すと、その時点で
         `_object_anchor_set` が None を返し point が解けなくなるため）。
         """
@@ -756,8 +757,13 @@ class EditController:
         raw_point1 = getattr(holder, point_key1)
         raw_point2 = getattr(holder, point_key2)
         if geometry_kind(holder.type) == "connector":
-            end1, end2 = connector_ends(holder, set1, set2)
-            pt1, pt2 = end1.point, end2.point
+            item = scene.item_for(holder)
+            if isinstance(item, ConnectorItem):
+                # 他の図形の移動に伴う引き直しは次のイベントループまで遅れるので、先に引き直す。
+                item.refresh_route()
+                pt1, pt2 = item.endpoint_scene_points()
+            else:
+                pt1, pt2 = connector_endpoints_from_model(document, holder)
         else:
             point1: Point = (float(raw_point1[0]), float(raw_point1[1]))
             point2: Point = (float(raw_point2[0]), float(raw_point2[1]))

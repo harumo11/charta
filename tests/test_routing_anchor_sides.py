@@ -345,13 +345,12 @@ def test_nearest_on_rotated_boxes(rotation: float) -> None:
     assert _unit(route[0], route[1]) == (1, 0) and _unit(route[-1], route[-2]) == (-1, 0)
 
 
-def test_nearest_choice_ignores_obstacles() -> None:
+def test_nearest_choice_ignores_far_obstacles() -> None:
     set_a, set_b = _set(BOX_A), _set(BOX_B)
     conn = _conn("nearest", "nearest")
     free = connector_route(conn, set_a, set_b, [])
-    for wall in [(60.0, 130.0, 60.0, 20.0), (150.0, 40.0, 40.0, 200.0), (200.0, 140.0, 60.0, 20.0)]:
-        route = connector_route(conn, set_a, set_b, [bx.inflate(wall, 12.0)])
-        assert (route[0], route[-1]) == (free[0], free[-1])
+    for wall in [(60.0, 300.0, 60.0, 20.0), (500.0, 40.0, 40.0, 200.0), (0.0, 0.0, 30.0, 20.0)]:
+        assert connector_route(conn, set_a, set_b, [bx.inflate(wall, 12.0)]) == free
 
 
 def test_corner_direction_follows_the_other_end() -> None:
@@ -944,3 +943,132 @@ def test_nearest_pair_shortcut_matches_the_full_scoring(monkeypatch) -> None:
         assert fast == full, (a, (x, y, w2, h2), rot1, rot2, heads)
         checked += 1
     assert checked == 1500
+
+
+# --------------------------------------------------------------------------
+# ふさがれた両端 nearest の組の選び直し
+# --------------------------------------------------------------------------
+
+
+def _ends_in(document, a, b):
+    conn = ConnectorObject(
+        id=document.new_id(),
+        source_id=a.id,
+        target_id=b.id,
+        source_anchor="nearest",
+        target_anchor="nearest",
+    )
+    document.add_object(conn)
+    ends = connector_ends(
+        conn,
+        anchor_set_for_object(a, document),
+        anchor_set_for_object(b, document),
+        avoid.collect_obstacles(document, conn),
+    )
+    route = model_connector_route(document, conn)
+    assert connector_endpoints_from_model(document, conn) == (route[0], route[-1])
+    assert model_connector_route(document, conn) == route  # 決定的
+    document.objects.pop()
+    return (ends[0].anchor, ends[1].anchor), route
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+def test_blocked_pipeline_return_uses_the_same_side(vertical: bool) -> None:
+    def place(i: int):
+        if vertical:
+            return (120.0, 30.0 + i * 100.0, 130.0, 60.0)
+        return (30.0 + i * 200.0, 120.0, 130.0, 60.0)
+
+    document, rects = _document(*[place(i) for i in range(6)])
+    names, route = _ends_in(document, rects[5], rects[1])
+    assert names == (("left", "left") if vertical else ("top", "top"))
+    assert _through(route, rects, rects[5], rects[1]) == []
+    toward_previous = (0, -1) if vertical else (-1, 0)
+    assert _unit(route[0], route[1]) != toward_previous
+
+    neighbours, route = _ends_in(document, rects[0], rects[1])
+    assert neighbours == (("bottom", "top") if vertical else ("right", "left"))
+    assert len(route) == 2
+
+    for between in rects[2:5]:
+        document.objects.remove(between)
+    names, route = _ends_in(document, rects[5], rects[1])
+    assert names == (("top", "bottom") if vertical else ("left", "right"))
+    assert len(route) == 2
+
+
+def test_blocked_diagonal_takes_the_other_l_shape() -> None:
+    """既定の L 字（すき間の大きい縦の軸から出て、横から入る）の途中に箱があるときだけ、
+    もう一方の L 字（横から出て、下から入る）に替える。"""
+    document, (center, corner, above) = _document(
+        (270.0, 265.0, 120.0, 70.0), (65.0, 95.0, 90.0, 50.0), (285.0, 150.0, 90.0, 50.0)
+    )
+    names, route = _ends_in(document, center, corner)
+    assert names == ("left", "bottom")
+    assert len(route) == 3
+    assert _through(route, [center, corner, above], center, corner) == []
+
+    document.objects.remove(above)
+    names, _route = _ends_in(document, center, corner)
+    assert names == ("top", "right")
+
+
+def test_there_and_back_between_diagonal_boxes_do_not_overlap() -> None:
+    """同じ 2 つの箱を結ぶ行きと帰りは別の L 字になる（1 本の双方向の矢印に見えない）。"""
+    document, (first, second, _far) = _document(
+        (100.0, 100.0, 120.0, 60.0), (400.0, 300.0, 120.0, 60.0), (900.0, 900.0, 50.0, 50.0)
+    )
+    _names, there = _ends_in(document, first, second)
+    _names, back = _ends_in(document, second, first)
+    assert len(there) == 3 and len(back) == 3
+    assert there[1] != back[1]
+    assert set(there).isdisjoint(back)
+
+
+def test_unblocked_default_pair_is_kept() -> None:
+    """既定の組の経路がふさがれていなければ、障害物があっても組は変わらない。"""
+    rng = random.Random(20261226)
+    conn = _conn("nearest", "nearest")
+    stub, heads = routing._connector_stub(conn), routing._connector_heads(conn)
+    kept = changed = 0
+    for _ in range(500):
+
+        def box():
+            return (
+                rng.uniform(0, 500),
+                rng.uniform(0, 500),
+                rng.uniform(30, 140),
+                rng.uniform(20, 90),
+            )
+
+        set_a = _set(box(), rng.choice((0.0, 0.0, 0.0, 30.0)))
+        set_b = _set(box())
+        walls = [bx.inflate(box(), 12.0) for _ in range(rng.randrange(0, 4))]
+        default = connector_ends(conn, set_a, set_b)
+        chosen = connector_ends(conn, set_a, set_b, walls)
+        assert connector_ends(conn, set_a, set_b, walls) == chosen
+        route = connector_route(conn, set_a, set_b, walls)
+        assert (route[0], route[-1]) == (chosen[0].point, chosen[1].point)
+        source, target = default
+        if source.direction is None:
+            assert chosen == default
+            continue
+
+        def solve(obstacles, ends=(source, target)):
+            return avoid.directed_route(
+                ends[0].point,
+                ends[1].point,
+                obstacles,
+                ends[0].route_end,
+                ends[1].route_end,
+                stub,
+                heads=heads,
+            )[1]
+
+        blocked = solve(walls)[1] > 0 or solve(walls)[3] > solve([])[3]
+        if blocked:
+            changed += chosen != default
+        else:
+            kept += 1
+            assert chosen == default, (set_a, set_b, walls)
+    assert kept > 100 and changed > 10

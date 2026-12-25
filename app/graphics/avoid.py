@@ -239,7 +239,8 @@ def _tidy(points: list[Point]) -> list[Point]:
     行って戻る点列は 1 回の単純化で重複点が残ることがあるため繰り返す。
     """
     result = _simplify(points)
-    while len(result) > 2:
+    # 1 点も消えていなければ、もう一度掛けても変わらない（候補ごとに呼ぶので省く）。
+    while 2 < len(result) < len(points):
         again = _simplify(result)
         if again == result:
             break
@@ -307,20 +308,26 @@ def _surviving(p1: Point, p2: Point, bodies: list[Box], own: list[Box]) -> list[
     inner = _bounds([bodies[i] for i in keep])
 
     def within(outer: np.ndarray) -> np.ndarray:
-        """[i, j] = inner[i] が outer[j] に完全に含まれる。"""
-        low = inner[:, None, :2] >= outer[None, :, :2] - bx.EPS
-        high = inner[:, None, 2:] <= outer[None, :, 2:] + bx.EPS
-        return low.all(axis=2) & high.all(axis=2)
+        """[i, j] = inner[i] が outer[j] に完全に含まれる。
+
+        3 次元配列の `all` より、辺ごとの比較の論理積のほうがずっと速い
+        （辺の組の選び直しで 1 本につき何度も呼ばれる）。
+        """
+        result = inner[:, 0, None] >= outer[None, :, 0] - bx.EPS
+        result &= inner[:, 1, None] >= outer[None, :, 1] - bx.EPS
+        result &= inner[:, 2, None] <= outer[None, :, 2] + bx.EPS
+        result &= inner[:, 3, None] <= outer[None, :, 3] + bx.EPS
+        return result
 
     dropped = np.zeros(len(keep), dtype=bool)
     if own:
         dropped |= within(_bounds([bx.normalized(box) for box in own])).any(axis=1)
     contains = within(inner)
     np.fill_diagonal(contains, False)
-    # 互いに含む（同じ矩形）組は、後の方だけを落とす。
-    later = np.arange(len(keep))[:, None] > np.arange(len(keep))[None, :]
-    dropped |= (contains & (~contains.T | later)).any(axis=1)
-    return [i for i, out in zip(keep, dropped, strict=True) if not out]
+    # 含まれる組はまれなので、ある組だけを調べる。互いに含む（同じ矩形）組は後の方だけを落とす。
+    rows, columns = np.nonzero(contains)
+    dropped[rows[~contains[columns, rows] | (rows > columns)]] = True
+    return [i for i, out in zip(keep, dropped.tolist(), strict=True) if not out]
 
 
 def _effective_stub(point: Point, direction: Point | None, walls: list[Box], stub: float) -> float:

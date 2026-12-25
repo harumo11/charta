@@ -378,3 +378,56 @@ def test_agent_sees_a_route_outside_the_artboard(api: Any, window: Any) -> None:
     assert [f["code"] for f in found] == ["clipped"]
     # 接着したコネクタは move_objects で動かないので、収束しない修正案は付けない。
     assert "corrected_call" not in found[0]
+
+
+# ふさがれて辺を選び直す両端 nearest の 2 配置: (箱の並び, 始点の番号, 終点の番号)。
+_BLOCKED = {
+    "pipeline": ([(30.0 + i * 200.0, 120.0, 130.0, 60.0) for i in range(6)], 5, 1),
+    "diagonal": (
+        [(270.0, 265.0, 120.0, 70.0), (65.0, 95.0, 90.0, 50.0), (285.0, 150.0, 90.0, 50.0)],
+        0,
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_BLOCKED))
+def test_reselected_ends_match_everywhere(api: Any, window: Any, qapp: Any, name: str) -> None:
+    """選び直した端点が、画面・モデル・エージェント・SVG・削除後の固定点で一致する。"""
+    boxes, first, second = _BLOCKED[name]
+    api.create_objects(
+        items=[
+            {"type": "rect", "ref": f"r{i}", "x": x, "y": y, "width": w, "height": h}
+            for i, (x, y, w, h) in enumerate(boxes)
+        ],
+        connections=[{"source_ref": f"r{first}", "target_ref": f"r{second}"}],
+    )
+    qapp.processEvents()
+    document = api._document
+    conn = next(o for o in document.objects if o.type == "connector")
+    item = window.scene.item_for(conn)
+    screen = list(item._points)
+    ends = (screen[0], screen[-1])
+    # 障害物を見ない既定の組とは違う端点になっている。
+    sets = [
+        anchor_set_for_object(document.object_by_id(oid), document)
+        for oid in (conn.source_id, conn.target_id)
+    ]
+    default = connector_route(conn, sets[0], sets[1], [])
+    assert (default[0], default[-1]) != ends
+
+    assert (tuple(conn.source_point), tuple(conn.target_point)) == ends
+    assert connector_endpoints_from_model(document, conn) == ends
+    properties = api.get_scene(ids=[conn.id], detail="full")["objects"][0]["properties"]
+    assert (tuple(properties["source_point"]), tuple(properties["target_point"])) == ends
+    axis, _start, _end = arrow_axis(
+        screen, conn.arrow_start, conn.arrow_end, conn.arrow_size, conn.stroke_width
+    )
+    d = segments_to_svg_d(rounded_path(axis, conn.corner_radius), _fmt)
+    assert f'<path d="{d}"' in document_to_svg(document)
+
+    target_id = conn.target_id
+    window._edit.delete_objects([document.object_by_id(target_id)])
+    qapp.processEvents()
+    assert conn.target_id is None
+    assert tuple(conn.target_point) == ends[1]

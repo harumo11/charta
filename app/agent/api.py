@@ -54,9 +54,7 @@ from app.export.png_exporter import export_png
 from app.export.svg_exporter import document_to_svg, export_svg
 from app.graphics import diagnostics
 from app.graphics.routing import (
-    anchor_set_for_object,
     connector_endpoints_from_model,
-    connector_ends,
     connector_route_bounding_box,
     line_endpoints_from_model,
     resolved_bounding_box,
@@ -1154,19 +1152,11 @@ class AgentAPI:
                     values[f"{side}_id"] = ref_to_id[ref]
             obj = new_object("connector", document.new_id(), **values)
             # 端点座標を先に解いておく（rebind 前でも幾何が正しくなるように）。
-            # document を渡すことで、接続先が接着済みの line/arrow（項目8）の
-            # 場合もその実効端点まで連鎖して解決する。
-            src_set = anchor_set_for_object(
-                document.object_by_id(obj.source_id) if obj.source_id is not None else None,
-                document,
-            )
-            tgt_set = anchor_set_for_object(
-                document.object_by_id(obj.target_id) if obj.target_id is not None else None,
-                document,
-            )
-            source, target = connector_ends(obj, src_set, tgt_set)
-            obj.source_point = list(source.point)
-            obj.target_point = list(target.point)
+            # 画面と同じ解き方（接着済みの line/arrow への連鎖と、障害物による辺の
+            # 選び直しを含む）を使う。
+            source_point, target_point = connector_endpoints_from_model(document, obj)
+            obj.source_point = list(source_point)
+            obj.target_point = list(target_point)
             macro.push(AddObjectCommand(document, obj, text=UNDO_PREFIX + "コネクタを作成"))
             created.append(obj)
         return created

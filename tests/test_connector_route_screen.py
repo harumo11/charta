@@ -233,3 +233,49 @@ def test_route_change_keeps_scene_index_valid(window: Any, qapp: Any) -> None:
     qapp.processEvents()
     for dx in range(-600, 1100, 100):
         window.scene.items(QRectF(float(dx), -400.0, 120.0, 1200.0))
+
+
+def _blocked_pipeline(window: Any) -> tuple[list[RectObject], ConnectorObject, Any]:
+    """横一列 6 個で、戻り線 5→1 の既定の組がふさがれて選び直される配置。"""
+    rects = [_add_rect(window, 30.0 + i * 200.0, 120.0, 130.0) for i in range(6)]
+    conn = _add_connector(
+        window,
+        source_id=rects[5].id,
+        target_id=rects[1].id,
+        source_anchor="nearest",
+        target_anchor="nearest",
+    )
+    return rects, conn, window.scene.item_for(conn)
+
+
+def test_box_drag_equals_drop_when_the_sides_are_reselected(window: Any, qapp: Any) -> None:
+    rects, conn, item = _blocked_pipeline(window)
+    qapp.processEvents()
+    moved = rects[5]
+    before = list(item._points)
+    assert before[0] == (moved.x + 65.0, moved.y)  # 上辺（選び直した組）
+
+    box_item = window.scene.item_for(moved)
+    box_item.setPos(box_item.pos().x() + 20.0, box_item.pos().y() + 10.0)
+    live = list(item._points)
+    assert live != before and moved.x == 1030.0  # モデルは未確定
+
+    window.undo_stack.push(
+        SetGeometryCommand(
+            window.scene.document, moved, {"x": 1050.0, "y": 130.0}, {"x": 1030.0, "y": 120.0}
+        )
+    )
+    qapp.processEvents()
+    assert item._points == live == _expected(window, conn)
+
+
+def test_endpoint_drag_from_reselected_sides_equals_release(window: Any, qapp: Any) -> None:
+    rects, conn, item = _blocked_pipeline(window)
+    qapp.processEvents()
+    item.setSelected(True)
+    item.drag_endpoint("target", (500.0, 320.0))
+    preview = list(item._points)
+    item.commit_endpoint_drop("target", preview[-1])
+    qapp.processEvents()
+    assert conn.target_id is None
+    assert item._points == preview == _expected(window, conn)
