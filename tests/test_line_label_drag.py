@@ -431,5 +431,6 @@ def test_context_menu_and_cursor_on_the_grab_item(win: Any) -> None:
     w = win
     obj, item = _add(w, "line", label_offset=[0.0, -40.0])
     (handle,) = _label_handles(w, item)
-    assert handle.cursor().shape() == Qt.CursorShape.SizeAllCursor
+    _event(w, MOVE, _center(w, item), NOB, NOB)
+    assert w.view.viewport().cursor().shape() == Qt.CursorShape.SizeAllCursor
     assert w._topmost_object_at(item.label_rect().center()) is obj

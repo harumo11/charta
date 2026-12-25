@@ -137,7 +137,8 @@ def test_handle_exists_only_while_there_is_a_label(win: Any, type_name: str) -> 
     _assert_on_label(w, item)
     assert len(_handles(w, item)) == count + 1
     (handle,) = _label_handles(w, item)
-    assert handle.zValue() > HANDLE_LAYER_Z
+    # 線のすぐ上（手前のオブジェクトより下）。
+    assert item.zValue() < handle.zValue() < item.zValue() + 1 < HANDLE_LAYER_Z
     _set(w, obj, "label", "")
     assert _label_handles(w, item) == [] and len(_handles(w, item)) == count
     _undo(w)

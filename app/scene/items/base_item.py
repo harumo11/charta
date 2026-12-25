@@ -31,6 +31,8 @@ _HANDLE_FOLLOW_CHANGES = (
     QGraphicsItem.GraphicsItemChange.ItemTransformHasChanged,
     QGraphicsItem.GraphicsItemChange.ItemVisibleHasChanged,
     QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged,
+    # ラベルの掴み用 item は持ち主の z に付いて動く。
+    QGraphicsItem.GraphicsItemChange.ItemZValueHasChanged,
 )
 
 

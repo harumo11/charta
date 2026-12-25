@@ -226,11 +226,8 @@ class _HandleItem(QGraphicsItem):
         # 非重複なので既定の1000のまま。
         # 層の基準は `HANDLE_LAYER_Z`（全ドキュメントオブジェクトの上）。端点ハンドルは
         # +1 して相対順（端点ハンドル > アンカードット）を従来どおり保つ。ラベルの
-        # ハンドルはその間（短いラベルを端へ寄せても端点は掴める）。
-        if role in ("source", "target", "p1", "p2"):
-            above = 1.0
-        else:
-            above = 0.5 if role == "label" else 0.0
+        # 掴み用 item だけはこの層に置かない（`_LabelGrabItem.set_box`）。
+        above = 1.0 if role in ("source", "target", "p1", "p2") else 0.0
         self.setZValue(HANDLE_LAYER_Z + above)
         cursor = _CURSOR_FOR_ROLE.get(role)
         if cursor is None and role.startswith("anchor:"):
@@ -330,6 +327,14 @@ class _LabelGrabItem(_HandleItem):
 
     他のハンドルと違いシーン寸法（ズームで拡大縮小する）。press/move/release の転送・
     `owner_item`・`active_handle_owner`・`detach` は `_HandleItem` のまま。
+
+    これだけは最前面レイヤーではなく、持ち主の線のすぐ上（線の z + 0.5）に置く。手前の
+    オブジェクトは Qt の重なり順のまま、枠を上から覆い、クリック・右クリック・
+    ダブルクリックも先に受ける（手前の形とのパス演算はしない。手描きの筆跡では
+    1 回に数十秒かかり、斜めの線では結果が欠けた）。
+
+    カーソルは常設しない。Qt は「カーソル下でカーソルを持つ最初の item」を重なりに
+    関係なく使うので、掴める所にある間だけ `CanvasView` が `set_hovered` で付ける。
     """
 
     #: 基底の `__init__` 中に `boundingRect` が呼ばれても動くようクラス既定値を持つ。
@@ -338,6 +343,7 @@ class _LabelGrabItem(_HandleItem):
     def __init__(self, owner: Any, parent_item: QGraphicsItem) -> None:
         super().__init__(owner, "label", parent_item)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, False)
+        self.unsetCursor()
 
     def set_box(self, rect: QRectF) -> None:
         """所有者ローカル座標の矩形 `rect` に重ねる。"""
@@ -346,6 +352,15 @@ class _LabelGrabItem(_HandleItem):
             self.prepareGeometryChange()
             self._box = box
         self.place(rect.center())
+        # z 順の変更は `BaseItem.itemChange` 経由でここへ来る。
+        self.setZValue(self.owner_item.zValue() + 0.5)
+
+    def set_hovered(self, hovered: bool) -> None:
+        """掴める所にポインタがある間だけ移動カーソルを持つ。"""
+        if hovered:
+            self.setCursor(_CURSOR_FOR_ROLE["label"])
+        else:
+            self.unsetCursor()
 
     def boundingRect(self) -> QRectF:
         return self._box
@@ -366,6 +381,8 @@ class _LabelGrabItem(_HandleItem):
         ):
             event.ignore()  # 下の線の item へ渡す
             return
+        # 未選択の線を押した場合はホバーを経ずに現れるので、ここでも付ける。
+        self.set_hovered(True)
         super().mousePressEvent(event)
 
 

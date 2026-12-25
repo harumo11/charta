@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import shiboken6
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
@@ -103,6 +104,8 @@ class CanvasView(QGraphicsView):
         # 手ぶれで寸法が押下位置へ飛んでしまう）。
         self._grip_grab_offset: tuple[float, float] | None = None
         self._grip_hover: bool = False
+        # 移動カーソルを持たせているラベルの掴み用 item。
+        self._hovered_label: QGraphicsItem | None = None
 
         # Alt 押下中は吸着をすべて無視する（要望2）。`_last_mouse_pos` は最後に見た
         # マウスの viewport 座標、`_left_down` は左ボタン押下中か。Alt の keyPress/
@@ -1329,13 +1332,31 @@ class CanvasView(QGraphicsView):
             or event.modifiers() & Qt.KeyboardModifier.ControlModifier
         ):
             return False
+        grab = self._label_grab_at(event)
+        if grab is None:
+            return False
+        signal.emit(grab.owner_item.obj)
+        return True
+
+    def _label_grab_at(self, event: QMouseEvent) -> QGraphicsItem | None:
+        """左押下が線のラベルの掴み用 item に届く位置なら、その item を返す。"""
+        scene = self.scene()
+        if scene is None:
+            return None
         top = topmost_item_at(
             scene, self.mapToScene(event.pos()), event, button=Qt.MouseButton.LeftButton
         )
-        if getattr(top, "role", None) != "label":
-            return False
-        signal.emit(top.owner_item.obj)
-        return True
+        return top if getattr(top, "role", None) == "label" else None
+
+    def _update_label_cursor(self, event: QMouseEvent) -> None:
+        """掴める所にある間だけ、掴み用 item に移動カーソルを持たせる。"""
+        grab = None if self._space_panning else self._label_grab_at(event)
+        previous = self._hovered_label
+        if previous is not None and previous is not grab and shiboken6.isValid(previous):
+            previous.set_hovered(False)
+        if grab is not None:
+            grab.set_hovered(True)
+        self._hovered_label = grab
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._sync_snap_bypass(event.modifiers())
@@ -1396,6 +1417,7 @@ class CanvasView(QGraphicsView):
         # カーソルが SizeFDiag に化けないようにするため。
         if event.buttons() == Qt.MouseButton.NoButton:
             self._update_grip_cursor(event.position().toPoint())
+            self._update_label_cursor(event)
 
         # グループ枠（§F-3、round2 finding #3）: ライブドラッグ/リサイズ/回転は
         # モデルに触れないため、#5 が model-change 経路に足した repaint は

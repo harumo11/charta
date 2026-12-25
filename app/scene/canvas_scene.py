@@ -328,7 +328,7 @@ class CanvasScene(QGraphicsScene):
         """
         self._group_revalidate_pending = False
         self._exit_entered_group_if_too_small()
-        self._expand_group_selection()
+        self._expand_group_selection(notify=True)
 
     def _schedule_connector_reroute(self) -> None:
         """orthogonal コネクタの経路再計算を予約する（同一ターン内は 1 回にまとめる）。
@@ -836,7 +836,7 @@ class CanvasScene(QGraphicsScene):
         →（この時点の自動解除は「これから選択を丸ごと差し替える」ので無害）→
         `set_entered_group()` → `_expanding_selection` ガード下で `setSelected`
         の連続呼び出し（個々の呼び出しごとの展開を抑止）→ 最後に 1 回だけ
-        `_expand_group_selection()` を呼んで確定させる、の順を守る。
+        `selectionChanged` を出して展開を確定させる、の順を守る。
         """
         target_group_id: int | None = None
         touched_group_ids = {o.group_id for o in objs if o.group_id is not None}
@@ -857,19 +857,29 @@ class CanvasScene(QGraphicsScene):
             if subset_ids and subset_ids < full_members:
                 target_group_id = group_id
 
+        # 1 個ずつ `selectionChanged` を出すと、パネルが選択数ぶん作り直される。
+        # 途中は止めて、最後に 1 回だけ出す（展開もその中で走る）。
+        before = self.selectedItems()
+        blocked = self.blockSignals(True)
         self.clearSelection()
+        self.blockSignals(blocked)
         self.set_entered_group(target_group_id)
         self._expanding_selection = True
+        blocked = self.blockSignals(True)
         try:
             for obj in objs:
                 item = self._items.get(obj.id)
                 if item is not None:
                     item.setSelected(True)
         finally:
+            self.blockSignals(blocked)
             self._expanding_selection = False
-        self._expand_group_selection()
+        if before or self.selectedItems():
+            self.selectionChanged.emit()
+        else:
+            self._expand_group_selection(notify=True)
 
-    def _expand_group_selection(self) -> None:
+    def _expand_group_selection(self, *, notify: bool = False) -> None:
         """選択された item が group_id を持つ場合、同一グループの全 item を選択に加える。
 
         `_expanding_selection` で再入を防止する（`setSelected` が本メソッドの
@@ -878,6 +888,10 @@ class CanvasScene(QGraphicsScene):
         は展開対象から除く——これがグループ内個別編集の要（メンバー単体の選択を
         維持できる）。選択が「入っている」グループのメンバーを 1 つも含まなく
         なったら（空選択を含む）、自動的にそのグループから出る（契約 §F-1）。
+
+        展開中は `selectionChanged` を出さない。`selectionChanged` のスロットとして
+        呼ばれた場合は、後続の購読者が展開後の選択を見る。直接呼ぶ側は
+        `notify=True` で、展開があったときだけ 1 回出させる。
         """
         if self._expanding_selection:
             return
@@ -907,11 +921,15 @@ class CanvasScene(QGraphicsScene):
         if not to_select:
             return
         self._expanding_selection = True
+        blocked = self.blockSignals(True)
         try:
             for item in to_select:
                 item.setSelected(True)
         finally:
+            self.blockSignals(blocked)
             self._expanding_selection = False
+        if notify and not blocked:
+            self.selectionChanged.emit()
 
     def _sync_label_grabs(self, *_args: object) -> None:
         """線のラベルの掴み用 item を、選択数と「入っているグループ」の変化に追従させる。

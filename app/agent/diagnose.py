@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from app.graphics import boxes as bx
 from app.graphics import diagnostics
@@ -39,13 +42,21 @@ CHECK_NAMES = diagnostics.CHECK_NAMES
 #: 文字採寸が必要な検査。これ以外しか要求されていないなら採寸しない。
 _CHECKS_NEEDING_TEXT_METRICS = frozenset({"text_overflow"})
 #: 線のラベルの箱（採寸が要る）を見る検査。
-_CHECKS_NEEDING_LABEL_BOX = frozenset({"offscreen", "clipped", "overlap", "occluded"})
+_CHECKS_NEEDING_LABEL_BOX = frozenset({"offscreen", "clipped", "overlap", "occluded", "small_text"})
 
 #: 修正案の位置が、図形・アートボードの端・線との間に空ける余裕(px)。接続先が
 #: 1px 動いただけで同じ所見が戻らないようにする。
 _LABEL_CLEARANCE_PX = 3.0
 #: 修正案の候補の元にする図形の数の上限（ラベルに近い順）。
 _LABEL_MAX_NEIGHBORS = 30
+#: 1 回の `with_suggestions` で「他の線やラベルにも掛からない移し先」を探す計算量の
+#: 上限（候補数 × 突き合わせる線分とラベルの数の総和）。GUI スレッドを固めないため。
+#: 図形を欠かない移し先の有無はこの上限に関係なく全候補を見るので、使い切っても
+#: 案は出る（他の線やラベルを避けなくなるだけ）。時間でなく数で切るので結果は決定的。
+_LABEL_SEARCH_BUDGET = 30_000_000
+#: 移し先の候補をまとめて判定する数。多くは最初の数個で決まるので小さく始めて 4 倍ずつ増やす。
+_LABEL_FIRST_CHUNK = 32
+_LABEL_MAX_CHUNK = 256
 
 _TEXTUAL_TYPES = frozenset({"text", "math"})
 #: 線に付いて動くラベルを持てる型。
@@ -93,12 +104,13 @@ def _object_snapshot(
         has_text = has_label(obj)
     label_box = None
     label_points: tuple[tuple[float, float], ...] = ()
-    if measure_labels and has_text:
+    # ラベルの無い線の経路も採る（ラベルの移し先がその線を消さないようにするため）。
+    if measure_labels and labeled:
         from app.export.line_label import label_path, label_text_object
 
         points = label_path(document, obj)
         label_points = tuple((float(p[0]), float(p[1])) for p in points)
-        tobj = label_text_object(obj, points)
+        tobj = label_text_object(obj, points) if has_text else None
         if tobj is not None:
             label_box = (tobj.x, tobj.y, tobj.width, tobj.height)
     return diagnostics.ObjectSnapshot(
@@ -143,6 +155,12 @@ def build_snapshot(
     enabled = set(CHECK_NAMES if checks is None else checks)
     measure_text = bool(enabled & _CHECKS_NEEDING_TEXT_METRICS)
     measure_labels = bool(enabled & _CHECKS_NEEDING_LABEL_BOX)
+    if measure_labels:
+        from app.export.line_label import has_label
+
+        measure_labels = any(
+            obj.type in _LINE_LABEL_TYPES and has_label(obj) for obj in document.objects
+        )
     artboard = document.artboard
     return diagnostics.DocumentSnapshot(
         artboard=diagnostics.ArtboardSnapshot(
@@ -228,7 +246,9 @@ def _object(snapshot: diagnostics.DocumentSnapshot, oid: Any) -> diagnostics.Obj
 
 
 def suggest_fix(
-    finding: dict[str, Any], snapshot: diagnostics.DocumentSnapshot
+    finding: dict[str, Any],
+    snapshot: diagnostics.DocumentSnapshot,
+    planner: _LabelPlanner | None = None,
 ) -> dict[str, Any] | None:
     """所見 1 件に対する `{tool, arguments, note}`。作れなければ None。
 
@@ -244,7 +264,7 @@ def suggest_fix(
 
     # 線のラベルの所見は `label_*` を直す（line/connector に font_size / color は無い）。
     if finding.get("part") == "label":
-        return _suggest_label_fix(code, obj, snapshot)
+        return _suggest_label_fix(code, obj, planner or _LabelPlanner(snapshot))
 
     if code == "offscreen":
         x, y, w, h = obj.box
@@ -466,19 +486,26 @@ def _readable_font_size(current: float, artboard: diagnostics.ArtboardSnapshot) 
 
 
 def _suggest_label_fix(
-    code: Any, obj: diagnostics.ObjectSnapshot, snapshot: diagnostics.DocumentSnapshot
+    code: Any, obj: diagnostics.ObjectSnapshot, planner: _LabelPlanner
 ) -> dict[str, Any] | None:
     """線のラベルの所見に対する修正案。"""
-    artboard = snapshot.artboard
     if code in ("offscreen", "clipped", "occluded", "overlap"):
         # 重なりは、図形を欠かない位置が無ければ直らないので案を出さない。
-        return _suggest_label_move(obj, snapshot, require_clear=code == "overlap")
+        return planner.move(obj, require_clear=code == "overlap")
     if code == "small_text":
-        font_size = _readable_font_size(obj.label_font_size, artboard)
+        font_size = _readable_font_size(obj.label_font_size, planner.snapshot.artboard)
         if font_size is None:
             return None
         item: dict[str, Any] = {"id": obj.id, "label_font_size": font_size}
         note = f"出力実寸で {diagnostics.MIN_EFFECTIVE_PT}pt になる label_font_size にします"
+        # 大きくした箱が線を隠すか図形を欠くなら、同じ呼び出しで移し先も直す。
+        planner.enlarge(obj, font_size / obj.label_font_size if obj.label_font_size > 0 else 1.0)
+        placement = None if planner.fits_in_place(obj) else planner.place(obj)
+        if placement is not None:
+            _tier, position, offset = placement
+            item["label_position"] = position
+            item["label_offset"] = list(offset)
+            note += "（大きくした箱に合わせて位置も直します）"
     elif code == "low_contrast" and obj.label_background is not None:
         from app.graphics import legibility
 
@@ -491,26 +518,25 @@ def _suggest_label_fix(
 
 def _label_candidates(
     obj: diagnostics.ObjectSnapshot,
+    size: tuple[float, float],
     artboard: diagnostics.ArtboardSnapshot,
     obstacles: list[diagnostics.Box],
-) -> list[tuple[float, tuple[float, float]]]:
-    """ラベルの移し先の候補 `(position, offset)`。いまの位置と線に近い順。
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """ラベルの移し先の候補。いまの位置と線に近い順の `(position, offset, 中心)`。
 
     線の上、線の上下左右に箱の半分＋線幅の半分＋余白だけ離した位置、近くの図形の
-    上下左右へ抜けた位置を作り、アートボードの内側へ寄せる。
+    上下左右へ抜けた位置を作り、アートボードの内側へ寄せる。返す値は丸め済み
+    （送る値そのもので判定するため）。
     """
     assert obj.label_box is not None
     x, y, w, h = obj.label_box
     current = (x + w / 2.0, y + h / 2.0)
+    w, h = size
     margin = max(obj.arrow_size / 2.0, 4.0) + _LABEL_CLEARANCE_PX
     off_x = w / 2.0 + obj.line_width / 2.0 + margin
     off_y = h / 2.0 + obj.line_width / 2.0 + margin
     gap = _LABEL_CLEARANCE_PX + 1.0
-    inset_x = w / 2.0 + _LABEL_CLEARANCE_PX
-    inset_y = h / 2.0 + _LABEL_CLEARANCE_PX
-
-    def clamp(value: float, inset: float, size: float) -> float:
-        return min(max(value, inset), size - inset)
+    inset = np.array([w / 2.0 + _LABEL_CLEARANCE_PX, h / 2.0 + _LABEL_CLEARANCE_PX])
 
     def distance(box: diagnostics.Box) -> float:
         bx_, by_, bw, bh = box
@@ -519,96 +545,389 @@ def _label_candidates(
             max(by_ - current[1], 0.0, current[1] - by_ - bh),
         )
 
-    neighbors = sorted(obstacles, key=distance)[:_LABEL_MAX_NEIGHBORS]
+    neighbors = np.array(
+        sorted(obstacles, key=distance)[:_LABEL_MAX_NEIGHBORS], dtype=float
+    ).reshape(-1, 4)
     nearest_t, _offset = project_onto_polyline(obj.label_points, current)
-    scored: list[tuple[float, float, tuple[float, float]]] = []
-    for t in [nearest_t] + [i / 20.0 for i in range(21)]:
-        ax, ay = label_anchor(obj.label_points, t, (0.0, 0.0))
-        centers = [
-            current,
-            (ax, ay),
-            (ax, ay - off_y),
-            (ax, ay + off_y),
-            (ax - off_x, ay),
-            (ax + off_x, ay),
-        ]
-        for bx_, by_, bw, bh in neighbors:
-            centers += [
-                (ax, by_ - h / 2.0 - gap),
-                (ax, by_ + bh + h / 2.0 + gap),
-                (bx_ - w / 2.0 - gap, ay),
-                (bx_ + bw + w / 2.0 + gap, ay),
-            ]
-        for cx, cy in centers:
-            center = (
-                clamp(cx, inset_x, artboard.width_px),
-                clamp(cy, inset_y, artboard.height_px),
-            )
-            offset = (center[0] - ax, center[1] - ay)
-            score = math.dist(center, current) + math.hypot(*offset)
-            scored.append((score, t, offset))
-    scored.sort(key=lambda item: item[0])
-    return [(t, offset) for _score, t, offset in scored]
+    ts = np.round([nearest_t] + [i / 20.0 for i in range(21)], 4)
+    anchors = np.array([label_anchor(obj.label_points, float(t), (0.0, 0.0)) for t in ts])
+    ax, ay = anchors[:, :1], anchors[:, 1:]
+    nx, ny, nw, nh = neighbors.T
+    n = len(neighbors)
+    base_x = np.hstack([np.full_like(ax, current[0]), ax, ax, ax, ax - off_x, ax + off_x])  # (T, 6)
+    base_y = np.hstack([np.full_like(ay, current[1]), ay, ay - off_y, ay + off_y, ay, ay])
+    near_x = np.stack(
+        [
+            np.repeat(ax, n, axis=1),
+            np.repeat(ax, n, axis=1),
+            np.tile(nx - w / 2.0 - gap, (len(ts), 1)),
+            np.tile(nx + nw + w / 2.0 + gap, (len(ts), 1)),
+        ],
+        axis=2,
+    ).reshape(len(ts), -1)
+    near_y = np.stack(
+        [
+            np.tile(ny - h / 2.0 - gap, (len(ts), 1)),
+            np.tile(ny + nh + h / 2.0 + gap, (len(ts), 1)),
+            np.repeat(ay, n, axis=1),
+            np.repeat(ay, n, axis=1),
+        ],
+        axis=2,
+    ).reshape(len(ts), -1)
+    centers = np.stack([np.hstack([base_x, near_x]), np.hstack([base_y, near_y])], axis=2)
+    per_t = centers.shape[1]
+    centers = centers.reshape(-1, 2)
+    limit = np.array([artboard.width_px, artboard.height_px]) - inset
+    centers = np.minimum(np.maximum(centers, inset), limit)
+    positions = np.repeat(ts, per_t)
+    anchor = np.repeat(anchors, per_t, axis=0)
+    offsets = centers - anchor
+    score = np.hypot(*(centers - np.array(current)).T) + np.hypot(*offsets.T)
+    order = np.argsort(score, kind="stable")
+    offsets = np.round(offsets[order], 1) + 0.0
+    return positions[order], offsets, anchor[order] + offsets
 
 
-def _suggest_label_move(
-    obj: diagnostics.ObjectSnapshot,
-    snapshot: diagnostics.DocumentSnapshot,
-    *,
-    require_clear: bool,
-) -> dict[str, Any] | None:
-    """はみ出し・線隠し・図形の欠けを解消する `label_position` / `label_offset`。
+def _overlaps(boxes: np.ndarray, others: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """`boxes` (N,4) と `others` (M,4)（どちらも x0,y0,x1,y1）の重なりと内包の (N,M)。
 
-    候補は**丸めた後の値で箱を作り直して**確かめたものだけを返す。条件は
-    (a) アートボードに収まる、(b) 線を隠さない、(c) 図形を部分的に欠かない。
-    (c) を満たす候補が無いときは、`require_clear` でなければ (a)(b) だけで選ぶ。
-    無ければ None。
+    判定は `diagnostics.box_cuts` と同じ許容量。
     """
-    if obj.label_box is None or not obj.label_points:
-        return None
-    artboard = snapshot.artboard
-    _x, _y, w, h = obj.label_box
-    obstacles = [
-        bx.rotated_aabb(o.box, o.rotation)
-        for o in snapshot.objects
-        if o.id != obj.id and diagnostics.label_obstacle(o)
-    ]
-    candidates = _label_candidates(obj, artboard, obstacles)
-    opaque = diagnostics.label_opaque(obj)
-    tol = diagnostics.CLIP_TOLERANCE_PX
+    tol = diagnostics.LABEL_OVERLAP_TOLERANCE_PX
+    # 長さ 2 の軸を `np.all` で畳むと遅いので、成分ごとに書く。
+    x0, y0, x1, y1 = (boxes[:, i, None] for i in range(4))
+    ox0, oy0, ox1, oy1 = (others[:, i] for i in range(4))
+    overlap = (np.minimum(x1, ox1) - np.maximum(x0, ox0) > tol) & (
+        np.minimum(y1, oy1) - np.maximum(y0, oy0) > tol
+    )
+    inside = (x0 >= ox0 - tol) & (y0 >= oy0 - tol) & (x1 <= ox1 + tol) & (y1 <= oy1 + tol)
+    return overlap, inside
 
-    def fits(position: float, offset: tuple[float, float], pad: float, clear: bool) -> bool:
-        cx, cy = label_anchor(obj.label_points, position, offset)
-        box = (cx - w / 2.0 - pad, cy - h / 2.0 - pad, w + 2.0 * pad, h + 2.0 * pad)
-        return (
+
+def _segments_cross(boxes: np.ndarray, segments: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """各箱に、線分 (S,4: x0,y0,x1,y1) のどれかが掛かるか（線幅の半分を含む。N,）。"""
+    low = boxes[:, None, :2] - half[None, :, None]
+    high = boxes[:, None, 2:] + half[None, :, None]
+    start = segments[None, :, :2]
+    delta = segments[None, :, 2:] - start
+    with np.errstate(divide="ignore", invalid="ignore"):
+        a = (low - start) / delta
+        b = (high - start) / delta
+    flat = delta == 0.0
+    within = (start >= low) & (start <= high)
+    enter = np.where(flat, np.where(within, -np.inf, np.inf), np.minimum(a, b))
+    leave = np.where(flat, np.where(within, np.inf, -np.inf), np.maximum(a, b))
+    t0 = np.maximum(enter.max(axis=2), 0.0)
+    t1 = np.minimum(leave.min(axis=2), 1.0)
+    length = np.hypot(delta[..., 0], delta[..., 1])
+    inside = np.clip(t1 - t0, 0.0, None) * length
+    return np.any(inside > diagnostics.LABEL_OVERLAP_TOLERANCE_PX, axis=1)
+
+
+def _within(
+    items: np.ndarray, low: np.ndarray, high: np.ndarray, lo: np.ndarray, hi: np.ndarray
+) -> np.ndarray:
+    """範囲 [lo, hi] に掛かる行だけを返す。"""
+    return items[np.all(high >= lo, axis=1) & np.all(low <= hi, axis=1)]
+
+
+def _unclashed(
+    boxes: np.ndarray,
+    indices: np.ndarray,
+    labels: np.ndarray,
+    segments: np.ndarray,
+    half: np.ndarray,
+) -> np.ndarray:
+    """`indices` のうち、その箱 `boxes` が他のラベルにも線分にも掛からないもの。"""
+    clash = np.any(_overlaps(boxes, labels)[0], axis=1)
+    if len(segments):
+        clash |= _segments_cross(boxes, segments, half)
+    return indices[~clash]
+
+
+class _LabelPlanner:
+    """ラベルの移し先を決める。1 回の `with_suggestions` の間だけ生きる。
+
+    - 同じラベルは 1 回だけ探索する（所見が何件あっても同じ案になる）。
+    - 先に決めた移し先は、後のラベルの障害物に加える。
+    - 他の線やラベルを避ける探索の総量は `_LABEL_SEARCH_BUDGET` まで。残りを
+      まだ探索していないラベルで等分するので、先頭のラベルが使い切ることはない。
+    """
+
+    def __init__(self, snapshot: diagnostics.DocumentSnapshot) -> None:
+        self.snapshot = snapshot
+        self.budget = _LABEL_SEARCH_BUDGET
+        #: (id, いまの寸法か) -> 探索結果。
+        self._found: dict[tuple[int, bool], tuple[int, float, tuple[float, float]] | None] = {}
+        self._sizes: dict[int, tuple[float, float]] = {}
+        self._placed: dict[int, diagnostics.Box] = {}
+        self._shapes = [
+            (o.id, bx.rotated_aabb(o.box, o.rotation))
+            for o in snapshot.objects
+            if diagnostics.label_obstacle(o)
+        ]
+        self._labels = [
+            (o.id, o.label_box)
+            for o in snapshot.objects
+            if o.visible and o.label_box is not None and o.opacity > 0.0
+        ]
+        segments: list[tuple[float, float, float, float]] = []
+        half: list[float] = []
+        owners: list[int] = []
+        for o in snapshot.objects:
+            if not (o.visible and o.line_stroked and o.opacity > 0.0 and o.label_points):
+                continue
+            for (x0, y0), (x1, y1) in zip(o.label_points, o.label_points[1:], strict=False):
+                segments.append((x0, y0, x1, y1))
+                half.append(o.line_width / 2.0)
+                owners.append(o.id)
+        self._segments = np.array(segments, dtype=float).reshape(-1, 4)
+        self._half = np.array(half, dtype=float)
+        self._owners = np.array(owners, dtype=int)
+        self._unsearched = len(self._labels)
+
+    def enlarge(self, obj: diagnostics.ObjectSnapshot, scale: float) -> None:
+        """`obj` のラベルを `scale` 倍にする前提で以後の判定をする（寸法は比率の見積り）。"""
+        if obj.label_box is None or obj.id in self._sizes or scale <= 1.0:
+            return
+        _x, _y, w, h = obj.label_box
+        self._sizes[obj.id] = (math.ceil(w * scale) + 1.0, math.ceil(h * scale) + 1.0)
+        self._found.pop((obj.id, True), None)
+
+    def _size(self, obj: diagnostics.ObjectSnapshot) -> tuple[float, float]:
+        assert obj.label_box is not None
+        return self._sizes.get(obj.id, (obj.label_box[2], obj.label_box[3]))
+
+    def _clashes(self, obj: diagnostics.ObjectSnapshot, box: diagnostics.Box) -> bool:
+        """`box` が、他のラベル（先に決めた移し先を含む）か他の線に掛かるか。"""
+        labels = np.array(
+            [b for oid, b in self._labels if oid != obj.id]
+            + [b for oid, b in self._placed.items() if oid != obj.id],
+            dtype=float,
+        ).reshape(-1, 4)
+        labels[:, 2:] += labels[:, :2]
+        keep = self._owners != obj.id
+        if not diagnostics.label_opaque(obj):
+            keep = np.zeros(len(keep), dtype=bool)
+        one = np.array([[box[0], box[1], box[0] + box[2], box[1] + box[3]]], dtype=float)
+        free = _unclashed(one, np.array([0]), labels, self._segments[keep], self._half[keep])
+        return len(free) == 0
+
+    def fits_in_place(self, obj: diagnostics.ObjectSnapshot) -> bool:
+        """いまの位置のまま、アートボードに収まり、線を隠さず、図形を欠かず、
+        大きくしたことで他の線やラベルに新しく掛からないか。"""
+        if obj.label_box is None:
+            return True
+        x, y, w, h = obj.label_box
+        new_w, new_h = self._size(obj)
+        box = (x + (w - new_w) / 2.0, y + (h - new_h) / 2.0, new_w, new_h)
+        artboard = self.snapshot.artboard
+        tol = diagnostics.CLIP_TOLERANCE_PX
+        fits = (
             box[0] >= -tol
             and box[1] >= -tol
-            and box[0] + box[2] <= artboard.width_px + tol
-            and box[1] + box[3] <= artboard.height_px + tol
+            and box[0] + new_w <= artboard.width_px + tol
+            and box[1] + new_h <= artboard.height_px + tol
             and not diagnostics.label_hides_line(obj, box)
-            and not (clear and opaque and any(diagnostics.box_cuts(box, o) for o in obstacles))
+            and not (
+                diagnostics.label_opaque(obj)
+                and any(diagnostics.box_cuts(box, o) for oid, o in self._shapes if oid != obj.id)
+            )
+            # 元から掛かっているものは、ここでは直さない（移動の所見の役目）。
+            and not (self._clashes(obj, box) and not self._clashes(obj, obj.label_box))
         )
+        if fits:
+            # 後のラベルの探索から、大きくした後の箱が見えるようにする。
+            self._placed[obj.id] = box
+        return fits
 
-    for clear in (True,) if require_clear else (True, False):
-        for pad in (_LABEL_CLEARANCE_PX, 0.0):
-            for t, (dx, dy) in candidates:
-                t, offset = round(t, 4), (round(dx, 1) + 0.0, round(dy, 1) + 0.0)
-                if not fits(t, offset, pad, clear):
-                    continue
-                note = "ラベルをアートボードに収まり、線を隠さない位置へ移します"
-                if clear:
-                    note = "ラベルをアートボードに収まり、線を隠さず、図形を欠かない位置へ移します"
-                item = {"id": obj.id, "label_position": t, "label_offset": list(offset)}
-                return {"tool": "update_objects", "arguments": {"items": [item]}, "note": note}
-    return None
+    def move(
+        self, obj: diagnostics.ObjectSnapshot, *, require_clear: bool
+    ) -> dict[str, Any] | None:
+        """はみ出し・線隠し・図形の欠けを解消する `label_position` / `label_offset`。"""
+
+        def usable(placement: tuple[int, float, tuple[float, float]] | None) -> bool:
+            return placement is not None and not (require_clear and placement[0] > 1)
+
+        placement = self.place(obj)
+        if not usable(placement) and obj.id in self._sizes:
+            # 大きくした後の寸法では置き場が無いなら、いまの寸法で直せる案を出す。
+            placement = self.place(obj, current_size=True)
+        if placement is None or not usable(placement):
+            return None
+        tier, position, offset = placement
+        note = "ラベルをアートボードに収まり、線を隠さない位置へ移します"
+        if tier == 1:
+            note = "ラベルをアートボードに収まり、線を隠さず、図形を欠かない位置へ移します"
+        elif tier == 0:
+            note = (
+                "ラベルをアートボードに収まり、線を隠さず、図形を欠かず、"
+                "他の線やラベルに掛からない位置へ移します"
+            )
+        item = {"id": obj.id, "label_position": position, "label_offset": list(offset)}
+        return {"tool": "update_objects", "arguments": {"items": [item]}, "note": note}
+
+    def place(
+        self, obj: diagnostics.ObjectSnapshot, *, current_size: bool = False
+    ) -> tuple[int, float, tuple[float, float]] | None:
+        """`(段, position, offset)`。段が小さいほど良い。どれも満たせなければ None。
+
+        全ての段で (a) アートボードに収まる、(b) 自分の線を隠さない。段 1 はさらに
+        (c) 図形を部分的に欠かない。段 0 はさらに、他の線と他のラベルに掛からない。
+        """
+        if obj.label_box is None or not obj.label_points:
+            return None
+        key = (obj.id, current_size or obj.id not in self._sizes)
+        if key not in self._found:
+            self._found[key] = self._search(obj, current_size=key[1])
+        return self._found[key]
+
+    def _search(
+        self, obj: diagnostics.ObjectSnapshot, *, current_size: bool
+    ) -> tuple[int, float, tuple[float, float]] | None:
+        # 全ラベルを 1 回ずつ探索した後の追加の探索は、図形と線隠しだけを見る。
+        share = max(self.budget, 0) // self._unsearched if self._unsearched > 0 else 0
+        self._unsearched -= 1
+        assert obj.label_box is not None
+        w, h = obj.label_box[2:] if current_size else self._size(obj)
+        artboard = self.snapshot.artboard
+        shapes = [box for oid, box in self._shapes if oid != obj.id]
+        positions, offsets, centers = _label_candidates(obj, (w, h), artboard, shapes)
+        opaque = diagnostics.label_opaque(obj)
+        pads = (_LABEL_CLEARANCE_PX, 0.0)
+        tol = diagnostics.CLIP_TOLERANCE_PX
+        limit = np.array([artboard.width_px, artboard.height_px]) + tol
+        reach = np.array([w / 2.0 + pads[0], h / 2.0 + pads[0]])
+
+        def as_corners(rects: list[diagnostics.Box]) -> np.ndarray:
+            a = np.array(rects, dtype=float).reshape(-1, 4)
+            a[:, 2:] += a[:, :2]
+            return a
+
+        def boxes_at(indices: np.ndarray, pad: float) -> np.ndarray:
+            extent = np.array([w / 2.0 + pad, h / 2.0 + pad])
+            return np.hstack([centers[indices] - extent, centers[indices] + extent])
+
+        def first_visible(indices: np.ndarray, pad: float) -> int | None:
+            """`indices`（近い順）のうち、自分の線を隠さない最初の候補。"""
+            for i in indices:
+                cx, cy = centers[i]
+                box = (cx - w / 2.0 - pad, cy - h / 2.0 - pad, w + 2.0 * pad, h + 2.0 * pad)
+                if not diagnostics.label_hides_line(obj, tuple(float(v) for v in box)):
+                    return int(i)
+            return None
+
+        # (a) アートボードに収まる候補と、そのうち (c) 図形を欠かない候補（全候補を見る）。
+        everything = np.arange(len(positions))
+        lo, hi = centers.min(axis=0) - reach, centers.max(axis=0) + reach
+        shape_array = as_corners(shapes if opaque else [])
+        shape_array = _within(shape_array, shape_array[:, :2], shape_array[:, 2:], lo, hi)
+        inside: list[np.ndarray] = []
+        clear: list[np.ndarray] = []
+        for pad in pads:
+            boxes = boxes_at(everything, pad)
+            fits = np.all(boxes[:, :2] >= -tol, axis=1) & np.all(boxes[:, 2:] <= limit, axis=1)
+            overlap, contained = _overlaps(boxes, shape_array)
+            inside.append(np.flatnonzero(fits))
+            clear.append(np.flatnonzero(fits & ~np.any(overlap & ~contained, axis=1)))
+
+        found = self._search_unobstructed(obj, clear, boxes_at, first_visible, share)
+        if found is not None:
+            return self._choose(obj, (w, h), positions, offsets, 0, found)
+        for tier, group in ((1, clear), (2, inside)):
+            for pad, indices in zip(pads, group, strict=True):
+                index = first_visible(indices, pad)
+                if index is not None:
+                    return self._choose(obj, (w, h), positions, offsets, tier, index)
+        return None
+
+    def _search_unobstructed(
+        self,
+        obj: diagnostics.ObjectSnapshot,
+        clear: list[np.ndarray],
+        boxes_at: Callable[[np.ndarray, float], np.ndarray],
+        first_visible: Callable[[np.ndarray, float], int | None],
+        share: int,
+    ) -> int | None:
+        """図形を欠かない候補のうち、他の線やラベルにも掛からないものの番号。
+
+        余白ありを優先する。持ち分 `share` を使い切ったら打ち切る。
+        """
+        label_array = np.array(
+            [box for oid, box in self._labels if oid != obj.id]
+            + [box for oid, box in self._placed.items() if oid != obj.id],
+            dtype=float,
+        ).reshape(-1, 4)
+        label_array[:, 2:] += label_array[:, :2]
+        keep = self._owners != obj.id
+        if not diagnostics.label_opaque(obj):
+            keep = np.zeros(len(keep), dtype=bool)
+        segments, half = self._segments[keep], self._half[keep]
+        low = np.minimum(segments[:, :2], segments[:, 2:]) - half[:, None]
+        high = np.maximum(segments[:, :2], segments[:, 2:]) + half[:, None]
+
+        candidates = clear[1]  # 余白なしで欠かない候補（余白ありの候補を含む）
+        fallback: int | None = None
+        spent, begin, size = 0, 0, _LABEL_FIRST_CHUNK
+        while begin < len(candidates) and spent < share:
+            chunk = candidates[begin : begin + size]
+            # このまとまりの候補が届く範囲の障害物だけに絞る。
+            boxes = boxes_at(chunk, _LABEL_CLEARANCE_PX)
+            lo, hi = boxes[:, :2].min(axis=0), boxes[:, 2:].max(axis=0)
+            near_labels = _within(label_array, label_array[:, :2], label_array[:, 2:], lo, hi)
+            near = np.all(high >= lo, axis=1) & np.all(low <= hi, axis=1)
+            near_segments, near_half = segments[near], half[near]
+
+            obstacles = (near_labels, near_segments, near_half)
+            loose = _unclashed(boxes_at(chunk, 0.0), chunk, *obstacles)
+            roomy = loose[np.isin(loose, clear[0])]
+            padded = _unclashed(boxes_at(roomy, _LABEL_CLEARANCE_PX), roomy, *obstacles)
+            index = first_visible(padded, _LABEL_CLEARANCE_PX)
+            if index is not None:
+                self.budget -= spent
+                return index
+            if fallback is None:
+                fallback = first_visible(loose, 0.0)
+            spent += len(chunk) * (8 + len(near_labels) + 4 * len(near_segments))
+            begin += size
+            size = min(size * 4, _LABEL_MAX_CHUNK)
+        self.budget -= spent
+        return fallback
+
+    def _choose(
+        self,
+        obj: diagnostics.ObjectSnapshot,
+        size: tuple[float, float],
+        positions: np.ndarray,
+        offsets: np.ndarray,
+        tier: int,
+        index: int,
+    ) -> tuple[int, float, tuple[float, float]]:
+        position = float(positions[index])
+        offset = (float(offsets[index, 0]), float(offsets[index, 1]))
+        cx, cy = label_anchor(obj.label_points, position, offset)
+        w, h = size
+        self._placed[obj.id] = (cx - w / 2.0, cy - h / 2.0, w, h)
+        return tier, position, offset
 
 
 def with_suggestions(
     findings: list[dict[str, Any]], snapshot: diagnostics.DocumentSnapshot
 ) -> list[dict[str, Any]]:
     """各所見に `corrected_call` を添えて返す（元の所見は書き換えない）。"""
+    planner = _LabelPlanner(snapshot)
+    # 文字を大きくするラベルは、移動の案も大きくした後の寸法で作る。
+    for finding in findings:
+        if finding.get("part") != "label" or finding.get("code") != "small_text":
+            continue
+        obj = _object(snapshot, finding.get("id"))
+        if obj is None or obj.label_font_size <= 0.0:
+            continue
+        font_size = _readable_font_size(obj.label_font_size, snapshot.artboard)
+        if font_size is not None:
+            planner.enlarge(obj, font_size / obj.label_font_size)
     enriched: list[dict[str, Any]] = []
     for finding in findings:
-        corrected = suggest_fix(finding, snapshot)
+        corrected = suggest_fix(finding, snapshot, planner)
         enriched.append(finding if corrected is None else {**finding, "corrected_call": corrected})
     return enriched
