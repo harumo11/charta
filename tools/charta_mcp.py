@@ -743,7 +743,7 @@ def connect_objects(
     source_anchor / target_anchor を明示して分ける
     （例: 戻りは top → top、分岐は right → left）。
     接続先の箱のすぐ上・下（12px 以内）に置いた背景なしの text（キャプション）は、
-    その箱から出入りする線がまっすぐ横切る（背景を付けた text・箱の横の text・見出しは避ける）。
+    その箱から出入りする線がまっすぐ横切る（背景を付けた text・見出しは避ける）。
     `label` で線に付いて動くラベルを付ける（例: `{"source_id": 3, "target_id": 5,
     "label": "yes"}`。空白だけはラベルなし。`label_position` は 0〜1、`label_offset` は
     `[dx, dy]`(px)・+y が下（線の上側は dy が負）、`label_bold` / `label_italic` は bool、

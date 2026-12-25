@@ -104,7 +104,7 @@ def collect_obstacles(
     戻り値の `attached` に入れる。条件は、背景が無く、余白つきの箱がちょうど片方の
     接続先の箱（箱型）に重なり、`_is_caption` を満たすこと。辺の中点の真ん前をよけると
     線が縁を這って矢じりが収まらないので、その箱から出る・入る区間だけは横切ってよい。
-    見出し・箱の横の text・背景つき・2 つの接続先に挟まれた text は普通の障害物。
+    見出し・背景つき・2 つの接続先に挟まれた text は普通の障害物。
     **経路が text の `background` に依存する**ので、背景色の変更でも経路を引き直す
     （`canvas_scene._REROUTE_TRIGGER_KEYS`）。
 
@@ -159,21 +159,18 @@ CAPTION_MIN_HEIGHT = 60.0
 def _is_caption(text: Box, own: Box, padding: float) -> bool:
     """接続先の箱 `own` に接した text が、箱に付いたラベルかキャプションか。
 
-    - 箱に重なる text（箱の上に置いたラベル）: 幅と高さが箱 + `2 * padding` 以下。
-    - 箱のすぐ上・下の text（キャプション）: 中心の x が箱の幅の範囲にあり、高さが
-      `max(箱の高さ, CAPTION_MIN_HEIGHT) + 2 * padding` 以下。幅は問わない（既定の 18pt では
-      「n = 20, p < 0.05」が 163px あり、幅 120px の箱より広い。幅で切ると、線が箱と
-      キャプションの 2〜4px のすき間を這った）。箱 3 個にまたがる見出しは、中心が端の箱の
-      範囲に無いので当てはまらない。
-    - 箱の横の text は当てはまらない（横に出る線が文字を端から端まで貫くため）。
+    次のどちらかを満たすもの:
+
+    - 幅と高さが箱 + `2 * padding` 以下（箱に重ねたラベル、箱より小さいキャプション）。
+    - 中心の x が箱の幅の範囲にあり、高さが `max(箱の高さ, CAPTION_MIN_HEIGHT) + 2 * padding`
+      以下（箱のすぐ上・下の、箱より広いキャプション。既定の 18pt では「n = 20, p < 0.05」が
+      163px あり、幅 120px の箱より広い。幅で切ると、線が箱とキャプションの 2〜4px の
+      すき間を這った）。箱 3 個にまたがる見出しは、中心が端の箱の範囲に無いので当てはまらない。
     """
-    tx, ty, tw, th = text
-    ox, oy, ow, oh = own
-    if bx.boxes_overlap(text, own):
-        return tw <= ow + 2.0 * padding + bx.EPS and th <= oh + 2.0 * padding + bx.EPS
-    beside = ty < oy + oh and ty + th > oy  # 縦の範囲が重なる = 箱の横にある
-    if beside:
-        return False
+    tx, _ty, tw, th = text
+    ox, _oy, ow, oh = own
+    if tw <= ow + 2.0 * padding + bx.EPS and th <= oh + 2.0 * padding + bx.EPS:
+        return True
     center = tx + tw / 2.0
     if not (ox - bx.EPS <= center <= ox + ow + bx.EPS):
         return False

@@ -1337,16 +1337,20 @@ def test_a_caption_wider_than_its_box_is_still_a_caption() -> None:
     assert model_connector_route(document, conn) == [(260.0, 160.0), (260.0, 320.0)]
 
 
-def test_text_beside_the_box_and_tall_text_are_ordinary_obstacles() -> None:
-    # 箱の横の text: 横に出る線が文字を端から端まで貫くので、キャプション扱いにしない。
-    document, conn = _caption_document((326.0, 116.0, 70.0, 28.0))
-    assert len(avoid.collect_obstacles(document, conn)) == 1
+def test_large_text_touching_the_box_is_an_ordinary_obstacle() -> None:
     # 箱の下の、3 行を超える高さの段落。
     document, conn = _caption_document((200.0, 166.0, 120.0, 100.0))
     assert len(avoid.collect_obstacles(document, conn)) == 1
-    # 中心が箱の幅の範囲に無い（隣へずれた）text。
-    document, conn = _caption_document((330.0, 166.0, 120.0, 28.0))
+    # 箱より広く、中心が箱の幅の範囲に無い（隣へずれた）text。
+    document, conn = _caption_document((330.0, 166.0, 150.0, 28.0))
     assert len(avoid.collect_obstacles(document, conn)) == 1
+    # 箱の横の、箱より背の高い注記。
+    document, conn = _caption_document((326.0, 60.0, 70.0, 140.0))
+    assert len(avoid.collect_obstacles(document, conn)) == 1
+    # 箱の横の小さい text は接した text（箱 + 24px に収まる）。
+    document, conn = _caption_document((326.0, 116.0, 70.0, 28.0))
+    obstacles = avoid.collect_obstacles(document, conn)
+    assert list(obstacles) == [] and len(obstacles.attached) == 1
 
 
 def test_the_other_ends_caption_is_not_crossed_sideways() -> None:
