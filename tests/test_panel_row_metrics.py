@@ -125,6 +125,9 @@ _OBJECT_KWARGS: dict[str, dict[str, Any]] = {
     "curve": dict(x=0, y=0, width=10, height=10, points=[[0, 0], [0.5, 1], [1, 0]]),
 }
 _OBJECT_TYPES: tuple[str, ...] = tuple(_OBJECT_KWARGS)
+# 線の 3 型はラベルがあるときだけ 6 行（ステッパー・フォント・色 2 個を含む）が増える。
+for _kind in ("line", "arrow", "connector"):
+    _OBJECT_KWARGS[f"{_kind}_labeled"] = dict(_OBJECT_KWARGS[_kind], label="x")
 # 行高/中心の各テストが回すケース: 全オブジェクト種別 + artboard(未選択) +
 # multi(複数選択・rect+rect) + multi_text(複数選択・text+text、フォントコンボと
 # トグル行の混在描画) + group(グループ全体選択、X/Y平行移動フォーム)。
@@ -134,12 +137,16 @@ _OBJECT_TYPES: tuple[str, ...] = tuple(_OBJECT_KWARGS)
 # （項目8の X/Y 平行移動、findings #1/#10 が対象にした「選択したままグループ化」
 # 経路の行）もケースが無かった。ミューテーションテストで実際に検出漏れになる
 # ことを確認済み（scratchpad の検証記録参照）。
-_ALL_CASES: tuple[str, ...] = _OBJECT_TYPES + ("artboard", "multi", "multi_text", "group")
+_ALL_CASES: tuple[str, ...] = tuple(_OBJECT_KWARGS) + ("artboard", "multi", "multi_text", "group")
 
 
 def _make_and_select(env: dict[str, Any], obj_type: str) -> Any:
     scene = env["scene"]
-    obj = new_object(obj_type, id=scene.document.new_id(), **_OBJECT_KWARGS[obj_type])
+    obj = new_object(
+        obj_type.removesuffix("_labeled"),
+        id=scene.document.new_id(),
+        **_OBJECT_KWARGS[obj_type],
+    )
     _add(env, obj)
     _select_only(env, obj)
     return obj
@@ -429,7 +436,7 @@ def test_every_prop_kind_is_exercised_by_the_metrics_cases() -> None:
     # その型が既存の kind しか使わなければ検出できない、というレビュー所見）。
     # 型集合そのものの一致も併せて要求することで、`_OBJECT_KWARGS` への
     # 追記漏れ自体を検出できるようにする。
-    assert set(_OBJECT_KWARGS) == set(PROPERTIES), (
+    assert set(_OBJECT_TYPES) == set(PROPERTIES), (
         "test_panel_row_metrics の _OBJECT_KWARGS が PROPERTIES の型集合と一致していない"
         "（新しいオブジェクト型を追加したら _OBJECT_KWARGS にもコンストラクタ引数を追記すること）"
     )

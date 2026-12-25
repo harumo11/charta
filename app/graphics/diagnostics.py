@@ -20,7 +20,7 @@
 | `clipped` | 一部がアートボードからはみ出しており、書き出すと切れる |
 | `degenerate` | 幅か高さが 0 で見えない |
 | `overlap` | オブジェクト同士が部分的に重なっている |
-| `occluded` | 不透明なオブジェクトに完全に覆われている |
+| `occluded` | 不透明なオブジェクトに完全に覆われている／線が自分のラベルに隠れている |
 | `text_overflow` | 文字が自分の箱／ラベル先の図形からあふれている |
 | `low_contrast` | 文字色と背景色のコントラストが WCAG AA を下回る |
 | `small_text` | 出力実寸で小さすぎる |
@@ -38,6 +38,7 @@ from typing import Any
 
 from app.graphics import boxes as bx
 from app.graphics import legibility
+from app.graphics.polyline import length_outside_box, polyline_length
 from app.graphics.strokes import FILL_TYPES, is_stroked
 
 Box = tuple[float, float, float, float]
@@ -67,6 +68,11 @@ OVERFLOW_TOLERANCE_PX = 1.0
 #: アートボード境界からのはみ出しをこの px 未満なら黙る
 #: （端にぴったり合わせた配置を「切れている」と言わないため）。
 CLIP_TOLERANCE_PX = 0.5
+
+#: 線のラベルが線を隠しているとみなすのは、箱の外に残る線が矢じりサイズのこの倍
+#: （最小 `LABEL_MIN_VISIBLE_PX`）を下回り、かつ線の半分以上が箱の下にあるとき。
+LABEL_MIN_VISIBLE_ARROWS = 2.0
+LABEL_MIN_VISIBLE_PX = 16.0
 
 #: 文字がその図形の「ラベル」だとみなすのに必要な、図形内に入っている面積の比。
 #: 中心が乗っているだけで判定すると、上を流れてきただけの注釈を誤ってラベル扱いする。
@@ -127,6 +133,11 @@ class ObjectSnapshot:
     label_color: str | None = None
     #: ラベルの背景色。None は背景なし。
     label_background: str | None = None
+    #: ラベルの箱 (x, y, w, h) とその経路。GUI スレッドで採寸する（該当する検査が
+    #: 要求されたときだけ）。
+    label_box: Box | None = None
+    label_points: tuple[tuple[float, float], ...] = ()
+    arrow_size: float = 0.0
 
     @property
     def areal(self) -> bool:
@@ -208,6 +219,74 @@ def labels_shape(text: ObjectSnapshot, shape: ObjectSnapshot) -> bool:
 # --------------------------------------------------------------------------
 
 
+def label_hides_line(obj: ObjectSnapshot, box: Box) -> bool:
+    """`box` に置いたラベルが、線（と矢じり）をほぼ隠してしまうか。
+
+    背景なし・半透明のラベルは線が透けて見えるので対象外。
+    """
+    if not obj.label_background or obj.opacity < OPAQUE_THRESHOLD:
+        return False
+    total = polyline_length(obj.label_points)
+    outside = length_outside_box(obj.label_points, box)
+    needed = max(LABEL_MIN_VISIBLE_ARROWS * obj.arrow_size, LABEL_MIN_VISIBLE_PX)
+    return total > 0.0 and outside < needed and outside <= total / 2.0
+
+
+def _overflow(box: Box, width: float, height: float) -> dict[str, float]:
+    x, y, w, h = box
+    return {
+        "left": max(0.0, -x),
+        "top": max(0.0, -y),
+        "right": max(0.0, (x + w) - width),
+        "bottom": max(0.0, (y + h) - height),
+    }
+
+
+def _sides(over: dict[str, float]) -> str:
+    return "・".join(
+        f"{_SIDE_LABELS[side]}に {amount:.0f}px"
+        for side, amount in over.items()
+        if amount > CLIP_TOLERANCE_PX
+    )
+
+
+def _label_bounds_findings(
+    obj: ObjectSnapshot, aw: float, ah: float, *, offscreen: bool, clipped: bool
+) -> list[dict[str, Any]]:
+    """線のラベルの箱のはみ出し（線自体がはみ出していないときだけ呼ぶ）。"""
+    if obj.label_box is None:
+        return []
+    x, y, w, h = obj.label_box
+    if x + w < 0.0 or y + h < 0.0 or x > aw or y > ah:
+        if not offscreen:
+            return []
+        return [
+            _finding(
+                "offscreen",
+                obj,
+                f"オブジェクト {obj.id} ({obj.type}) のラベルはアートボードの外にあり、"
+                "描画されません",
+                part="label",
+                bbox=[x, y, w, h],
+            )
+        ]
+    over = _overflow(obj.label_box, aw, ah)
+    if not clipped or max(over.values()) <= CLIP_TOLERANCE_PX:
+        return []
+    return [
+        _finding(
+            "clipped",
+            obj,
+            f"オブジェクト {obj.id} ({obj.type}) のラベルがアートボードから {_sides(over)} "
+            "はみ出しており、書き出すと切れます",
+            part="label",
+            overflow={k: round(v, 2) for k, v in over.items()},
+            bbox=[x, y, w, h],
+            fits=w <= aw + CLIP_TOLERANCE_PX and h <= ah + CLIP_TOLERANCE_PX,
+        )
+    ]
+
+
 def check_bounds(
     snapshot: DocumentSnapshot, *, offscreen: bool, degenerate: bool, clipped: bool
 ) -> list[dict]:
@@ -240,6 +319,11 @@ def check_bounds(
                     )
                 )
             continue
+        # 線自体がはみ出していればそちらだけを報告する（線を直すとラベルも動く）。
+        if max(_overflow((x, y, w, h), aw, ah).values()) <= CLIP_TOLERANCE_PX:
+            findings.extend(
+                _label_bounds_findings(obj, aw, ah, offscreen=offscreen, clipped=clipped)
+            )
         if degenerate and obj.areal and (obj.box[2] <= 0.0 or obj.box[3] <= 0.0):
             findings.append(
                 _finding(
@@ -254,19 +338,10 @@ def check_bounds(
             continue
         if not clipped:
             continue
-        over = {
-            "left": max(0.0, -x),
-            "top": max(0.0, -y),
-            "right": max(0.0, (x + w) - aw),
-            "bottom": max(0.0, (y + h) - ah),
-        }
+        over = _overflow((x, y, w, h), aw, ah)
         if max(over.values()) <= CLIP_TOLERANCE_PX:
             continue  # 端にぴったり接しているだけは切れていない
-        sides = "・".join(
-            f"{_SIDE_LABELS[side]}に {amount:.0f}px"
-            for side, amount in over.items()
-            if amount > CLIP_TOLERANCE_PX
-        )
+        sides = _sides(over)
         findings.append(
             _finding(
                 "clipped",
@@ -320,6 +395,21 @@ def check_invisible(snapshot: DocumentSnapshot, *, invisible: bool) -> list[dict
             )
         )
     return findings
+
+
+def check_label_cover(snapshot: DocumentSnapshot) -> list[dict]:
+    """線が自分のラベルに隠れている（`occluded`、`part="label"`）。"""
+    return [
+        _finding(
+            "occluded",
+            obj,
+            f"オブジェクト {obj.id} ({obj.type}) の線と矢じりは、自分のラベルの背景に"
+            "ほぼ隠れて見えません",
+            part="label",
+        )
+        for obj in snapshot.objects
+        if obj.visible and obj.label_box is not None and label_hides_line(obj, obj.label_box)
+    ]
 
 
 def check_overlap(snapshot: DocumentSnapshot, *, overlap: bool, occluded: bool) -> list[dict]:
@@ -733,6 +823,8 @@ def analyze(
         overlap="overlap" in enabled,
         occluded="occluded" in enabled,
     )
+    if "occluded" in enabled:
+        findings += check_label_cover(snapshot)
     findings += check_text(
         snapshot,
         text_overflow="text_overflow" in enabled,

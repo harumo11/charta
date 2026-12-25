@@ -1927,7 +1927,8 @@ class ToolManager(QObject):
                 ):
                     return obj
                 continue
-            if item.shape().contains(item.mapFromScene(scene_pos)):
+            hit = getattr(item, "connect_shape", item.shape)()
+            if hit.contains(item.mapFromScene(scene_pos)):
                 return obj
         return None
 

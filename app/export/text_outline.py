@@ -143,6 +143,17 @@ _LAYOUT_CACHE: dict[
 _LAYOUT_CACHE_MAX = 1024
 
 
+def normalize_text(text: str) -> str:
+    """改行の異体（CR・垂直タブ・U+2028/2029）を `\n` に、タブを空白にそろえる。
+
+    垂直タブは PowerPoint の段落内改行がクリップボードに残る形。XML 1.0 では禁止文字で、
+    そのまま出すと SVG 全体が開けなくなる。
+    """
+    for mark in ("\r\n", "\r", "\x0b", "\u2028", "\u2029"):
+        text = text.replace(mark, "\n")
+    return text.replace("\t", " ")
+
+
 def _compute_layout_lines_untrimmed(
     text: str, font: QFont, wrap_width: float, align: str
 ) -> tuple[list[tuple[str, float, float, float]], QFontMetricsF, float, float]:
@@ -157,7 +168,7 @@ def _compute_layout_lines_untrimmed(
     lines: list[tuple[str, float, float, float]] = []
     y = 0.0
     trim = 0.0
-    for p_index, paragraph in enumerate(text.replace("\t", " ").split("\n")):
+    for p_index, paragraph in enumerate(normalize_text(text).split("\n")):
         layout = QTextLayout(paragraph, font)
         layout.setTextOption(option)
         layout.beginLayout()

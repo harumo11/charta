@@ -296,6 +296,16 @@ def _wrong_geometry_error(type_name: str, key: str, obj_id: int | None) -> Field
     return error
 
 
+#: 線の 3 型に書こうとした text オブジェクト用のキーに対応する、ラベル側のキー。
+_LINE_LABEL_KEYS = {
+    "text": "label",
+    "font_size": "label_font_size",
+    "font_family": "label_font_family",
+    "color": "label_color",
+    "background": "label_background",
+}
+
+
 def validate_values(
     type_name: str,
     values: dict[str, Any],
@@ -315,7 +325,22 @@ def validate_values(
         prop = keys.get(key)
         if prop is None:
             owners = schema.types_with_key(key)
-            if owners:
+            label_key = _LINE_LABEL_KEYS.get(key)
+            if owners and label_key in keys:
+                # 曖昧一致ではなく確定した対応。text を重ねる方向へ誘導しない。
+                hint = "（線の色は stroke）" if key == "color" else ""
+                errors.append(
+                    _err(
+                        "key_not_on_type",
+                        key,
+                        f"{type_name} に {key!r} はありません。線の説明文は別の text ではなく "
+                        f"label に書きます（{key!r} に対応するのは {label_key!r}{hint}）",
+                        available_on=owners,
+                        allowed=sorted(editable),
+                        suggestion=label_key,
+                    )
+                )
+            elif owners:
                 # 別の型には実在するキー（例: connector に arrow_size）。
                 # ここで difflib の曖昧候補を出すと「近い名前」を正解だと信じて
                 # 再送 → また失敗、の往復を生む。型名という確実な情報だけ返す。

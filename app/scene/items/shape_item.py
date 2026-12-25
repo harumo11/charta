@@ -283,6 +283,15 @@ class LineItem(LineLabelMixin, BaseItem):
         )
         self._paint_label(painter)
 
+    def connect_shape(self) -> QPainterPath:
+        """接続先を拾うときの当たり判定 = `shape()` からラベルの箱を除いたもの。
+
+        ラベルは選択の対象だが接続先ではない（線から離したラベルが下の図形への接続を
+        横取りしたり、端点が線の上へ飛んだりしないように。§9.1「選択と接続は役割を分ける」）。
+        """
+        self.shape()  # キャッシュを最新にする
+        return self._line_only_shape
+
     def shape(self) -> QPainterPath:
         """当たり判定 = 実際に描かれるインク（軸＋矢じり）± 画面 4px（要望3）。
 
@@ -314,7 +323,9 @@ class LineItem(LineLabelMixin, BaseItem):
             max(float(self.obj.arrow_size), 0.0),
             tol,
         )
+        line_only = path
         path = self._with_label_shape(path)
+        self._line_only_shape = line_only
         self._shape_cache = (key, path)
         return path
 

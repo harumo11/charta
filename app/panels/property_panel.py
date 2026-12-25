@@ -36,7 +36,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFocusEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -220,6 +221,54 @@ def _spin_bounds(spec: PropSpec, decimals: int) -> tuple[float, float]:
     lo = -_SPIN_RANGE if spec.minimum is None else math.ceil(spec.minimum * scale - 1e-9) / scale
     hi = _SPIN_RANGE if spec.maximum is None else math.floor(spec.maximum * scale + 1e-9) / scale
     return lo, hi
+
+
+class _LabelLineEdit(QLineEdit):
+    """「ラベル」欄。Shift+Enter で改行を挿入する（text のキャンバス編集と同じ Enter 系）。
+
+    `return_to` がある間（ダブルクリックから来た編集）は、Enter で確定・Esc で取り消して
+    そこへフォーカスを戻す。戻さないと Ctrl+Z や Delete が欄に吸われ続ける。
+    """
+
+    return_to: QWidget | None = None
+    #: Esc で戻す値（最後にモデルから反映した文字列）。
+    model_text: str = ""
+
+    def event(self, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and self.return_to is not None
+            and event.key() == Qt.Key.Key_Escape
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.insert("\n")
+                return
+            super().keyPressEvent(event)  # editingFinished で確定する
+            self._leave()
+            return
+        if key == Qt.Key.Key_Escape and self.return_to is not None:
+            self.setText(self.model_text)
+            self._leave()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        super().focusOutEvent(event)
+        keep = (Qt.FocusReason.ActiveWindowFocusReason, Qt.FocusReason.PopupFocusReason)
+        if event.reason() not in keep:
+            self.return_to = None
+
+    def _leave(self) -> None:
+        target, self.return_to = self.return_to, None
+        if target is not None and shiboken6.isValid(target):
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
 
 
 class _MixedDoubleSpinBox(QDoubleSpinBox):
@@ -840,12 +889,18 @@ class PropertyPanel(QWidget):
         widget.show()
         widget.setFocus(Qt.FocusReason.OtherFocusReason)
 
-    def focus_field(self, key: str) -> bool:
-        """`key` の行へフォーカスを移し、行入力なら全選択する。行が無ければ False。"""
+    def focus_field(self, key: str, *, return_to: QWidget | None = None) -> bool:
+        """`key` の行へフォーカスを移し、行入力なら全選択する。行が無ければ False。
+
+        `return_to` を渡すと（キャンバスのダブルクリックから来た場合）、ラベル欄は
+        Enter で確定・Esc で取り消してそこへフォーカスを戻す。
+        """
         widget = self._field_widgets.get(key)
         if widget is None or not shiboken6.isValid(widget):
             return False
         self._give_focus(widget)
+        if isinstance(widget, _LabelLineEdit):
+            widget.return_to = return_to
         if isinstance(widget, (QLineEdit, QAbstractSpinBox)):
             widget.selectAll()
         # 作り直した直後はレイアウトが未確定なので、確定後にもう一度スクロールする。
@@ -1379,10 +1434,11 @@ class PropertyPanel(QWidget):
         return combo
 
     def _make_text_widget(self, obj: BaseObject, spec: PropSpec) -> QLineEdit:
-        line_edit = QLineEdit()
+        line_edit = _LabelLineEdit() if spec.key == "label" else QLineEdit()
         line_edit.blockSignals(True)
         line_edit.setText(str(getattr(obj, spec.key)))
         line_edit.blockSignals(False)
+        synced = [str(getattr(obj, spec.key))]  # 最後に欄へ反映したモデルの値
 
         def on_finished(
             obj: BaseObject = obj, spec: PropSpec = spec, le: QLineEdit = line_edit
@@ -1411,12 +1467,21 @@ class PropertyPanel(QWidget):
         ) -> None:
             if not shiboken6.isValid(le):
                 return
+            value = str(getattr(obj, spec.key))
+            # 入力中に無関係な変更（エージェント等）が来ても、未確定の入力は消さない。
+            if le.hasFocus() and le.isModified() and value == synced[0]:
+                return
+            synced[0] = value
+            if isinstance(le, _LabelLineEdit):
+                le.model_text = value
             le.blockSignals(True)
             try:
-                le.setText(str(getattr(obj, spec.key)))
+                le.setText(value)
             finally:
                 le.blockSignals(False)
 
+        if isinstance(line_edit, _LabelLineEdit):
+            line_edit.model_text = synced[0]
         self._updaters.append(update_widget)
         return line_edit
 

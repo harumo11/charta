@@ -14,8 +14,17 @@ from typing import Any
 
 from PySide6.QtGui import QFont
 
+from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import Point, label_anchor
+from app.graphics.routing import (
+    build_routing,
+    connector_endpoints_from_model,
+    line_endpoints_from_model,
+    resolved_bounding_box,
+)
 from app.model.objects import TextObject
+
+Box = tuple[float, float, float, float]
 
 LABEL_PAD_X = 4.0  # 背景の左右の余白(px)
 LABEL_PAD_Y = 2.0  # 背景の上下の余白(px)
@@ -23,7 +32,7 @@ LABEL_PAD_Y = 2.0  # 背景の上下の余白(px)
 
 def has_label(obj: Any) -> bool:
     """`label` フィールドを持ち、空でない。"""
-    return bool(getattr(obj, "label", ""))
+    return bool(getattr(obj, "label", None))
 
 
 def label_font(obj: Any) -> QFont:
@@ -37,6 +46,39 @@ def label_font(obj: Any) -> QFont:
     return font_for(
         TextObject(id=0, font_family=obj.label_font_family, font_size=obj.label_font_size)
     )
+
+
+def label_path(document: Any, obj: Any) -> list[Point]:
+    """line / arrow / connector の、モデルから解いたラベル用の経路（短縮・角丸の前）。"""
+    if obj.type == "connector":
+        src, tgt = connector_endpoints_from_model(document, obj)
+        obstacles = collect_obstacles(document, obj) if obj.routing == "orthogonal" else []
+        return build_routing(src, tgt, obj.routing, obstacles)
+    p1, p2 = line_endpoints_from_model(document, obj)
+    return [p1, p2]
+
+
+def model_label_box(document: Any, obj: Any) -> Box | None:
+    """モデルから求めたラベルの箱 `(x, y, w, h)`。ラベルが無ければ None。"""
+    if not has_label(obj):
+        return None
+    tobj = label_text_object(obj, label_path(document, obj))
+    return None if tobj is None else (tobj.x, tobj.y, tobj.width, tobj.height)
+
+
+def visual_bounding_box(document: Any, obj: Any) -> Box:
+    """見た目の外接矩形 = `resolved_bounding_box` とラベルの箱の和。
+
+    切り出し・ハイライトなど「写っているものを漏らさない」用途向け。整列・配置には
+    幾何だけの `resolved_bounding_box` を使うこと。
+    """
+    x, y, w, h = resolved_bounding_box(document, obj)
+    label = model_label_box(document, obj)
+    if label is None:
+        return (x, y, w, h)
+    lx, ly, lw, lh = label
+    x0, y0 = min(x, lx), min(y, ly)
+    return (x0, y0, max(x + w, lx + lw) - x0, max(y + h, ly + lh) - y0)
 
 
 def label_text_object(
@@ -55,7 +97,11 @@ def label_text_object(
         return None
     from app.scene.items.text_item import default_text_size
 
-    text_width, text_height = default_text_size(obj.label, label_font(obj))
+    # 行末の空白は中央揃えを空白の分だけずらし、SVG `<text>`（rstrip する）とも食い違う。
+    text = "\n".join(line.rstrip(" \t\r") for line in str(obj.label).split("\n"))
+    if not text.strip("\n"):
+        text = str(obj.label)  # 空白だけを削ると空テキストの最小寸法になり、箱が広がる
+    text_width, text_height = default_text_size(text, label_font(obj))
     width = text_width + 2 * LABEL_PAD_X
     height = text_height + 2 * LABEL_PAD_Y
     center_x, center_y = label_anchor(
@@ -69,10 +115,10 @@ def label_text_object(
         y=center_y - height / 2.0,
         width=width,
         height=height,
-        text=obj.label,
+        text=text,
         font_family=obj.label_font_family,
         font_size=obj.label_font_size,
-        color=obj.label_color,
+        color=obj.label_color or "#000000",
         background=obj.label_background,
         align="center",
         valign="middle",

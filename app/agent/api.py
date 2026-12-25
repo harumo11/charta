@@ -48,6 +48,7 @@ from app.commands.commands import (
     SetPropertyCommand,
     SetStylesCommand,
 )
+from app.export.line_label import has_label, model_label_box, visual_bounding_box
 from app.export.pdf_exporter import export_pdf
 from app.export.png_exporter import export_png
 from app.export.svg_exporter import document_to_svg, export_svg
@@ -462,6 +463,8 @@ class AgentAPI:
             for key in ("text", "latex", "src", "fill", "stroke", "stroke_width", "font_size"):
                 if hasattr(obj, key):
                     entry[key] = getattr(obj, key)
+            if has_label(obj):
+                entry["label"] = obj.label
             if obj.GEOMETRY == "endpoints":
                 p1, p2 = line_endpoints_from_model(document, obj)
                 entry["p1"] = list(p1)
@@ -510,7 +513,10 @@ class AgentAPI:
             rx, ry, rw, rh = (float(v) for v in intersecting)
             region = QRectF(rx, ry, rw, rh)
             objects = [
-                o for o in objects if region.intersects(QRectF(*resolved_bounding_box(document, o)))
+                o
+                for o in objects
+                if region.intersects(QRectF(*resolved_bounding_box(document, o)))
+                or ((box := model_label_box(document, o)) and region.intersects(QRectF(*box)))
             ]
 
         entries = [self._object_summary(o, detail) for o in objects]
@@ -2246,7 +2252,7 @@ class AgentAPI:
         objs = self._resolve_many(ids)
         self._clear_highlights()
         for obj in objs:
-            item = HighlightItem(resolved_bounding_box(self._document, obj), label or str(obj.id))
+            item = HighlightItem(visual_bounding_box(self._document, obj), label or str(obj.id))
             self._scene.addItem(item)
             self._highlight_items.append(item)
         duration = max(500, min(30_000, int(duration_ms)))
@@ -2376,6 +2382,10 @@ def _format_outline(document: Document, entries: list[dict[str, Any]]) -> str:
             geom = f"p1={tuple(entry['p1'])} p2={tuple(entry['p2'])}"
         elif "source_id" in entry:
             geom = f"{entry['source_id']} -> {entry['target_id']} ({entry['routing']})"
+        label = entry.get("label") or entry.get("properties", {}).get("label")
+        if label:
+            short = label if len(label) <= 24 else label[:23] + "…"
+            geom += f" label={short!r}"
         lines.append(
             f"{entry['z_index']:<3} {entry['id']:<5} {entry['type']:<10} "
             f"{(entry['name'] or '-')[:14]:<14} {geom}"

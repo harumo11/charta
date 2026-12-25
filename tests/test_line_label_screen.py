@@ -390,9 +390,12 @@ def test_rows_appear_and_disappear_on_commit(window: Any, type_name: str, key: Q
     assert set(ROWS) <= set(panel.keys_in_form())
     assert window.undo_stack.count() == count + 1
     focused = QApplication.focusWidget()
-    assert focused is not None and panel.isAncestorOf(focused)
+    assert focused is not None
     if key == Qt.Key.Key_Return:
-        assert focused is panel.field_widget_for("label")
+        # ダブルクリックから来た編集は Enter でキャンバスへ戻る（Ctrl+Z / Delete が効く）。
+        assert focused is window.view
+    else:
+        assert panel.isAncestorOf(focused)
 
     assert panel.focus_field("label")
     field = panel.field_widget_for("label")

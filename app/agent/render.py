@@ -25,6 +25,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 
 from app.agent import paths
+from app.export.line_label import visual_bounding_box
 from app.graphics.routing import (
     connector_endpoints_from_model,
     line_endpoints_from_model,
@@ -108,7 +109,7 @@ def union_region(document: Document, object_ids: list[int], padding: float = 24.
     for oid in object_ids:
         obj = document.object_by_id(oid)
         if obj is not None:
-            boxes.append(resolved_bounding_box(document, obj))
+            boxes.append(visual_bounding_box(document, obj))
     if not boxes:
         return None
     x0 = min(b[0] for b in boxes) - padding

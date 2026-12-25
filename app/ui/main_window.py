@@ -475,7 +475,7 @@ class MainWindow(QMainWindow):
             self.scene.select_exactly([obj])
         if self._property_dock.isHidden():
             self._property_dock.show()
-        self.property_panel.focus_field("label")
+        self.property_panel.focus_field("label", return_to=self.view)
 
     def _on_undo_index_changed(self, _idx: int) -> None:
         self.property_panel.on_selection_changed()

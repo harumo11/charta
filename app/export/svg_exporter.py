@@ -23,7 +23,7 @@ from xml.sax.saxutils import escape, quoteattr
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QFont, QFontInfo, QPainterPath
 
-from app.export.line_label import label_text_object
+from app.export.line_label import label_path, label_text_object
 from app.export.text_outline import text_to_path, valign_offset, wrapped_lines
 from app.graphics import curves
 from app.graphics.arrows import (
@@ -32,12 +32,9 @@ from app.graphics.arrows import (
     open_segment_ends,
     triangle_points,
 )
-from app.graphics.avoid import collect_obstacles
 from app.graphics.image_pipeline import processed_png_base64
 from app.graphics.polyline import Head, Point, arrow_axis, rounded_path, segments_to_svg_d
 from app.graphics.routing import (
-    build_routing,
-    connector_endpoints_from_model,
     line_endpoints_from_model,
 )
 from app.graphics.strokes import is_stroked
@@ -142,6 +139,10 @@ def qpainterpath_to_svg_path_d(path: QPainterPath) -> str:
 # --------------------------------------------------------------------------
 # box 幾何オブジェクト（rect/ellipse/text/image/freehand）の g ラップ
 # --------------------------------------------------------------------------
+
+
+#: XML 1.0 に書けない文字（出力するとファイル全体が開けなくなる）。
+_XML_ILLEGAL_RE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
 def _group_open(x: float, y: float, w: float, h: float, rotation: float, opacity: float) -> str:
@@ -391,12 +392,9 @@ def _render_connector(document: Document, obj: BaseObject, outline_text: bool = 
     エージェント向けレンダリングの注釈オーバーレイも同じ関数を使うので、
     SVG と画面注釈で座標がずれない。
     """
-    src_pt, tgt_pt = connector_endpoints_from_model(document, obj)
-    # orthogonal は間にある図形を避ける。障害物の収集は `collect_obstacles` を
-    # キャンバス側（connector_item）と共有する — 別々に集めると同じ図で
-    # 画面と SVG の経路が食い違う（唯一の真実源を分岐させない、の一部）。
-    obstacles = collect_obstacles(document, obj) if obj.routing == "orthogonal" else []
-    points = build_routing(src_pt, tgt_pt, obj.routing, obstacles)
+    # 経路の解き方（障害物の回避を含む）は `label_path` に一本化してある。診断や
+    # 切り出しと同じ関数なので、ラベルの位置が経路ごとに食い違わない。
+    points = label_path(document, obj)
 
     arrow_size = max(float(obj.arrow_size), 0.0)
     axis, start, end = arrow_axis(
@@ -509,8 +507,8 @@ def _render_text(obj: BaseObject, outline_text: bool, element_opacity: float | N
     # center/right 揃えがスペース分ずれる。行頭・行中の空白は xml:space="preserve"
     # で保持する（折返し行の字下げ・連続スペースが SVG の既定空白処理で潰れないように）。
     tspans = "".join(
-        f'<tspan x="{_fmt(x)}" y="{_fmt(offset + top + ascent)}">{escape(line_text.rstrip())}'
-        "</tspan>"
+        f'<tspan x="{_fmt(x)}" y="{_fmt(offset + top + ascent)}">'
+        f'{escape(_XML_ILLEGAL_RE.sub("", line_text.rstrip()))}</tspan>'
         for line_text, _natural_width, top, ascent in lines
     )
     text_el = (

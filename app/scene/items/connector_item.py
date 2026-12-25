@@ -358,7 +358,8 @@ class ConnectorItem(LineLabelMixin, BaseItem):
                 ):
                     return item
                 continue
-            if item.shape().contains(item.mapFromScene(scene_pos)):
+            hit = getattr(item, "connect_shape", item.shape)()
+            if hit.contains(item.mapFromScene(scene_pos)):
                 return item
         return None
 

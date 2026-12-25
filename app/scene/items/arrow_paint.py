@@ -15,7 +15,14 @@ from collections.abc import Sequence
 from typing import Any
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainterPath, QPainterPathStroker, QPen
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QPainterPath,
+    QPainterPathStroker,
+    QPen,
+    QTransform,
+)
 
 from app.graphics.arrows import (
     STROKED_HEADS,
@@ -65,7 +72,7 @@ def paint_line(
         ink = QPainterPath()
         ink.setFillRule(Qt.FillRule.WindingFill)
         if body is not None and stroked:
-            ink.addPath(QPainterPathStroker(body_pen).createStroke(body))
+            ink.addPath(_stroke_outline(body_pen, body))
         for shape, (tip, direction) in shown:
             add_head(ink, shape, tip, direction, size, width, width)
         painter.setPen(QPen(Qt.PenStyle.NoPen))
@@ -81,6 +88,26 @@ def paint_line(
         painter.drawPath(body)
     for shape, (tip, direction) in shown:
         paint_arrowhead(painter, QPointF(*tip), direction, shape, size, pen, color)
+
+
+#: 破線の輪郭を作るときの拡大率（`_stroke_outline`）。
+_DASH_STROKE_SCALE = 32.0
+
+
+def _stroke_outline(pen: QPen, path: QPainterPath) -> QPainterPath:
+    """`pen` で `path` を描いた輪郭。
+
+    `QPainterPathStroker` の破線化は曲線をシーン座標の固定しきい値で折れ線にするので、
+    角丸が拡大表示・PDF で多角形になる。破線のときだけ拡大してから輪郭を作って戻す
+    （実線に同じことをすると逆に画面との差が出るので、そのままにする）。
+    """
+    if pen.style() == Qt.PenStyle.SolidLine:
+        return QPainterPathStroker(pen).createStroke(path)
+    scale = _DASH_STROKE_SCALE
+    big_pen = QPen(pen)
+    big_pen.setWidthF(pen.widthF() * scale)  # 破線の模様は線幅を単位にするので一緒に拡大される
+    big = QPainterPathStroker(big_pen).createStroke(QTransform.fromScale(scale, scale).map(path))
+    return QTransform.fromScale(1.0 / scale, 1.0 / scale).map(big)
 
 
 def paint_arrowhead(

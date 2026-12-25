@@ -311,6 +311,15 @@ class _HandleItem(QGraphicsItem):
         self.owner.begin_drag(self.role, event.scenePos())
         event.accept()
 
+    def mouseDoubleClickEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        """ラベル用ハンドルは、線の本体のダブルクリックと同じくラベル欄へ移る。"""
+        signal = getattr(self.scene(), "label_edit_requested", None)
+        if self.role != "label" or signal is None:
+            super().mouseDoubleClickEvent(event)
+            return
+        event.accept()
+        signal.emit(self.owner_item.obj)
+
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         self.owner.drag_to(self.role, event.scenePos(), event.modifiers())
         event.accept()
