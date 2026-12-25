@@ -102,10 +102,11 @@ def collect_obstacles(
 
     **接した text**（箱に重ねたラベルと、すぐ上・下のキャプション）は並びに入れず、
     戻り値の `attached` に入れる。条件は、背景が無く、余白つきの箱がちょうど片方の
-    接続先の箱（箱型）に重なり、幅と高さがそれぞれその箱の幅・高さ + `2 * padding`
-    以下。辺の中点の真ん前をよけると線が縁を這って矢じりが収まらないので、出る・入る
-    区間だけは横切ってよい。見出し・背景つき・2 つの接続先に挟まれた text は普通の
-    障害物。
+    接続先の箱（箱型）に重なり、`_is_caption` を満たすこと。辺の中点の真ん前をよけると
+    線が縁を這って矢じりが収まらないので、その箱から出る・入る区間だけは横切ってよい。
+    見出し・箱の横の text・背景つき・2 つの接続先に挟まれた text は普通の障害物。
+    **経路が text の `background` に依存する**ので、背景色の変更でも経路を引き直す
+    （`canvas_scene._REROUTE_TRIGGER_KEYS`）。
 
     `live_boxes` は「id -> (box, rotation)」。キャンバス側はドラッグ中の
     ライブ位置を渡し、エクスポータは渡さない（モデル値が使われる）。
@@ -144,13 +145,39 @@ def collect_obstacles(
         padded = bx.inflate(box, padding)
         if obj.type == "text" and obj.background is None:
             touching = [end_box for end_box in own if bx.boxes_overlap(padded, end_box)]
-            if len(touching) == 1 and all(
-                box[k] <= touching[0][k] + 2.0 * padding + bx.EPS for k in (2, 3)
-            ):
+            if len(touching) == 1 and _is_caption(box, touching[0], padding):
                 obstacles.attached.append(padded)
                 continue
         obstacles.append(padded)
     return obstacles
+
+
+#: キャプションとして扱う text の高さの下限（箱が低くても 2 行までは見逃す）。
+CAPTION_MIN_HEIGHT = 60.0
+
+
+def _is_caption(text: Box, own: Box, padding: float) -> bool:
+    """接続先の箱 `own` に接した text が、箱に付いたラベルかキャプションか。
+
+    - 箱に重なる text（箱の上に置いたラベル）: 幅と高さが箱 + `2 * padding` 以下。
+    - 箱のすぐ上・下の text（キャプション）: 中心の x が箱の幅の範囲にあり、高さが
+      `max(箱の高さ, CAPTION_MIN_HEIGHT) + 2 * padding` 以下。幅は問わない（既定の 18pt では
+      「n = 20, p < 0.05」が 163px あり、幅 120px の箱より広い。幅で切ると、線が箱と
+      キャプションの 2〜4px のすき間を這った）。箱 3 個にまたがる見出しは、中心が端の箱の
+      範囲に無いので当てはまらない。
+    - 箱の横の text は当てはまらない（横に出る線が文字を端から端まで貫くため）。
+    """
+    tx, ty, tw, th = text
+    ox, oy, ow, oh = own
+    if bx.boxes_overlap(text, own):
+        return tw <= ow + 2.0 * padding + bx.EPS and th <= oh + 2.0 * padding + bx.EPS
+    beside = ty < oy + oh and ty + th > oy  # 縦の範囲が重なる = 箱の横にある
+    if beside:
+        return False
+    center = tx + tw / 2.0
+    if not (ox - bx.EPS <= center <= ox + ow + bx.EPS):
+        return False
+    return th <= max(oh, CAPTION_MIN_HEIGHT) + 2.0 * padding + bx.EPS
 
 
 def _plain_elbows(p1: Point, p2: Point) -> list[list[Point]]:
@@ -456,6 +483,34 @@ def _attached_bodies(obstacles: list[Box], own: list[Box], padding: float) -> li
     return bodies
 
 
+def _beside(point: np.ndarray, boxes: np.ndarray, reach: float) -> np.ndarray:
+    """箱（left, top, right, bottom）ごとに、`point` から `reach` 以内にあるか。"""
+    gap = np.maximum(np.maximum(boxes[:, :2] - point, point - boxes[:, 2:]), 0.0)
+    return gap.max(axis=1) <= reach + bx.EPS
+
+
+def _forgive_ends(
+    crossing: np.ndarray,
+    firsts: np.ndarray,
+    lasts: np.ndarray,
+    start: np.ndarray,
+    finish: np.ndarray,
+    attached: np.ndarray,
+) -> None:
+    """接した text を通る長さ `crossing[区間, text]` のうち、見逃す分を 0 にする。
+
+    見逃すのは「その端に接した text を、その端から出入りする区間が横切る」分だけ。
+    始点側のキャプションを最後の区間が、終点側のキャプションを最初の区間が通るのは
+    見逃さない（L 字の横の区間が、相手の箱のキャプションの中を文字に沿って走っていた）。
+    """
+    near_start = np.flatnonzero(_beside(start, attached, DEFAULT_PADDING))
+    near_finish = np.flatnonzero(_beside(finish, attached, DEFAULT_PADDING))
+    if len(near_start):
+        crossing[np.ix_(firsts, near_start)] = 0.0
+    if len(near_finish):
+        crossing[np.ix_(lasts, near_finish)] = 0.0
+
+
 def _path_hits(
     paths: list[list[Point]],
     bodies: np.ndarray,
@@ -465,7 +520,8 @@ def _path_hits(
 ) -> list[tuple[int, float, float]]:
     """経路ごとの (本体の交差数, 本体の貫通長, 余白の貫通長)。
 
-    `attached`（接した text の本体）は、各経路の最初と最後の区間では数えない。
+    `attached`（接した text の本体）は、始点のそばのものを各経路の最初の区間で、終点の
+    そばのものを最後の区間で数えない（`_forgive_ends`）。経路はどれも同じ始点・終点。
     """
     p = np.array([point for path in paths for point in path[:-1]], dtype=float)
     q = np.array([point for path in paths for point in path[1:]], dtype=float)
@@ -475,8 +531,7 @@ def _path_hits(
     total = depths.sum(axis=1)
     if len(attached):
         crossing = _box_depths(p, q, attached)
-        crossing[firsts] = 0.0
-        crossing[np.append(firsts[1:], len(p)) - 1] = 0.0
+        _forgive_ends(crossing, firsts, np.append(firsts[1:], len(p)) - 1, p[0], q[-1], attached)
         count = count + (crossing > 0.0).sum(axis=1)
         total = total + crossing.sum(axis=1)
     for edges in polygons:
@@ -694,8 +749,13 @@ def _plain_shortcut(
     around = _bounds(padded)
     if _box_depths(p, q, around).any() or _box_depths(p, q, _bounds(own)).any():
         return None
-    if attached and _box_depths(p[1:-1], q[1:-1], _bounds(attached)).any():
-        return None
+    if attached:
+        captions = _bounds(attached)
+        crossing = _box_depths(p, q, captions)
+        last = np.array([len(p) - 1])
+        _forgive_ends(crossing, np.array([0]), last, p[0], q[-1], captions)
+        if crossing.any():
+            return None
     # stub が縮まない: 各端から 2 * stub の線分が、どの本体・相手の箱にも当たらない。
     real = around + np.array([padding, padding, -padding, -padding])
     origins = np.array([p1, p2], dtype=float)
@@ -783,47 +843,61 @@ def directed_route(
 
     needs = (need1, need2)
     head_needs = (min(heads[0], need1), min(heads[1], need2))
-    tried: list[list[Point]] = []
-    for attempt in range(MAX_RESELECT + 1):
-        route, score = _best_route(
-            (p1, p2, s, e),
-            (d1, d2),
-            needs,
-            head_needs,
-            [bodies[i] for i in relevant],
-            [thick[i] for i in relevant],
-            [padded[i] for i in relevant],
-            own,
-            polygons,
-            attached,
-            padding,
-            shortcut,
-        )
-        tried.append(route)
-        chosen = set(relevant)
-        unseen = [i for i in survivors if i not in chosen]
-        if not unseen:
-            break
-        points = np.array(route, dtype=float)
-        depths = _box_depths(points[:-1], points[1:], _bounds([thick[i] for i in unseen]))
-        missed = [i for i, hit in zip(unseen, depths.any(axis=0), strict=True) if hit]
-        if not missed:
-            break
-        if attempt < MAX_RESELECT:
-            relevant = relevant + missed
-            continue
-        # 上限に達しても本体を通る: それまでの経路を全障害物で採点し直して最良を返す。
-        free = [_free_score(path, (d1, d2), needs, head_needs) for path in tried]
-        hits = _path_hits(
-            tried,
-            _bounds([thick[i] for i in survivors if thick[i][2] > 0.0 and thick[i][3] > 0.0]),
-            _bounds([padded[i] for i in survivors]),
-            polygons,
-            _bounds(attached),
-        )
-        scores = [_with_hits(f, *hit) for f, hit in zip(free, hits, strict=True)]
-        best = min(range(len(tried)), key=lambda i: scores[i])  # 同点は先の試行
-        return tried[best], scores[best]
+
+    def solve(thick: list[Box], relevant: list[int]) -> tuple[list[Point], RouteScore]:
+        """`thick`（当たり判定用の本体）で最良の経路を選ぶ。範囲の外の本体に当たれば足して選び直す。"""
+        tried: list[list[Point]] = []
+        for attempt in range(MAX_RESELECT + 1):
+            route, score = _best_route(
+                (p1, p2, s, e),
+                (d1, d2),
+                needs,
+                head_needs,
+                [bodies[i] for i in relevant],
+                [thick[i] for i in relevant],
+                [padded[i] for i in relevant],
+                own,
+                polygons,
+                attached,
+                padding,
+                shortcut,
+            )
+            tried.append(route)
+            chosen = set(relevant)
+            unseen = [i for i in survivors if i not in chosen]
+            if not unseen:
+                break
+            points = np.array(route, dtype=float)
+            depths = _box_depths(points[:-1], points[1:], _bounds([thick[i] for i in unseen]))
+            missed = [i for i, hit in zip(unseen, depths.any(axis=0), strict=True) if hit]
+            if not missed:
+                break
+            if attempt < MAX_RESELECT:
+                relevant = relevant + missed
+                continue
+            # 上限に達しても本体を通る: それまでの経路を全障害物で採点し直して最良を返す。
+            free = [_free_score(path, (d1, d2), needs, head_needs) for path in tried]
+            hits = _path_hits(
+                tried,
+                _bounds([thick[i] for i in survivors if thick[i][2] > 0.0 and thick[i][3] > 0.0]),
+                _bounds([padded[i] for i in survivors]),
+                polygons,
+                _bounds(attached),
+            )
+            scores = [_with_hits(f, *hit) for f, hit in zip(free, hits, strict=True)]
+            best = min(range(len(tried)), key=lambda i: scores[i])  # 同点は先の試行
+            return tried[best], scores[best]
+        return route, score
+
+    route, score = solve(thick, relevant)
+    if score[1] > 0 and BODY_GRAZE > 0.0:
+        # 太らせた本体ではどの候補も当たる（箱を 1〜3px のすき間で敷き詰めた図では、
+        # すき間の中央線も両側の「太らせた分」に当たる）。そのまま交差数で選ぶと、すき間を
+        # 通る線より箱の真ん中を 1 個だけ貫く線が勝つ。実際の本体に当たらない経路が
+        # あるなら、そちらを採る。
+        exact_route, exact_score = solve(bodies, relevant)
+        if exact_score[1] == 0:
+            return exact_route, exact_score
     return route, score
 
 

@@ -445,5 +445,6 @@ def test_the_three_orthogonal_descriptions_are_the_same_text(api: Any) -> None:
     end = bridge.index("    `label` で線に付いて動くラベル", start)
     joined = "".join(line.strip() for line in bridge[start:end].splitlines())
     assert joined.rstrip("。") == note
-    assert "キャプション）は避けずにまっすぐ通る" in schema._KEY_NOTES["routing"]
+    assert "その箱から出入りする線がまっすぐ横切る" in schema._KEY_NOTES["routing"]
+    assert "背景を付けた text" in schema._KEY_NOTES["routing"]
     assert schema._KEY_NOTES["routing"].count("キャプション）") == 1

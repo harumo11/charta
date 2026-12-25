@@ -776,11 +776,15 @@ def test_obstacle_outside_the_corridor_is_not_crossed(monkeypatch) -> None:
     set_a, set_b = _set((60.0, 30.0, 110.0, 60.0)), _set((40.0, 260.0, 100.0, 60.0))
     walls = [bx.inflate(box, avoid.DEFAULT_PADDING) for box in (far, near)]
     conn = _conn("right", "right")
+    thick = [bx.inflate(box, avoid.BODY_GRAZE) for box in (far, near)]
     route = connector_route(conn, set_a, set_b, walls)
-    assert avoid.crossings(route, [far, near]) == 0, route
-    # 選び直さなければ、範囲の外の箱を貫く配置であること。
+    assert avoid.crossings(route, thick) == 0, route
+    # 選び直さなければ、範囲の外の箱に当たる候補しか残らない配置であること。その場合は
+    # 実際の本体に当たらない経路へ落ちるが、箱の辺から 2px 以内を走る（当たり判定の内側）。
     monkeypatch.setattr(avoid, "MAX_RESELECT", 0)
-    assert avoid.crossings(connector_route(conn, set_a, set_b, walls), [far]) > 0
+    limited = connector_route(conn, set_a, set_b, walls)
+    assert avoid.crossings(limited, [far, near]) == 0, limited
+    assert avoid.crossings(limited, thick) > 0, limited
 
 
 def test_lines_keep_to_the_middle_of_a_narrow_gap() -> None:
@@ -1294,7 +1298,97 @@ def test_reselect_limit_returns_the_best_tried_route(monkeypatch) -> None:
     two = [(0.0, 0.0), (60.0, 0.0), (60.0, 650.0), (100.0, 650.0), (100.0, 0.0)]
     routes = iter([through(525.0), two, through(725.0)])
     monkeypatch.setattr(avoid, "_best_route", lambda *a: (next(routes), (0, 0, 0.0, 2, 0, 0.0)))
+    # 上限の扱いだけを見る（太らせた本体で当たったときの、実際の本体での選び直しは止める）。
+    monkeypatch.setattr(avoid, "BODY_GRAZE", 0.0)
     end = avoid.RouteEnd(None, None)
     route, score = avoid.directed_route((0.0, 0.0), (100.0, 0.0), obstacles, end, end)
     assert route == through(525.0)
     assert score[1] == 1
+
+
+# --------------------------------------------------------------------------
+# 最終レビューの所見
+# --------------------------------------------------------------------------
+
+
+def _caption_document(
+    caption: tuple[float, float, float, float], **text
+) -> tuple[Document, ConnectorObject]:
+    """上下に並べた 2 つの箱（120x60）と text。上の箱 → 下の箱を nearest でつなぐ。"""
+    document = Document()
+    document.add_object(RectObject(id=1, type="rect", x=200, y=100, width=120, height=60))
+    document.add_object(RectObject(id=2, type="rect", x=200, y=320, width=120, height=60))
+    x, y, w, h = caption
+    document.add_object(TextObject(id=3, type="text", x=x, y=y, width=w, height=h, **text))
+    conn = ConnectorObject(
+        id=4, type="connector", source_id=1, target_id=2,
+        source_anchor="nearest", target_anchor="nearest",
+    )  # fmt: skip
+    document.add_object(conn)
+    return document, conn
+
+
+def test_a_caption_wider_than_its_box_is_still_a_caption() -> None:
+    """既定の 18pt のキャプションは箱より広いことが多い。幅で障害物に戻すと、線が箱と
+    キャプションの 2〜4px のすき間を這う。中心が箱の幅の範囲にあればキャプション。"""
+    document, conn = _caption_document((178.0, 166.0, 164.0, 28.0))  # 箱より 44px 広い
+    obstacles = avoid.collect_obstacles(document, conn)
+    assert list(obstacles) == [] and len(obstacles.attached) == 1
+    assert model_connector_route(document, conn) == [(260.0, 160.0), (260.0, 320.0)]
+
+
+def test_text_beside_the_box_and_tall_text_are_ordinary_obstacles() -> None:
+    # 箱の横の text: 横に出る線が文字を端から端まで貫くので、キャプション扱いにしない。
+    document, conn = _caption_document((326.0, 116.0, 70.0, 28.0))
+    assert len(avoid.collect_obstacles(document, conn)) == 1
+    # 箱の下の、3 行を超える高さの段落。
+    document, conn = _caption_document((200.0, 166.0, 120.0, 100.0))
+    assert len(avoid.collect_obstacles(document, conn)) == 1
+    # 中心が箱の幅の範囲に無い（隣へずれた）text。
+    document, conn = _caption_document((330.0, 166.0, 120.0, 28.0))
+    assert len(avoid.collect_obstacles(document, conn)) == 1
+
+
+def test_the_other_ends_caption_is_not_crossed_sideways() -> None:
+    """キャプションを見逃すのは、その箱から出入りする区間だけ。L 字の横の区間が、相手の箱の
+    キャプションの中を文字に沿って走らない。"""
+    document = Document()
+    document.add_object(RectObject(id=1, type="rect", x=100, y=200, width=100, height=60))
+    document.add_object(RectObject(id=2, type="rect", x=350, y=130, width=100, height=60))
+    document.add_object(TextObject(id=3, type="text", x=105, y=146, width=90, height=50))
+    conn = ConnectorObject(
+        id=4, type="connector", source_id=2, target_id=1,
+        source_anchor="nearest", target_anchor="nearest",
+    )  # fmt: skip
+    document.add_object(conn)
+    route = model_connector_route(document, conn)
+    caption = (105.0, 146.0, 90.0, 50.0)
+    sideways = sum(
+        max(0.0, min(max(a[0], b[0]), caption[0] + caption[2]) - max(min(a[0], b[0]), caption[0]))
+        for a, b in zip(route, route[1:], strict=False)
+        if a[1] == b[1] and caption[1] < a[1] < caption[1] + caption[3]
+    )
+    assert sideways == 0.0, route
+
+
+@pytest.mark.parametrize("gap", [1.0, 2.0, 3.0])
+def test_tiled_boxes_with_a_hairline_gap_are_not_pierced(gap: float) -> None:
+    """箱を 1〜3px のすき間で敷き詰めた図。2px 太らせた本体ではすき間の中央線も当たるので、
+    実際の本体に当たらない経路があればそちらを採る（箱の真ん中を貫く線を選ばない）。"""
+    boxes = [
+        (60.0 + j * (100 + gap), 60.0 + i * (60 + gap), 100.0, 60.0)
+        for i in range(3)
+        for j in range(4)
+    ]
+    document, rects = _document(*boxes)
+    pierced = 0
+    for a in rects:
+        for b in rects:
+            if a is b:
+                continue
+            route = _between(document, a, b)
+            others = [
+                bx.inflate((r.x, r.y, r.width, r.height), -0.25) for r in rects if r not in (a, b)
+            ]
+            pierced += avoid.crossings(route, others) > 0
+    assert pierced == 0

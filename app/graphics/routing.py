@@ -875,21 +875,34 @@ def _bodies(obstacles: list[Box], p1: Point, p2: Point) -> list[Box]:
 def _clear(points: list[Point], bodies: list[Box], captions: list[Box]) -> bool:
     """軸平行の経路 `points` が、どの本体の内側も通らないか。
 
-    `captions`（接した text の本体）は、最初と最後の区間を除いて調べる。
+    `captions`（接した text の本体）は、始点のそばのものを最初の区間で、終点のそばの
+    ものを最後の区間で見逃す（`avoid._forgive_ends` と同じ規則）。
     """
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
     left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+    last = len(points) - 2
     for i, body in enumerate([*bodies, *captions]):
         if body[0] >= right or body[0] + body[2] <= left:
             continue
         if body[1] >= bottom or body[1] + body[3] <= top:
             continue
-        inner = points[1:-1] if i >= len(bodies) else points
-        for p, q in zip(inner, inner[1:], strict=False):
+        caption = i >= len(bodies)
+        skip_first = caption and _point_beside(points[0], body)
+        skip_last = caption and _point_beside(points[-1], body)
+        for k, (p, q) in enumerate(zip(points, points[1:], strict=False)):
+            if (k == 0 and skip_first) or (k == last and skip_last):
+                continue
             if bx.segment_intersects_box(p, q, body):
                 return False
     return True
+
+
+def _point_beside(point: Point, box: Box) -> bool:
+    """`point` が箱から `DEFAULT_PADDING` 以内にあるか（その端に接したキャプション）。"""
+    gap_x = max(box[0] - point[0], point[0] - (box[0] + box[2]), 0.0)
+    gap_y = max(box[1] - point[1], point[1] - (box[1] + box[3]), 0.0)
+    return max(gap_x, gap_y) <= DEFAULT_PADDING + EPS
 
 
 def _plain_route(source: ConnectorEnd, target: ConnectorEnd, stub: float) -> list[Point] | None:

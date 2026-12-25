@@ -33,7 +33,13 @@ _GUIDE_COLOR = QColor(255, 0, 170, 200)
 
 #: これらのキーが変わったら orthogonal コネクタの経路を計算し直す。
 #: 経路回避は「自分の接続先以外」の図形の位置・大きさ・可視性にも依存するため。
-_REROUTE_TRIGGER_KEYS = frozenset({"x", "y", "width", "height", "rotation", "visible", "routing"})
+#: `background` は text のもの: 接続先に接した text は、背景が無ければキャプション（出入りの
+#: 区間は通過してよい）、あれば普通の障害物になる（`avoid.collect_obstacles`）。入れ忘れると
+#: 背景色を変えたとき画面の経路だけが古いまま残り、書き出しと食い違う。
+#: **`collect_obstacles` が読むプロパティを増やしたら、ここにも足すこと。**
+_REROUTE_TRIGGER_KEYS = frozenset(
+    {"x", "y", "width", "height", "rotation", "visible", "routing", "background"}
+)
 
 
 def _objects_bound_to(document: Document, exclude_ids: frozenset[int]) -> frozenset[int]:

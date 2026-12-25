@@ -270,7 +270,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "1 つの図形から複数へ分かれる線は重なって読みにくくなるので、"
             "source_anchor / target_anchor を明示して分ける"
             "（例: 戻りは top → top、分岐は right → left）。"
-            "接続先の箱から 12px 以内に置いた小さい text（キャプション）は避けずにまっすぐ通る",
+            "接続先の箱のすぐ上・下（12px 以内）に置いた背景なしの text（キャプション）は、"
+            "その箱から出入りする線がまっすぐ横切る"
+            "（背景を付けた text・箱の横の text・見出しは避ける）",
             "矢じり arrow_start（既定 none）/ arrow_end（既定 triangle）は "
             "none / triangle / open / circle / bar（bar は抑制を表す T 字）",
             "corner_radius は orthogonal の折れ角を丸める半径（既定 0 = 直角。straight では無効）。"

@@ -319,3 +319,43 @@ def test_click_without_drag_does_not_reroute(win, monkeypatch):
     _send(win, QEvent.Type.MouseButtonRelease, pos, LEFT, NOB)
     QTest.qWait(5)
     assert reroutes == []
+
+
+def test_caption_background_change_reroutes_the_screen(qapp):
+    """接続先に接した text は、背景が無ければキャプション（線がまっすぐ横切る）、あれば
+    障害物（線がよける）。背景色の変更・undo・redo のたびに、画面の経路がモデルの経路に
+    追従すること（引き直しのきっかけに `background` が無いと、画面だけ古い経路が残る）。"""
+    from app.commands.commands import SetPropertyCommand
+
+    doc = Document()
+    doc.add_object(new_object("rect", doc.new_id(), x=100, y=100, width=120, height=60))
+    doc.add_object(new_object("rect", doc.new_id(), x=100, y=320, width=120, height=60))
+    caption = new_object("text", doc.new_id(), x=110, y=166, width=100, height=24, text="n = 20")
+    doc.add_object(caption)
+    conn = new_object(
+        "connector",
+        doc.new_id(),
+        source_id=1,
+        target_id=2,
+        source_anchor="nearest",
+        target_anchor="nearest",
+    )
+    doc.add_object(conn)
+    scene = CanvasScene(doc)
+    stack = QUndoStack()
+    qapp.processEvents()
+    _assert_screen_matches_model(scene, doc)
+    straight = model_connector_route(doc, conn)
+    assert len(straight) == 2
+
+    stack.push(SetPropertyCommand(doc, caption, "background", "#FFFFFF", None))
+    qapp.processEvents()
+    assert model_connector_route(doc, conn) != straight  # 障害物になり、よける
+    _assert_screen_matches_model(scene, doc)
+    stack.undo()
+    qapp.processEvents()
+    assert model_connector_route(doc, conn) == straight
+    _assert_screen_matches_model(scene, doc)
+    stack.redo()
+    qapp.processEvents()
+    _assert_screen_matches_model(scene, doc)
