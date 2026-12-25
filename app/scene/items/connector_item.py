@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QGraphicsItem
 from app.commands.commands import SetPropertyCommand
 from app.graphics.arrows import arrow_visible, shorten_amount
 from app.graphics.avoid import collect_obstacles
+from app.graphics.polyline import rounded_path, shorten_polyline
 from app.graphics.routing import (
     Box,
     Point,
@@ -26,6 +27,7 @@ from app.graphics.routing import (
     endpoint_direction,
     nearest_anchor_name,
     resolve_anchor,
+    start_direction,
 )
 from app.graphics.strokes import stroke_margin
 from app.model.objects import BaseObject
@@ -42,7 +44,7 @@ from app.scene.anchor_snap import (
 from app.scene.handles import ConnectorHandleSet
 from app.scene.items.arrow_paint import paint_arrowhead
 from app.scene.items.base_item import BaseItem
-from app.scene.items.line_hit import hit_tolerance, line_hit_shape
+from app.scene.items.line_hit import hit_tolerance, line_hit_shape, segments_path
 from app.scene.items.registry import register_item
 from app.scene.items.shape_item import pen_for
 from app.scene.snapping import magnet_active
@@ -66,12 +68,19 @@ class ConnectorItem(BaseItem):
     #: boundingRect が呼ばれ得るのでクラス既定値を持つ。
     _hit_tol: float = 4.0
 
+    #: 直近の同期時点のインク境界の余白（線幅と矢じり）。`boundingRect` は現在値との
+    #: 大きいほうを使うので、モデルが先に書き換わっても `sync_from_model` の
+    #: prepareGeometryChange より前に矩形が縮まない（先に縮むと BSP に古い参照が残り、
+    #: 削除後の問い合わせで segfault する）。
+    _ink_margin: float = 0.0
+
     def __init__(self, obj: BaseObject, document: Document | None = None) -> None:
         super().__init__(obj, document)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
         self.setPos(0.0, 0.0)
         self._shape_cache: tuple[tuple[Any, ...], QPainterPath] | None = None
         self._hit_tol = hit_tolerance(None)
+        self._ink_margin = self._style_margin()
         self._points: list[Point] = [tuple(obj.source_point), tuple(obj.target_point)]
         self._source_connection: BaseItem | None = None
         self._target_connection: BaseItem | None = None
@@ -92,6 +101,7 @@ class ConnectorItem(BaseItem):
     # ------------------------------------------------------------------
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
+        self._ink_margin = self._style_margin()
         super().sync_from_model()
         self._syncing = True
         try:
@@ -584,8 +594,20 @@ class ConnectorItem(BaseItem):
     def _arrow_size(self) -> float:
         return max(float(self.obj.arrow_size), 0.0)
 
-    def _has_arrowhead(self) -> bool:
+    def _has_end_head(self) -> bool:
         return arrow_visible(self.obj.arrow_end, self._arrow_size())
+
+    def _has_start_head(self) -> bool:
+        return arrow_visible(self.obj.arrow_start, self._arrow_size())
+
+    def _style_margin(self) -> float:
+        # SquareCap の角は斜め線で stroke_width/2 * √2 まで外へ出る（shape が `pen_for` の
+        # 既定 cap に揃ったので boundingRect もそれを内包する）。角丸は折れ線の内側にしか
+        # 来ないので余白は要らない。
+        margin = stroke_margin(self.obj) * math.sqrt(2.0) + 1.0
+        if self._has_start_head() or self._has_end_head():
+            margin += self._arrow_size()
+        return margin
 
     def _ink_bounds(self, extra: float) -> QRectF:
         points = self._points
@@ -593,12 +615,7 @@ class ConnectorItem(BaseItem):
             return QRectF()
         xs = [p[0] for p in points]
         ys = [p[1] for p in points]
-        # SquareCap の角は斜め線で stroke_width/2 * √2 まで外へ出る（shape が `pen_for` の
-        # 既定 cap に揃ったので boundingRect もそれを内包する）。
-        margin = stroke_margin(self.obj) * math.sqrt(2.0) + 1.0
-        if self._has_arrowhead():
-            margin += self._arrow_size()
-        margin += extra
+        margin = max(self._ink_margin, self._style_margin()) + extra
         rect = QRectF(QPointF(min(xs), min(ys)), QPointF(max(xs), max(ys)))
         return rect.adjusted(-margin, -margin, margin, margin)
 
@@ -612,7 +629,7 @@ class ConnectorItem(BaseItem):
         return self._ink_bounds(self._hit_tol)
 
     def shape(self) -> QPainterPath:
-        """当たり判定 = 実際に描かれるインク（折れ線＋終端の矢じり）± 画面 4px（要望3）。
+        """当たり判定 = 実際に描かれるインク（角丸込みの折れ線＋両端の矢じり）± 画面 4px（要望3）。
 
         規則と理由は `LineItem.shape` / `app/scene/items/line_hit.py` と同じ。
         """
@@ -623,8 +640,10 @@ class ConnectorItem(BaseItem):
         key = (
             tuple(points),
             float(self.obj.stroke_width),
+            self.obj.arrow_start,
             self.obj.arrow_end,
             self._arrow_size(),
+            float(self.obj.corner_radius),
             tol,
         )
         cached = self._shape_cache
@@ -633,11 +652,12 @@ class ConnectorItem(BaseItem):
         path = line_hit_shape(
             list(points),
             float(self.obj.stroke_width),
-            "none",
+            self.obj.arrow_start,
             self.obj.arrow_end,
             self._arrow_size(),
             tol,
             miter=True,
+            corner_radius=float(self.obj.corner_radius),
         )
         self._shape_cache = (key, path)
         return path
@@ -676,26 +696,44 @@ class ConnectorItem(BaseItem):
         painter.setPen(body_pen)
         painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
 
-        direction = endpoint_direction(points)
-        tip = QPointF(*points[-1])
         arrow_size = self._arrow_size()
-        draw_points = [QPointF(*p) for p in points]
-        if self._has_arrowhead():
-            dx, dy = direction
-            shorten = shorten_amount(self.obj.arrow_end, arrow_size)
-            if shorten:
-                draw_points[-1] = QPointF(tip.x() - dx * shorten, tip.y() - dy * shorten)
+        show_start = self._has_start_head()
+        show_end = self._has_end_head()
+        end_amount = shorten_amount(self.obj.arrow_end, arrow_size) if show_end else 0.0
+        draw_points = shorten_polyline(
+            points,
+            shorten_amount(self.obj.arrow_start, arrow_size) if show_start else 0.0,
+            end_amount,
+        )
+        if end_amount > 0.0 and points[-2] == points[-1]:
+            # 末端の長さが 0 の経路は `shorten_polyline` が端を動かさないが、従来の描画は
+            # `endpoint_direction` の代替値 (1,0) で縮めていた。画素を変えない
+            # （`svg_exporter._render_connector` と同じ規則）。
+            dx, dy = endpoint_direction(points)
+            tip_x, tip_y = points[-1]
+            draw_points[-1] = (tip_x - dx * end_amount, tip_y - dy * end_amount)
+        painter.drawPath(segments_path(rounded_path(draw_points, float(self.obj.corner_radius))))
 
-        body = QPainterPath()
-        body.moveTo(draw_points[0])
-        for q in draw_points[1:]:
-            body.lineTo(q)
-        painter.drawPath(body)
-
-        if self._has_arrowhead():
-            color = QColor(self.obj.stroke) if self.obj.stroke else QColor(0, 0, 0)
+        color = QColor(self.obj.stroke) if self.obj.stroke else QColor(0, 0, 0)
+        if show_end:
             paint_arrowhead(
-                painter, tip, direction, self.obj.arrow_end, arrow_size, pen_for(self.obj), color
+                painter,
+                QPointF(*points[-1]),
+                endpoint_direction(points),
+                self.obj.arrow_end,
+                arrow_size,
+                pen_for(self.obj),
+                color,
+            )
+        if show_start:
+            paint_arrowhead(
+                painter,
+                QPointF(*points[0]),
+                start_direction(points),
+                self.obj.arrow_start,
+                arrow_size,
+                pen_for(self.obj),
+                color,
             )
 
     def create_handles(self) -> ConnectorHandleSet:

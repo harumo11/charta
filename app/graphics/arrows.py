@@ -1,5 +1,7 @@
 """矢じり幾何の一本化（Phase 1 契約 §1C）。
 
+矢じりの形は triangle / open / circle と、抑制を表す T 字の bar の 4 つ。
+
 以下 3 箇所に重複していた矢じりの幾何計算（線端短縮量、triangle/open/circle
 の点列・パラメータ）を Qt 非依存の関数群として一本化したもの:
 
@@ -43,7 +45,8 @@ Point = tuple[float, float]
 #   - circle: 円の中心は tip にあり半径は 0.5*size。線は半径ぶんだけ短縮すれば
 #     円の縁でちょうど接する（0.5）。
 #   - open: V字の頂点が tip そのもの → 短縮なし（0.0）。
-SHORTEN: dict[str, float] = {"triangle": 1.0, "circle": 0.5, "open": 0.0}
+#   - bar: 棒は tip に置く → 軸は tip まで届く（0.0）。
+SHORTEN: dict[str, float] = {"triangle": 1.0, "circle": 0.5, "open": 0.0, "bar": 0.0}
 
 # open 矢じりの開き角（3 実装とも `radians(28.0)` で一致）。
 OPEN_ANGLE = math.radians(28.0)
@@ -53,6 +56,12 @@ TRIANGLE_HALF_WIDTH_RATIO = 0.4
 
 # circle の半径 = size * この係数（3 実装で一致）。
 CIRCLE_RADIUS_RATIO = 0.5
+
+# bar（T 字）の半長 = size * この係数（棒の全長 = size）。
+BAR_HALF_LENGTH_RATIO = 0.5
+
+#: 軸と同じペン（色・線幅）で線として描く矢じり。破線の軸に付いても常に実線で描く。
+STROKED_HEADS: frozenset[str] = frozenset({"open", "bar"})
 
 
 def shorten_amount(shape: str, size: float) -> float:
@@ -145,3 +154,17 @@ def open_segment_ends(tip: Point, direction: Point, size: float) -> tuple[Point,
         ry = back[0] * math.sin(angle) + back[1] * math.cos(angle)
         ends.append((tip[0] + rx * size, tip[1] + ry * size))
     return (ends[0], ends[1])
+
+
+def bar_segment_ends(tip: Point, direction: Point, size: float) -> tuple[Point, Point]:
+    """bar（T 字）矢じりの線分の両端 `(end_plus, end_minus)`。中心は tip、向きは direction に直交。
+
+    `direction` は線が tip に向かう単位ベクトル。
+    """
+    dx, dy = direction
+    perp = (-dy, dx)
+    half = size * BAR_HALF_LENGTH_RATIO
+    return (
+        (tip[0] + perp[0] * half, tip[1] + perp[1] * half),
+        (tip[0] - perp[0] * half, tip[1] - perp[1] * half),
+    )

@@ -721,7 +721,9 @@ def connect_objects(
 
     各要素は `{"source_id": 3, "target_id": 5, "source_anchor": "right",
     "target_anchor": "left", "routing": "straight"|"orthogonal", "arrow_end": "triangle",
-    "arrow_size": 12}`。
+    "arrow_size": 12, "arrow_start": "none", "corner_radius": 0}`。
+    矢じり（`arrow_start` / `arrow_end`）は none / triangle / open / circle / bar（`bar` は抑制を
+    表す T 字）。`corner_radius` は orthogonal の折れ角を丸める半径（0 = 直角）。
     アンカーは box 型が tl/top/tr/left/center/right/bl/bottom/br、line が start/center/end、
     共通で "nearest"（既定）。
 

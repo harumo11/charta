@@ -11,7 +11,7 @@ from PySide6.QtGui import QBrush, QColor, QPainterPath, QPainterPathStroker, QPe
 from PySide6.QtWidgets import QGraphicsItem
 
 from app.commands.commands import SetPropertyCommand
-from app.graphics.arrows import shorten_amount
+from app.graphics.arrows import arrow_visible, shorten_amount
 from app.graphics.routing import Box, Point, binding_reaches, compute_endpoints, resolve_anchor
 from app.graphics.strokes import is_stroked, stroke_margin
 from app.model.objects import BaseObject
@@ -183,11 +183,18 @@ class LineItem(BaseItem):
     #: boundingRect が呼ばれ得るのでクラス既定値を持つ。
     _hit_tol: float = 4.0
 
+    #: 直近の同期時点のインク境界の余白（線幅と矢じり）。`boundingRect` は現在値との
+    #: 大きいほうを使うので、モデルが先に書き換わっても `sync_from_model` の
+    #: prepareGeometryChange より前に矩形が縮まない（先に縮むと BSP に古い参照が残り、
+    #: 削除後の問い合わせで segfault する）。
+    _ink_margin: float = 0.0
+
     def __init__(self, obj: BaseObject, document: Document | None = None) -> None:
         super().__init__(obj, document)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
         self._shape_cache: tuple[tuple[Any, ...], QPainterPath] | None = None
         self._hit_tol = hit_tolerance(None)
+        self._ink_margin = self._style_margin()
         self._p1: list[float] = list(obj.p1)
         self._p2: list[float] = list(obj.p2)
         self.setPos(0.0, 0.0)
@@ -221,6 +228,7 @@ class LineItem(BaseItem):
         # 常にライブより優先されるべきなので、ここで無条件に解除する。
         self._live_p1 = None
         self._live_p2 = None
+        self._ink_margin = self._style_margin()
         self._recompute_points()
         super().sync_from_model()
         # line/arrow は p1/p2 が幾何の真実源。pos/rotation は常に恒等のまま、
@@ -239,16 +247,17 @@ class LineItem(BaseItem):
         if self._bound_p1_id != self.obj.p1_id or self._bound_p2_id != self.obj.p2_id:
             self.bind_endpoints()
 
-    def _has_arrowheads(self) -> bool:
-        return self.obj.arrow_start != "none" or self.obj.arrow_end != "none"
-
-    def _ink_bounds(self, extra: float) -> QRectF:
+    def _style_margin(self) -> float:
         # SquareCap の角は斜め線で stroke_width/2 * √2 まで外へ出る（shape が `pen_for` の
         # 既定 cap に揃ったので boundingRect もそれを内包する）。
         margin = stroke_margin(self.obj) * math.sqrt(2.0) + 1.0
-        if self._has_arrowheads():
-            margin += max(float(self.obj.arrow_size), 0.0)
-        margin += extra
+        size = max(float(self.obj.arrow_size), 0.0)
+        if arrow_visible(self.obj.arrow_start, size) or arrow_visible(self.obj.arrow_end, size):
+            margin += size
+        return margin
+
+    def _ink_bounds(self, extra: float) -> QRectF:
+        margin = max(self._ink_margin, self._style_margin()) + extra
         x1, y1 = self._p1
         x2, y2 = self._p2
         rect = QRectF(QPointF(min(x1, x2), min(y1, y2)), QPointF(max(x1, x2), max(y1, y2)))

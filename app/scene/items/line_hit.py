@@ -27,18 +27,21 @@ SquareCap で両端の先へ約 10px はみ出していた。軸のインクは�
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QPainterPath, QPainterPathStroker, QPolygonF
 
 from app.graphics.arrows import (
     arrow_visible,
+    bar_segment_ends,
     circle_center_radius,
     open_segment_ends,
     shorten_amount,
     triangle_points,
     unit_vector,
 )
+from app.graphics.polyline import Segment, rounded_path, shorten_polyline
 from app.scene.anchor_snap import scene_threshold
 
 Point = tuple[float, float]
@@ -69,6 +72,20 @@ def _stroke(path: QPainterPath, width: float, *, round_: bool, miter: bool = Fal
     return stroker.createStroke(path)
 
 
+def segments_path(segments: Sequence[Segment]) -> QPainterPath:
+    """`app.graphics.polyline` のセグメント列を `QPainterPath` にする（描画と当たり判定で共用）。"""
+    path = QPainterPath()
+    for command, *points in segments:
+        qpoints = [QPointF(*p) for p in points]
+        if command == "M":
+            path.moveTo(*qpoints)
+        elif command == "L":
+            path.lineTo(*qpoints)
+        else:
+            path.cubicTo(*qpoints)
+    return path
+
+
 def _add_head(
     ink: QPainterPath, shape: str, tip: Point, direction: Point, size: float, ink_width: float
 ) -> None:
@@ -91,6 +108,12 @@ def _add_head(
             seg.moveTo(QPointF(*tip))
             seg.lineTo(QPointF(*end))
             ink.addPath(_stroke(seg, ink_width, round_=False))
+    elif shape == "bar":
+        end_plus, end_minus = bar_segment_ends(tip, direction, size)
+        seg = QPainterPath()
+        seg.moveTo(QPointF(*end_plus))
+        seg.lineTo(QPointF(*end_minus))
+        ink.addPath(_stroke(seg, ink_width, round_=False))
 
 
 def ink_path(
@@ -101,10 +124,12 @@ def ink_path(
     arrow_size: float,
     *,
     miter: bool = False,
+    corner_radius: float = 0.0,
 ) -> QPainterPath:
     """描かれるインクの領域（軸＋矢じり）。`points` は折れ線（2 点以上）。
 
     `miter` は軸の折れ角の join（connector は True、line/arrow は区間 1 つなので無関係）。
+    `corner_radius` は折れ角を丸める半径（connector の角丸。0 なら直角のまま）。
     """
     # 線を描かない（幅 0）オブジェクトも選べるよう、幅は 1px を下限にする
     # （旧実装も max(stroke_width, 8) で掴めた。不可視でも選択・削除できる）。
@@ -115,22 +140,13 @@ def ink_path(
         return ink
     start_dir = unit_vector(pts[0], pts[1])
     end_dir = unit_vector(pts[-2], pts[-1])
-    draw = list(pts)
     show_end = end_dir is not None and arrow_visible(end_shape, arrow_size)
     show_start = start_dir is not None and arrow_visible(start_shape, arrow_size)
-    if show_end:
-        assert end_dir is not None
-        s = shorten_amount(end_shape, arrow_size)
-        draw[-1] = (pts[-1][0] - end_dir[0] * s, pts[-1][1] - end_dir[1] * s)
-    if show_start:
-        assert start_dir is not None
-        s = shorten_amount(start_shape, arrow_size)
-        draw[0] = (pts[0][0] + start_dir[0] * s, pts[0][1] + start_dir[1] * s)
-
-    axis = QPainterPath()
-    axis.moveTo(QPointF(*draw[0]))
-    for p in draw[1:]:
-        axis.lineTo(QPointF(*p))
+    draw = shorten_polyline(
+        pts,
+        shorten_amount(start_shape, arrow_size) if show_start else 0.0,
+        shorten_amount(end_shape, arrow_size) if show_end else 0.0,
+    )
     if all(math.hypot(q[0] - draw[0][0], q[1] - draw[0][1]) < 1e-9 for q in draw):
         # 長さ 0 の軸（全点が一致。FlatCap の太線は空になる）。点として掴めるよう小さな円にする。
         # 2 点に限らない: 既定 orthogonal の退化経路は同一点 4 個になる（R3-S4）。
@@ -138,6 +154,7 @@ def ink_path(
         dot.addEllipse(QPointF(*draw[0]), ink_width / 2.0, ink_width / 2.0)
         ink.addPath(dot)
     else:
+        axis = segments_path(rounded_path(draw, corner_radius))
         ink.addPath(_stroke(axis, ink_width, round_=False, miter=miter))
 
     if show_end:
@@ -158,9 +175,18 @@ def line_hit_shape(
     tol: float,
     *,
     miter: bool = False,
+    corner_radius: float = 0.0,
 ) -> QPainterPath:
     """インク ± `tol`（シーン距離）の当たり判定パス。"""
-    ink = ink_path(points, stroke_width, start_shape, end_shape, arrow_size, miter=miter)
+    ink = ink_path(
+        points,
+        stroke_width,
+        start_shape,
+        end_shape,
+        arrow_size,
+        miter=miter,
+        corner_radius=corner_radius,
+    )
     if ink.isEmpty():
         return ink
     band = _stroke(ink, 2.0 * max(tol, 0.0), round_=True)

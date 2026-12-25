@@ -253,6 +253,9 @@ class ConnectorObject(BaseObject):
     # 既定値は旧固定値（connector_item._ARROW_SIZE / svg_exporter._CONNECTOR_ARROW_SIZE）
     # と同一。よって arrow_size を持たない既存 project.json は見た目が変わらない。
     arrow_size: float = 12.0
+    arrow_start: str = "none"
+    # orthogonal の折れ角を丸める半径。経路計算は変えず描画の段階で効く（0 = 直角）。
+    corner_radius: float = 0.0
 
     TYPE: ClassVar[str] = "connector"
     GEOMETRY: ClassVar[str] = "connector"

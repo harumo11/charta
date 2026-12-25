@@ -27,6 +27,7 @@ from app.export.text_outline import text_to_path, valign_offset, wrapped_lines
 from app.graphics import curves
 from app.graphics.arrows import (
     arrow_visible,
+    bar_segment_ends,
     circle_center_radius,
     open_segment_ends,
     shorten_amount,
@@ -35,11 +36,13 @@ from app.graphics.arrows import (
 )
 from app.graphics.avoid import collect_obstacles
 from app.graphics.image_pipeline import processed_png_base64
+from app.graphics.polyline import rounded_path, segments_to_svg_d, shorten_polyline
 from app.graphics.routing import (
     build_routing,
     connector_endpoints_from_model,
     endpoint_direction,
     line_endpoints_from_model,
+    start_direction,
 )
 from app.graphics.strokes import is_stroked
 from app.math.mathtext_render import MathRenderError, get_math_svg
@@ -317,6 +320,16 @@ def _render_arrowhead(
             f'<path d="{d}" fill="none" stroke={quoteattr(stroke)}'
             f' stroke-width="{_fmt(stroke_width)}"{_LINE_CAP_JOIN}/>'
         )
+    if shape == "bar":
+        end_plus, end_minus = bar_segment_ends(tip, direction, size)
+        d = (
+            f"M {_fmt(end_plus[0])} {_fmt(end_plus[1])} "
+            f"L {_fmt(end_minus[0])} {_fmt(end_minus[1])}"
+        )
+        return (
+            f'<path d="{d}" fill="none" stroke={quoteattr(stroke)}'
+            f' stroke-width="{_fmt(stroke_width)}"{_LINE_CAP_JOIN}/>'
+        )
     return ""  # pragma: no cover - 未知形状は描かない（"none" 相当）
 
 
@@ -373,18 +386,21 @@ def _render_connector(document: Document, obj: BaseObject) -> str:
     obstacles = collect_obstacles(document, obj) if obj.routing == "orthogonal" else []
     points = build_routing(src_pt, tgt_pt, obj.routing, obstacles)
 
-    line_points = list(points)
     arrow_size = max(float(obj.arrow_size), 0.0)
+    start_amount = end_amount = 0.0
+    if arrow_visible(obj.arrow_start, arrow_size):
+        start_amount = shorten_amount(obj.arrow_start, arrow_size)
     if arrow_visible(obj.arrow_end, arrow_size):
+        end_amount = shorten_amount(obj.arrow_end, arrow_size)
+    line_points = shorten_polyline(points, start_amount, end_amount)
+    if end_amount > 0.0 and line_points[-1] == points[-1]:
+        # 末端の長さが 0 の経路は `shorten_polyline` が端を動かさないが、従来の出力は
+        # `endpoint_direction` の代替値 (1,0) で縮めていた。SVG のバイト列を変えない。
         dx, dy = endpoint_direction(points)
-        shorten = shorten_amount(obj.arrow_end, arrow_size)
-        if shorten > 0.0:
-            last_x, last_y = points[-1]
-            line_points = points[:-1] + [(last_x - dx * shorten, last_y - dy * shorten)]
+        tip_x, tip_y = points[-1]
+        line_points[-1] = (tip_x - dx * end_amount, tip_y - dy * end_amount)
 
-    d = " ".join(
-        f"{'M' if i == 0 else 'L'} {_fmt(x)} {_fmt(y)}" for i, (x, y) in enumerate(line_points)
-    )
+    d = segments_to_svg_d(rounded_path(line_points, obj.corner_radius), _fmt)
     body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{_CONNECTOR_BODY_CAP_JOIN}/>'
     parts = [body]
     if arrow_visible(obj.arrow_end, arrow_size):
@@ -393,6 +409,14 @@ def _render_connector(document: Document, obj: BaseObject) -> str:
         parts.append(
             _render_arrowhead(
                 tip_x, tip_y, dx, dy, obj.arrow_end, arrow_size, obj.stroke, obj.stroke_width
+            )
+        )
+    if arrow_visible(obj.arrow_start, arrow_size):
+        dx, dy = start_direction(points)
+        tip_x, tip_y = points[0]
+        parts.append(
+            _render_arrowhead(
+                tip_x, tip_y, dx, dy, obj.arrow_start, arrow_size, obj.stroke, obj.stroke_width
             )
         )
     return _wrap_opacity("".join(parts), obj.opacity)

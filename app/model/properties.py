@@ -74,7 +74,7 @@ GROUP_MASK = "mask"
 GROUP_STATE = "state"
 
 _DASH_OPTIONS: tuple[str, ...] = ("solid", "dash", "dot")
-_ARROW_OPTIONS: tuple[str, ...] = ("none", "triangle", "open", "circle")
+_ARROW_OPTIONS: tuple[str, ...] = ("none", "triangle", "open", "circle", "bar")
 _ALIGN_OPTIONS: tuple[str, ...] = ("left", "center", "right")
 _VALIGN_OPTIONS: tuple[str, ...] = ("top", "middle", "bottom")
 _ROUTING_OPTIONS: tuple[str, ...] = ("straight", "orthogonal")
@@ -372,10 +372,24 @@ _CONNECTOR_PROPS = _compose(
             options=_ROUTING_OPTIONS,
             group=GROUP_GEOMETRY,
         ),
+        PropSpec(
+            key="corner_radius",
+            label="角丸半径",
+            kind="number",
+            minimum=0.0,
+            group=GROUP_GEOMETRY,
+        ),
     ],
     content=[],
     appearance=_stroke_specs(nullable=False),
     tail=[
+        PropSpec(
+            key="arrow_start",
+            label="始端矢じり",
+            kind="enum",
+            options=_ARROW_OPTIONS,
+            group=GROUP_ARROWHEADS,
+        ),
         PropSpec(
             key="arrow_end",
             label="終端矢じり",
