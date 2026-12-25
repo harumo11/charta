@@ -222,7 +222,7 @@ class MathItem(BoxItem):
         self._ensure_renderer()
         self.update()
 
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         return QRectF(0.0, 0.0, self._w, self._h).adjusted(-1.0, -1.0, 1.0, 1.0)
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:

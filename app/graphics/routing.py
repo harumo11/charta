@@ -34,7 +34,6 @@ __all__ = [
     "resolve_anchor",
     "resolved_bounding_box",
     "set_reference",
-    "start_direction",
 ]
 
 
@@ -301,23 +300,6 @@ def endpoint_direction(points: list[Point]) -> Point:
     length = math.hypot(dx, dy)
     if length == 0.0:
         return (1.0, 0.0)
-    return (dx / length, dy / length)
-
-
-def start_direction(points: list[Point]) -> Point:
-    """始端セグメントを**始端の先端へ向かう向き**（`points[1] -> points[0]`）の単位ベクトル。
-
-    `endpoint_direction` の鏡像。2 点未満・長さ 0 は (-1.0, 0.0)。
-    """
-    if len(points) < 2:
-        return (-1.0, 0.0)
-    p_from = points[1]
-    p_to = points[0]
-    dx = p_to[0] - p_from[0]
-    dy = p_to[1] - p_from[1]
-    length = math.hypot(dx, dy)
-    if length == 0.0:
-        return (-1.0, 0.0)
     return (dx / length, dy / length)
 
 

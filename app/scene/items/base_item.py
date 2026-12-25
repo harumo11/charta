@@ -34,7 +34,36 @@ _HANDLE_FOLLOW_CHANGES = (
 )
 
 
-class BaseItem(QGraphicsObject):
+class StableBoundsMixin:
+    """`prepareGeometryChange()` の前に `boundingRect()` が縮まないことを保証する。
+
+    Qt の BSP インデックスは、登録時と除去時の両方で `boundingRect()` を読む。item が
+    モデル（`self.obj`）を直接読んで矩形を作ると、`Document` の書き換えだけで通知前に
+    矩形が縮み、`prepareGeometryChange()` が外側の葉を見落として古い参照が残る
+    （その item を削除した後の問い合わせで segfault する）。そこで前回の
+    `prepareGeometryChange()` 以降に返した矩形すべてと現在値の和を返す。
+    サブクラスは `boundingRect` ではなく `_current_bounds` を実装する。
+    Qt のクラスより前に継承すること。
+    """
+
+    _reported_bounds: QRectF | None = None
+
+    def _current_bounds(self) -> QRectF:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def boundingRect(self) -> QRectF:
+        rect = self._current_bounds()
+        if self._reported_bounds is not None:
+            rect = rect.united(self._reported_bounds)
+        self._reported_bounds = rect
+        return QRectF(rect)
+
+    def prepareGeometryChange(self) -> None:
+        super().prepareGeometryChange()  # ここでは旧矩形を含む値が読まれる
+        self._reported_bounds = None
+
+
+class BaseItem(StableBoundsMixin, QGraphicsObject):
     """全 QGraphicsItem 実装の共通基底。obj <-> item の同期と選択ハンドル管理を行う。"""
 
     geometryChanged = Signal()
@@ -84,9 +113,6 @@ class BaseItem(QGraphicsObject):
     # ------------------------------------------------------------------
     # QGraphicsItem インターフェース（サブクラスが実装）
     # ------------------------------------------------------------------
-    def boundingRect(self) -> QRectF:  # pragma: no cover - abstract
-        raise NotImplementedError
-
     def ink_rect(self) -> QRectF:
         """実際にインクが乗る矩形（アイテムローカル座標）。既定は `boundingRect()`。
 

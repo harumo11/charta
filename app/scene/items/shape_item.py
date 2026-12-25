@@ -11,7 +11,8 @@ from PySide6.QtGui import QBrush, QColor, QPainterPath, QPainterPathStroker, QPe
 from PySide6.QtWidgets import QGraphicsItem
 
 from app.commands.commands import SetPropertyCommand
-from app.graphics.arrows import arrow_visible, shorten_amount
+from app.graphics.arrows import arrow_visible
+from app.graphics.polyline import arrow_axis
 from app.graphics.routing import Box, Point, binding_reaches, compute_endpoints, resolve_anchor
 from app.graphics.strokes import is_stroked, stroke_margin
 from app.model.objects import BaseObject
@@ -23,7 +24,7 @@ from app.scene.anchor_snap import (
     scene_threshold,
 )
 from app.scene.handles import EndpointHandleSet
-from app.scene.items.arrow_paint import paint_arrowhead
+from app.scene.items.arrow_paint import paint_line
 from app.scene.items.base_item import BaseItem
 from app.scene.items.box_item import BoxItem
 from app.scene.items.line_hit import hit_tolerance, line_hit_shape
@@ -67,21 +68,11 @@ def pen_for(obj: BaseObject) -> QPen:
     return pen
 
 
-def _unit_vector(p_from: QPointF, p_to: QPointF) -> tuple[float, float] | None:
-    """p_from -> p_to の単位ベクトル。長さ0なら None（矢じり描画をスキップさせる）。"""
-    dx = p_to.x() - p_from.x()
-    dy = p_to.y() - p_from.y()
-    length = math.hypot(dx, dy)
-    if length == 0.0:
-        return None
-    return (dx / length, dy / length)
-
-
 @register_item("rect", "ellipse")
 class RectEllipseItem(BoxItem):
     """rect / ellipse を描画するアイテム。box handles（8方向リサイズ+回転）を持つ。"""
 
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         # shape() の当たり判定帯（最小 _MIN_HIT_WIDTH）が boundingRect の外にはみ出すと、
         # Qt の BSP インデックスが item を候補から落として縁のクリックを取りこぼす。
         # stroke_width が 8 未満のとき（既定 2.0）に実際に起きるので margin は帯幅の
@@ -183,18 +174,11 @@ class LineItem(BaseItem):
     #: boundingRect が呼ばれ得るのでクラス既定値を持つ。
     _hit_tol: float = 4.0
 
-    #: 直近の同期時点のインク境界の余白（線幅と矢じり）。`boundingRect` は現在値との
-    #: 大きいほうを使うので、モデルが先に書き換わっても `sync_from_model` の
-    #: prepareGeometryChange より前に矩形が縮まない（先に縮むと BSP に古い参照が残り、
-    #: 削除後の問い合わせで segfault する）。
-    _ink_margin: float = 0.0
-
     def __init__(self, obj: BaseObject, document: Document | None = None) -> None:
         super().__init__(obj, document)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
         self._shape_cache: tuple[tuple[Any, ...], QPainterPath] | None = None
         self._hit_tol = hit_tolerance(None)
-        self._ink_margin = self._style_margin()
         self._p1: list[float] = list(obj.p1)
         self._p2: list[float] = list(obj.p2)
         self.setPos(0.0, 0.0)
@@ -228,7 +212,6 @@ class LineItem(BaseItem):
         # 常にライブより優先されるべきなので、ここで無条件に解除する。
         self._live_p1 = None
         self._live_p2 = None
-        self._ink_margin = self._style_margin()
         self._recompute_points()
         super().sync_from_model()
         # line/arrow は p1/p2 が幾何の真実源。pos/rotation は常に恒等のまま、
@@ -257,7 +240,7 @@ class LineItem(BaseItem):
         return margin
 
     def _ink_bounds(self, extra: float) -> QRectF:
-        margin = max(self._ink_margin, self._style_margin()) + extra
+        margin = self._style_margin() + extra
         x1, y1 = self._p1
         x2, y2 = self._p2
         rect = QRectF(QPointF(min(x1, x2), min(y1, y2)), QPointF(max(x1, x2), max(y1, y2)))
@@ -271,49 +254,28 @@ class LineItem(BaseItem):
         """
         return self._ink_bounds(0.0)
 
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         # shape() は画面 px の許容幅だけインクの外へ広がる（ズームで変わる）。
         # boundingRect は常に shape を内包しないと Qt の BSP が縁のヒットを落とす。
         return self._ink_bounds(self._hit_tol)
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:
-        p1 = QPointF(*self._p1)
-        p2 = QPointF(*self._p2)
-        direction = _unit_vector(p1, p2)
         arrow_size = max(float(self.obj.arrow_size), 0.0)
-        line_p1, line_p2 = p1, p2
-        if direction is not None and arrow_size > 0.0:
-            dx, dy = direction
-            if self.obj.arrow_end != "none":
-                shorten = shorten_amount(self.obj.arrow_end, arrow_size)
-                if shorten:
-                    line_p2 = QPointF(p2.x() - dx * shorten, p2.y() - dy * shorten)
-            if self.obj.arrow_start != "none":
-                shorten = shorten_amount(self.obj.arrow_start, arrow_size)
-                if shorten:
-                    line_p1 = QPointF(p1.x() + dx * shorten, p1.y() + dy * shorten)
-
-        painter.setPen(pen_for(self.obj))
-        painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-        painter.drawLine(line_p1, line_p2)
-
-        if direction is not None and arrow_size > 0.0:
-            dx, dy = direction
-            color = QColor(self.obj.stroke) if self.obj.stroke else QColor(0, 0, 0)
-            if self.obj.arrow_end != "none":
-                paint_arrowhead(
-                    painter, p2, (dx, dy), self.obj.arrow_end, arrow_size, pen_for(self.obj), color
-                )
-            if self.obj.arrow_start != "none":
-                paint_arrowhead(
-                    painter,
-                    p1,
-                    (-dx, -dy),
-                    self.obj.arrow_start,
-                    arrow_size,
-                    pen_for(self.obj),
-                    color,
-                )
+        axis, start, end = arrow_axis(
+            [(self._p1[0], self._p1[1]), (self._p2[0], self._p2[1])],
+            self.obj.arrow_start,
+            self.obj.arrow_end,
+            arrow_size,
+            float(self.obj.stroke_width),
+        )
+        paint_line(
+            painter,
+            pen_for(self.obj),
+            QColor(self.obj.stroke) if self.obj.stroke else QColor(0, 0, 0),
+            axis,
+            ((self.obj.arrow_end, end), (self.obj.arrow_start, start)),
+            arrow_size,
+        )
 
     def shape(self) -> QPainterPath:
         """当たり判定 = 実際に描かれるインク（軸＋矢じり）± 画面 4px（要望3）。

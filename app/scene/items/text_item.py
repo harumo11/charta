@@ -356,7 +356,7 @@ class TextItem(BoxItem):
         self._layout_rect_cache = (key, rect)
         return rect
 
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         """箱に加え、箱からあふれたテキストの実描画領域も含める。
 
         `paint`（`draw_text_block` の行単位描画）はクリップせずあふれ分も描くため、

@@ -45,8 +45,16 @@ Point = tuple[float, float]
 #   - circle: 円の中心は tip にあり半径は 0.5*size。線は半径ぶんだけ短縮すれば
 #     円の縁でちょうど接する（0.5）。
 #   - open: V字の頂点が tip そのもの → 短縮なし（0.0）。
-#   - bar: 棒は tip に置く → 軸は tip まで届く（0.0）。
-SHORTEN: dict[str, float] = {"triangle": 1.0, "circle": 0.5, "open": 0.0, "bar": 0.0}
+#   - bar: 棒は tip より `bar_setback(size, stroke_width)` 手前に置き、軸は棒で止める。
+#     tip は接続先の輪郭上なので、tip に置くと棒が輪郭線に重なって T 字が見えない。
+#     この表の値は size に比例する分だけ（線幅の分は `bar_setback` が足す）。
+BAR_SETBACK_RATIO = 0.4
+SHORTEN: dict[str, float] = {
+    "triangle": 1.0,
+    "circle": 0.5,
+    "open": 0.0,
+    "bar": BAR_SETBACK_RATIO,
+}
 
 # open 矢じりの開き角（3 実装とも `radians(28.0)` で一致）。
 OPEN_ANGLE = math.radians(28.0)
@@ -64,16 +72,25 @@ BAR_HALF_LENGTH_RATIO = 0.5
 STROKED_HEADS: frozenset[str] = frozenset({"open", "bar"})
 
 
-def shorten_amount(shape: str, size: float) -> float:
+def bar_setback(size: float, stroke_width: float) -> float:
+    """bar（T 字）の棒の中心を tip からどれだけ手前に置くか。
+
+    `size * BAR_SETBACK_RATIO` に線幅を足す。tip は接続先の輪郭線の中心にあるので、
+    size に比例する分だけだと、線が太いときに棒と輪郭線の太さが隙間を食い潰す
+    （既定の size 12 で線幅 6 だと隙間が消えた）。接続先の線幅が同じなら、
+    インクの縁どうしの隙間は線幅によらず `size * BAR_SETBACK_RATIO` になる。
+    """
+    return size * BAR_SETBACK_RATIO + max(stroke_width, 0.0)
+
+
+def shorten_amount(shape: str, size: float, stroke_width: float) -> float:
     """`shape` の矢じりのために線本体を tip 側からどれだけ短縮するか。
 
-    未知の形状・"none" は 0.0（短縮なし）を返す。
-
-    呼び出し元での対応:
-    - shape_item.LineItem.paint: `_ARROW_SHORTEN.get(obj.arrow_end/start, 0.0) * arrow_size`
-    - connector_item.ConnectorItem.paint: 同上（`_ARROW_SIZE` 固定値 12.0 を渡す）
-    - svg_exporter._render_line / _render_connector: 同上
+    未知の形状・"none" は 0.0（短縮なし）を返す。`stroke_width` を使うのは bar だけ
+    （軸を棒の中心で止める。`bar_setback`）。呼び出しは `polyline.arrow_axis` に一本化してある。
     """
+    if shape == "bar":
+        return bar_setback(size, stroke_width)
     return SHORTEN.get(shape, 0.0) * size
 
 
@@ -90,10 +107,7 @@ def arrow_visible(shape: str, size: float) -> bool:
 def unit_vector(p_from: Point, p_to: Point) -> Point | None:
     """`p_from` → `p_to` の単位ベクトル。長さ 0 なら None（矢じり描画をスキップさせる）。
 
-    対応: shape_item._unit_vector（QPointF 引数版）、svg_exporter._unit_vector
-    （float 引数版）。両者は引数の型が異なるだけでロジックは同一。
-    connector_item は同等の役割を `app.graphics.routing.endpoint_direction` に
-    委ねており、このヘルパー自体の重複はしていない。
+    line / arrow / connector の端の向きは `polyline.arrow_axis` がこの関数で決める。
     """
     dx = p_to[0] - p_from[0]
     dy = p_to[1] - p_from[1]
@@ -156,15 +170,22 @@ def open_segment_ends(tip: Point, direction: Point, size: float) -> tuple[Point,
     return (ends[0], ends[1])
 
 
-def bar_segment_ends(tip: Point, direction: Point, size: float) -> tuple[Point, Point]:
-    """bar（T 字）矢じりの線分の両端 `(end_plus, end_minus)`。中心は tip、向きは direction に直交。
+def bar_segment_ends(
+    tip: Point, direction: Point, size: float, stroke_width: float
+) -> tuple[Point, Point]:
+    """bar（T 字）矢じりの線分の両端 `(end_plus, end_minus)`。向きは direction に直交。
+
+    中心は tip から `bar_setback(size, stroke_width)` 手前（接続先との間に隙間を作る）。
 
     `direction` は線が tip に向かう単位ベクトル。
     """
     dx, dy = direction
     perp = (-dy, dx)
     half = size * BAR_HALF_LENGTH_RATIO
+    setback = bar_setback(size, stroke_width)
+    cx = tip[0] - dx * setback
+    cy = tip[1] - dy * setback
     return (
-        (tip[0] + perp[0] * half, tip[1] + perp[1] * half),
-        (tip[0] - perp[0] * half, tip[1] - perp[1] * half),
+        (cx + perp[0] * half, cy + perp[1] * half),
+        (cx - perp[0] * half, cy - perp[1] * half),
     )

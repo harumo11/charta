@@ -76,7 +76,7 @@ def test_bar_path_matches_shared_geometry(qapp: Any, place: str) -> None:
     at_start = place.endswith("start")
     tip = (60.0, 100.0) if at_start else (240.0, 100.0)
     direction = (-1.0, 0.0) if at_start else (1.0, 0.0)
-    plus, minus = bar_segment_ends(tip, direction, 24.0)
+    plus, minus = bar_segment_ends(tip, direction, 24.0, 4.0)
     assert head.get("d") == (f"M {plus[0]:.3f} {plus[1]:.3f} L {minus[0]:.3f} {minus[1]:.3f}")
     assert "stroke-dasharray" not in head.attrib
     assert head.get("fill") == "none"
@@ -98,10 +98,10 @@ def test_arrow_type_supports_bar_at_both_ends(qapp: Any) -> None:
         )
     )
     body, end, start = _elements(document_to_svg(doc))
-    # bar は軸を短縮しない。
-    assert body.get("d") == "M 60.000 100.000 L 240.000 100.000"
-    assert end.get("d", "").startswith("M 240.000")
-    assert start.get("d", "").startswith("M 60.000")
+    # bar の中心は tip から 0.4 * size（既定 12）＋線幅（既定 2）だけ手前。軸もそこで止める。
+    assert body.get("d") == "M 66.800 100.000 L 233.200 100.000"
+    assert end.get("d", "").startswith("M 233.200")
+    assert start.get("d", "").startswith("M 66.800")
 
 
 def test_connector_start_head_follows_end_head_and_shortens_body(qapp: Any) -> None:
@@ -164,8 +164,8 @@ def test_corner_radius_emits_curves_only_when_positive(qapp: Any) -> None:
 # --------------------------------------------------------------------------
 
 #: 画面と SVG のラスタで「違う」と数えるチャンネル差と、許す画素数。
-_CHANNEL_DIFF = 96
-_MAX_MISMATCH = 12
+_CHANNEL_DIFF = 32
+_MAX_MISMATCH = 2
 
 
 def _rgb(image: QImage) -> np.ndarray:

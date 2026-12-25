@@ -36,7 +36,7 @@ def normalize_freehand_points(
 class FreehandItem(BoxItem):
     """freehand オブジェクトを描画するアイテム。BoxHandleSet で変形する。"""
 
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         margin = stroke_margin(self.obj)
         return QRectF(0.0, 0.0, self._w, self._h).adjusted(-margin, -margin, margin, margin)
 

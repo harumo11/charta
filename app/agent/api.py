@@ -1735,6 +1735,8 @@ class AgentAPI:
         `color` を使うなど、型によって持つキーが違う。持たないキーは黙って
         捨てず `skipped` として報告する（`update_objects` は同じ状況を
         `key_not_on_type` でエラーにするので、混在配布にはこちらを使う）。
+        `from_id` のコピー（`keys` 未指定）では、コピー元と先の片方だけが connector なら
+        `corner_radius` を配らず `skipped` に載せる（同名だが別の意味）。
         1 件も適用先が無い束はエラーにする（バッチ丸ごとの no-op を作らない）。
         """
         self._require_revision(expect_revision)
@@ -1756,6 +1758,7 @@ class AgentAPI:
             )
 
         document = self._document
+        from_type = self._resolve(from_id).type if from_id is not None and keys is None else None
         errors: list[FieldError] = []
         planned: list[tuple[BaseObject, dict[str, Any], list[str]]] = []
         for index, oid in enumerate(ids):
@@ -1765,6 +1768,11 @@ class AgentAPI:
                 errors.append(locked_error)
                 continue
             own = set(styles.style_keys_for(obj.type))
+            # `corner_radius` は rect と connector で同名だが別の意味（connector の既定 0 が
+            # rect の角丸を黙って消す）。コピー元と先の片方だけが connector なら配らない。
+            # `keys` で名指しされた場合と、明示の style={...}/登録名はそのまま配る。
+            if from_type is not None and (from_type == "connector") != (obj.type == "connector"):
+                own.discard("corner_radius")
             applicable = {k: v for k, v in bundle.items() if k in own}
             skipped = sorted(k for k in bundle if k not in own)
             if applicable:

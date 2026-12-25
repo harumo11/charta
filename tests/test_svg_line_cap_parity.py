@@ -62,7 +62,8 @@ def test_line_arrow_connector_svg_matches_screen_pen(qapp: Any) -> None:
         # connector の本体だけは miter: 画面は 1 本の drawPath を MiterJoin で描く
         # （`ConnectorItem.paint`。区間ごとの drawLine だった頃の四角い角と同じ見た目）。
         # `pen_for` の bevel は単一区間の line/arrow・open 矢じりにだけ当てはまる前提。
-        is_connector_body = tag.count(" M ") == 0 and tag.count(" L ") >= 2
+        # 横に並んだ接続の本体は 2 点（`arrow_axis` が直進の中間点を落とす）なので y で見分ける。
+        is_connector_body = " 120.000 L " in tag and tag.count(" M ") == 0
         want = "miter" if is_connector_body else join
         assert f'stroke-linejoin="{want}"' in tag, tag
 

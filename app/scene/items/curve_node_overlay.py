@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
 
 from app.graphics import curves
 from app.scene.handles import make_handle
+from app.scene.items.base_item import StableBoundsMixin
 
 if TYPE_CHECKING:
     from app.scene.items.curve_item import CurveItem
@@ -35,7 +36,7 @@ _NODE_PEN_COLOR = "#FF6D00"
 _NODE_SIZE = 8.0
 
 
-class CurveNodeOverlay(QGraphicsItem):
+class CurveNodeOverlay(StableBoundsMixin, QGraphicsItem):
     """曲線のノード編集オーバーレイ（`CurveItem` の子、`CropOverlay`/`MaskEditOverlay` と同格）。"""
 
     def __init__(self, curve_item: CurveItem) -> None:
@@ -51,7 +52,7 @@ class CurveNodeOverlay(QGraphicsItem):
     # ------------------------------------------------------------------
     # ジオメトリ
     # ------------------------------------------------------------------
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         return self._curve_item.boundingRect()
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:

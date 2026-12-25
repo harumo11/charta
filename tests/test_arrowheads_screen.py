@@ -86,7 +86,7 @@ def _near_tip(shape: str, tip: tuple[float, float], direction: tuple[float, floa
         end, _ = open_segment_ends(tip, direction, SIZE)
         p = [(tip[i] + 3.0 * end[i]) / 4.0 for i in range(2)]
     else:
-        end, _ = bar_segment_ends(tip, direction, SIZE)
+        end, _ = bar_segment_ends(tip, direction, SIZE, 2.0)  # 線幅は既定の 2
         p = [tip[i] * 0.1 + end[i] * 0.9 for i in range(2)]
     return QPointF(*p)
 
@@ -128,7 +128,7 @@ def test_bar_stays_solid_on_dashed_axis(qapp: Any, make: Any) -> None:
     scene = _scene()
     make(scene, arrow_start="bar", arrow_end="bar", dash="dot", stroke_width=4.0, arrow_size=60.0)
     image = _render(scene)
-    for x in (100.0, 300.0):
+    for x in (128.0, 272.0):  # 棒の中心は tip から 0.4 * size + 線幅だけ手前
         assert all(_dark(image, x, y) for y in range(172, 229)), x
 
 

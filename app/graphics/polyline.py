@@ -10,7 +10,7 @@ import math
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from app.graphics.arrows import unit_vector
+from app.graphics.arrows import arrow_visible, shorten_amount, unit_vector
 
 Point = tuple[float, float]
 #: ("M", p) / ("L", p) / ("C", c1, c2, p)
@@ -27,11 +27,21 @@ def shorten_polyline(
     """両端を内側へ縮めた点列を返す（矢じりの下に軸を潜らせない）。
 
     量が 0 以下、点が 2 未満、その端のセグメント長が 0 のときは、その端を動かさない。
-    量がセグメント長を超えても切り詰めない。向きは両端とも**元の**点列から取る。
+    量はその端のセグメント長で頭打ちにする（超えると軸が角や反対の端を越えて折り返す）。
+    2 点の折れ線で両端の合計が全長を超えるときは、比を保って全長に収める。
+    向きは両端とも**元の**点列から取る。
     """
     result = list(points)
     if len(points) < 2:
         return result
+    start_amount = max(min(start_amount, math.dist(points[0], points[1])), 0.0)
+    end_amount = max(min(end_amount, math.dist(points[-2], points[-1])), 0.0)
+    if len(points) == 2:
+        total = start_amount + end_amount
+        length = math.dist(points[0], points[1])
+        if total > length > 0.0:
+            start_amount *= length / total
+            end_amount *= length / total
     if start_amount > 0.0:
         direction = unit_vector(points[0], points[1])
         if direction is not None:
@@ -45,6 +55,81 @@ def shorten_polyline(
     return result
 
 
+#: 矢じりの先端と向き `(tip, direction)`。
+Head = tuple[Point, Point]
+
+# これ未満の距離の 2 点は同じ点として扱う。
+_COINCIDENT_EPS = 1e-9
+
+
+def _coincident(points: Sequence[Point]) -> bool:
+    return all(math.dist(points[0], q) < _COINCIDENT_EPS for q in points)
+
+
+def simplify_polyline(points: Sequence[Point]) -> list[Point]:
+    """連続する重複点と、同じ向きに直進するだけの中間点を取り除く。
+
+    整列した orthogonal 経路は `[p1, 中点, 中点, p2]` になる。そのままだと端のセグメントが
+    全長の半分しかなく、端の向きと短縮量が straight と食い違う。折り返しの頂点は残す。
+    """
+    distinct: list[Point] = []
+    for point in points:
+        if distinct and math.dist(distinct[-1], point) < _COINCIDENT_EPS:
+            continue
+        distinct.append(point)
+    if len(distinct) < 3:
+        return distinct
+    result = [distinct[0]]
+    for cur, nxt in zip(distinct[1:], distinct[2:], strict=False):
+        u = unit_vector(result[-1], cur)
+        v = unit_vector(cur, nxt)
+        if u is not None and v is not None:
+            straight = abs(u[0] * v[1] - u[1] * v[0]) < _STRAIGHT_EPS
+            if straight and u[0] * v[0] + u[1] * v[1] > 0.0:
+                continue
+        result.append(cur)
+    result.append(distinct[-1])
+    return result
+
+
+def arrow_axis(
+    points: Sequence[Point], start_shape: str, end_shape: str, size: float, stroke_width: float
+) -> tuple[list[Point], Head | None, Head | None]:
+    """`(矢じりの下で縮めた軸の点列, 始端の矢じり, 終端の矢じり)`。
+
+    line / arrow / connector の画面・当たり判定・SVG が共有する唯一の規則。
+    矢じりを描かない端（"none"・サイズ 0）は None で、縮めない。軸の点列は次のどれか:
+
+    - 通常: `simplify_polyline` した点列の両端を矢じりの分だけ縮めたもの。
+    - **空**: 矢じりの分を縮めたら軸が残らなかった（矢じりだけを描く。軸を点として
+      描くと、矢じりの後ろに線幅四方の切れ端が出る）。
+    - 同じ点 2 個: 元の点列が全部同じ点（長さ 0）。矢じりは無い。
+    """
+    pts = [(float(x), float(y)) for x, y in points]
+    if len(pts) < 2:
+        return pts, None, None
+    pts = simplify_polyline(pts)
+    if len(pts) < 2:
+        return [pts[0], pts[0]], None, None
+
+    def head(shape: str, p_from: Point, tip: Point) -> Head | None:
+        direction = unit_vector(p_from, tip)
+        if direction is None or not arrow_visible(shape, size):
+            return None
+        return (tip, direction)
+
+    start = head(start_shape, pts[1], pts[0])
+    end = head(end_shape, pts[-2], pts[-1])
+    axis = shorten_polyline(
+        pts,
+        shorten_amount(start_shape, size, stroke_width) if start else 0.0,
+        shorten_amount(end_shape, size, stroke_width) if end else 0.0,
+    )
+    if _coincident(axis):
+        axis = []
+    return axis, start, end
+
+
 def rounded_path(points: Sequence[Point], radius: float) -> list[Segment]:
     """折れ線の内側の頂点を円弧（3 次ベジエ近似）に置き換えたパス。
 
@@ -54,7 +139,8 @@ def rounded_path(points: Sequence[Point], radius: float) -> list[Segment]:
     if not points:
         return []
     segments: list[Segment] = [("M", points[0])]
-    if radius <= 0.0 or len(points) < 3:
+    # `not radius > 0.0` は NaN も角丸なしに落とす（手編集の project.json から届きうる）。
+    if not radius > 0.0 or len(points) < 3:
         segments.extend(("L", p) for p in points[1:])
         return segments
 

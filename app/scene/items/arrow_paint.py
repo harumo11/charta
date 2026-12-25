@@ -11,10 +11,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QPainterPath, QPainterPathStroker, QPen
 
 from app.graphics.arrows import (
     STROKED_HEADS,
@@ -23,8 +24,63 @@ from app.graphics.arrows import (
     open_segment_ends,
     triangle_points,
 )
+from app.graphics.polyline import Head, rounded_path
+from app.scene.items.line_hit import add_head, segments_path
 
 Point = tuple[float, float]
+
+
+def paint_line(
+    painter: Any,
+    pen: QPen,
+    color: QColor,
+    axis: Sequence[Point],
+    heads: Sequence[tuple[str, Head | None]],
+    size: float,
+    *,
+    corner_radius: float = 0.0,
+    miter: bool = False,
+) -> None:
+    """line / arrow / connector の軸と矢じりを描く（`polyline.arrow_axis` の結果を渡す）。
+
+    - `axis`: 縮めた軸の点列。空なら軸を描かない。2 点なら `drawLine`（長さ 0 でも
+      SquareCap の点になる。SVG の `M p L p` と同じ）、3 点以上は 1 本のパス。
+    - `heads`: `(形, arrow_axis が返した矢じり)` の列。None の端は描かない。
+    - `miter`: 折れ角を `SvgMiterJoin` にする（connector。理由は `ConnectorItem.paint`）。
+
+    **半透明のときは軸と矢じりを 1 つの塗りにまとめる。** Qt はアイテムの不透明度を描画
+    命令ごとに合成するので、別々に描くと軸と矢じりの重なり（T 字の交点・三角の底辺）だけ
+    濃くなる。SVG は `<g opacity>` でまとめて 1 回合成するので、画面・PNG・PDF もそれに
+    合わせる。不透明なら結果は同じなので、従来どおりペンで描く。
+    """
+    body_pen = QPen(pen)
+    if miter:
+        body_pen.setJoinStyle(Qt.PenJoinStyle.SvgMiterJoin)
+    stroked = body_pen.style() != Qt.PenStyle.NoPen
+    shown = [(shape, head) for shape, head in heads if head is not None]
+    body = segments_path(rounded_path(axis, corner_radius)) if axis else None
+
+    if shown and painter.opacity() < 1.0:
+        width = body_pen.widthF() if stroked else 0.0
+        ink = QPainterPath()
+        ink.setFillRule(Qt.FillRule.WindingFill)
+        if body is not None and stroked:
+            ink.addPath(QPainterPathStroker(body_pen).createStroke(body))
+        for shape, (tip, direction) in shown:
+            add_head(ink, shape, tip, direction, size, width, width)
+        painter.setPen(QPen(Qt.PenStyle.NoPen))
+        painter.setBrush(QBrush(color))
+        painter.drawPath(ink)
+        return
+
+    painter.setPen(body_pen)
+    painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+    if len(axis) == 2:
+        painter.drawLine(QPointF(*axis[0]), QPointF(*axis[1]))
+    elif body is not None:
+        painter.drawPath(body)
+    for shape, (tip, direction) in shown:
+        paint_arrowhead(painter, QPointF(*tip), direction, shape, size, pen, color)
 
 
 def paint_arrowhead(
@@ -77,5 +133,5 @@ def paint_arrowhead(
             painter.drawLine(tip, QPointF(*end_plus))
             painter.drawLine(tip, QPointF(*end_minus))
         else:
-            end_plus, end_minus = bar_segment_ends(tip_pt, direction, size)
+            end_plus, end_minus = bar_segment_ends(tip_pt, direction, size, head_pen.widthF())
             painter.drawLine(QPointF(*end_plus), QPointF(*end_minus))

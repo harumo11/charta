@@ -86,7 +86,7 @@ class CurveItem(BoxItem):
         self._path = path
         return path
 
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         """構築パスの boundingRect を stroke_width/2 で膨らませたもの。
 
         Catmull-Rom のオーバーシュート（アンカー間で制御点が bbox 外に張り出す）が

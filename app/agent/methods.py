@@ -258,7 +258,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "矢じり arrow_start（既定 none）/ arrow_end（既定 triangle）は "
             "none / triangle / open / circle / bar（bar は抑制を表す T 字）",
             "corner_radius は orthogonal の折れ角を丸める半径（既定 0 = 直角。straight では無効）。"
-            "この 2 つは create_objects の connections でも指定できる",
+            "arrow_start / arrow_end / corner_radius は "
+            "create_objects の connections でも指定できる",
             "これから作る図形も一緒に結ぶなら create_objects の items（ref 付き）+ "
             "connections のほうが 1 往復で済む",
         ),

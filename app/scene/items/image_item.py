@@ -150,7 +150,7 @@ class ImageItem(BoxItem):
     # ------------------------------------------------------------------
     # QGraphicsItem インターフェース
     # ------------------------------------------------------------------
-    def boundingRect(self) -> QRectF:
+    def _current_bounds(self) -> QRectF:
         return QRectF(0.0, 0.0, self._w, self._h)
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:

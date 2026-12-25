@@ -326,9 +326,12 @@ def test_moving_an_unrelated_object_reroutes_the_canvas(qapp) -> None:
 
         after = list(item._points)
         assert after != before, "無関係なオブジェクトの移動で経路が更新される"
-        assert [(round(x, 3), round(y, 3)) for x, y in after] == _connector_path_from_svg(
-            document_to_svg(document)
-        ), "更新後も SVG と一致する"
+        # 障害物がどいた後の経路は一直線。SVG は直進するだけの中間点を出さない（`arrow_axis`）。
+        from app.graphics.polyline import simplify_polyline
+
+        assert [
+            (round(x, 3), round(y, 3)) for x, y in simplify_polyline(after)
+        ] == _connector_path_from_svg(document_to_svg(document)), "更新後も SVG と一致する"
 
 
 def test_reroute_is_coalesced_into_one_pass(qapp, monkeypatch) -> None:

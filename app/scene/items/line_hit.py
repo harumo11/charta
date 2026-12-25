@@ -8,7 +8,7 @@ SquareCap で両端の先へ約 10px はみ出していた。軸のインクは�
 
 新しい規則: 当たり判定 = **実際に描かれるインク** ± **画面 px の許容幅**。
 
-- インク = 「矢じりの下で `shorten_amount` だけ縮めた軸（SquareCap・幅 stroke_width。
+- インク = 「矢じりの下で縮めた軸（`polyline.arrow_axis`。SquareCap・幅 stroke_width。
   `pen_for` の既定 cap と同じ）」
   ∪ 「矢じりの形」。矢じりの幾何は `paint_arrowhead` と同じ `app.graphics.arrows` の
   関数から作るので、見えている形と掴める形が構造的にずれない。
@@ -33,15 +33,12 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QPainterPath, QPainterPathStroker, QPolygonF
 
 from app.graphics.arrows import (
-    arrow_visible,
     bar_segment_ends,
     circle_center_radius,
     open_segment_ends,
-    shorten_amount,
     triangle_points,
-    unit_vector,
 )
-from app.graphics.polyline import Segment, rounded_path, shorten_polyline
+from app.graphics.polyline import Segment, arrow_axis, rounded_path
 from app.scene.anchor_snap import scene_threshold
 
 Point = tuple[float, float]
@@ -86,10 +83,20 @@ def segments_path(segments: Sequence[Segment]) -> QPainterPath:
     return path
 
 
-def _add_head(
-    ink: QPainterPath, shape: str, tip: Point, direction: Point, size: float, ink_width: float
+def add_head(
+    ink: QPainterPath,
+    shape: str,
+    tip: Point,
+    direction: Point,
+    size: float,
+    ink_width: float,
+    stroke_width: float,
 ) -> None:
-    """`paint_arrowhead` が描くのと同じ幾何の矢じりを `ink` へ足す。"""
+    """`paint_arrowhead` が描くのと同じ幾何の矢じりを `ink` へ足す。
+
+    `ink_width` は線で描く形（open / bar）の線の太さ（0 以下なら足さない）、
+    `stroke_width` はモデルの線幅（bar の位置を決める。`arrows.bar_setback`）。
+    """
     if shape == "triangle":
         poly = QPolygonF([QPointF(*p) for p in triangle_points(tip, direction, size)])
         head = QPainterPath()
@@ -101,6 +108,8 @@ def _add_head(
         head = QPainterPath()
         head.addEllipse(QPointF(*center), radius, radius)
         ink.addPath(head)
+    elif ink_width <= 0.0:
+        return
     elif shape == "open":
         # V 字は線（ペン幅 = stroke_width）で描かれるので、その線分をインクとして扱う。
         for end in open_segment_ends(tip, direction, size):
@@ -109,7 +118,7 @@ def _add_head(
             seg.lineTo(QPointF(*end))
             ink.addPath(_stroke(seg, ink_width, round_=False))
     elif shape == "bar":
-        end_plus, end_minus = bar_segment_ends(tip, direction, size)
+        end_plus, end_minus = bar_segment_ends(tip, direction, size, stroke_width)
         seg = QPainterPath()
         seg.moveTo(QPointF(*end_plus))
         seg.lineTo(QPointF(*end_minus))
@@ -136,20 +145,15 @@ def ink_path(
     ink_width = max(float(stroke_width), 1.0)
     pts = [(float(x), float(y)) for x, y in points]
     ink = QPainterPath()
+    # 軸と矢じりは重なる（T 字の交点など）。既定の OddEvenFill だと重なりが穴になる。
+    ink.setFillRule(Qt.FillRule.WindingFill)
     if len(pts) < 2:
         return ink
-    start_dir = unit_vector(pts[0], pts[1])
-    end_dir = unit_vector(pts[-2], pts[-1])
-    show_end = end_dir is not None and arrow_visible(end_shape, arrow_size)
-    show_start = start_dir is not None and arrow_visible(start_shape, arrow_size)
-    draw = shorten_polyline(
-        pts,
-        shorten_amount(start_shape, arrow_size) if show_start else 0.0,
-        shorten_amount(end_shape, arrow_size) if show_end else 0.0,
-    )
-    if all(math.hypot(q[0] - draw[0][0], q[1] - draw[0][1]) < 1e-9 for q in draw):
-        # 長さ 0 の軸（全点が一致。FlatCap の太線は空になる）。点として掴めるよう小さな円にする。
-        # 2 点に限らない: 既定 orthogonal の退化経路は同一点 4 個になる（R3-S4）。
+    draw, start, end = arrow_axis(pts, start_shape, end_shape, arrow_size, float(stroke_width))
+    if not draw:
+        pass  # 矢じりの分で軸が残らなかった（矢じりだけが描かれる）
+    elif all(math.hypot(q[0] - draw[0][0], q[1] - draw[0][1]) < 1e-9 for q in draw):
+        # 長さ 0 の線（全点が一致。FlatCap の太線は空になる）。点として掴めるよう小さな円にする。
         dot = QPainterPath()
         dot.addEllipse(QPointF(*draw[0]), ink_width / 2.0, ink_width / 2.0)
         ink.addPath(dot)
@@ -157,12 +161,9 @@ def ink_path(
         axis = segments_path(rounded_path(draw, corner_radius))
         ink.addPath(_stroke(axis, ink_width, round_=False, miter=miter))
 
-    if show_end:
-        assert end_dir is not None
-        _add_head(ink, end_shape, pts[-1], end_dir, arrow_size, ink_width)
-    if show_start:
-        assert start_dir is not None
-        _add_head(ink, start_shape, pts[0], (-start_dir[0], -start_dir[1]), arrow_size, ink_width)
+    for head, shape in ((end, end_shape), (start, start_shape)):
+        if head is not None:
+            add_head(ink, shape, head[0], head[1], arrow_size, ink_width, float(stroke_width))
     return ink
 
 
@@ -189,5 +190,9 @@ def line_hit_shape(
     )
     if ink.isEmpty():
         return ink
-    band = _stroke(ink, 2.0 * max(tol, 0.0), round_=True)
-    return ink.united(band)
+    # `united` は使わない（WindingFill のまま重ねるだけ。速く、重なりも穴にならない）。
+    hit = QPainterPath()
+    hit.setFillRule(Qt.FillRule.WindingFill)
+    hit.addPath(ink)
+    hit.addPath(_stroke(ink, 2.0 * max(tol, 0.0), round_=True))
+    return hit

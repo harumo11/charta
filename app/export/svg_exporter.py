@@ -26,23 +26,18 @@ from PySide6.QtGui import QFont, QFontInfo, QPainterPath
 from app.export.text_outline import text_to_path, valign_offset, wrapped_lines
 from app.graphics import curves
 from app.graphics.arrows import (
-    arrow_visible,
     bar_segment_ends,
     circle_center_radius,
     open_segment_ends,
-    shorten_amount,
     triangle_points,
-    unit_vector,
 )
 from app.graphics.avoid import collect_obstacles
 from app.graphics.image_pipeline import processed_png_base64
-from app.graphics.polyline import rounded_path, segments_to_svg_d, shorten_polyline
+from app.graphics.polyline import Head, arrow_axis, rounded_path, segments_to_svg_d
 from app.graphics.routing import (
     build_routing,
     connector_endpoints_from_model,
-    endpoint_direction,
     line_endpoints_from_model,
-    start_direction,
 )
 from app.graphics.strokes import is_stroked
 from app.math.mathtext_render import MathRenderError, get_math_svg
@@ -321,7 +316,7 @@ def _render_arrowhead(
             f' stroke-width="{_fmt(stroke_width)}"{_LINE_CAP_JOIN}/>'
         )
     if shape == "bar":
-        end_plus, end_minus = bar_segment_ends(tip, direction, size)
+        end_plus, end_minus = bar_segment_ends(tip, direction, size, stroke_width)
         d = (
             f"M {_fmt(end_plus[0])} {_fmt(end_plus[1])} "
             f"L {_fmt(end_minus[0])} {_fmt(end_minus[1])}"
@@ -337,38 +332,31 @@ def _render_line(document: Document, obj: BaseObject) -> str:
     """line/arrow をモデルから描画する。接着端は `line_endpoints_from_model`
     （Qt 非依存の共有経路、項目8）で実効座標に解決してから描く。
     """
-    (x1, y1), (x2, y2) = line_endpoints_from_model(document, obj)
-    direction = unit_vector((x1, y1), (x2, y2))
+    p1, p2 = line_endpoints_from_model(document, obj)
     arrow_size = max(float(obj.arrow_size), 0.0)
-    lx1, ly1, lx2, ly2 = x1, y1, x2, y2
-    if direction is not None:
-        dx, dy = direction
-        if arrow_visible(obj.arrow_end, arrow_size):
-            shorten = shorten_amount(obj.arrow_end, arrow_size)
-            lx2, ly2 = x2 - dx * shorten, y2 - dy * shorten
-        if arrow_visible(obj.arrow_start, arrow_size):
-            shorten = shorten_amount(obj.arrow_start, arrow_size)
-            lx1, ly1 = x1 + dx * shorten, y1 + dy * shorten
-
-    body = (
-        f'<path d="M {_fmt(lx1)} {_fmt(ly1)} L {_fmt(lx2)} {_fmt(ly2)}" fill="none"'
-        f"{_stroke_attrs(obj)}{_LINE_CAP_JOIN}/>"
+    axis, start, end = arrow_axis(
+        [p1, p2], obj.arrow_start, obj.arrow_end, arrow_size, float(obj.stroke_width)
     )
-    parts = [body]
-    if direction is not None:
-        dx, dy = direction
-        if arrow_visible(obj.arrow_end, arrow_size):
-            parts.append(
-                _render_arrowhead(
-                    x2, y2, dx, dy, obj.arrow_end, arrow_size, obj.stroke, obj.stroke_width
-                )
-            )
-        if arrow_visible(obj.arrow_start, arrow_size):
-            parts.append(
-                _render_arrowhead(
-                    x1, y1, -dx, -dy, obj.arrow_start, arrow_size, obj.stroke, obj.stroke_width
-                )
-            )
+    body = ""
+    if axis:  # 空 = 矢じりの分で軸が残らなかった（矢じりだけを出す）
+        (lx1, ly1), (lx2, ly2) = axis
+        body = (
+            f'<path d="M {_fmt(lx1)} {_fmt(ly1)} L {_fmt(lx2)} {_fmt(ly2)}" fill="none"'
+            f"{_stroke_attrs(obj)}{_LINE_CAP_JOIN}/>"
+        )
+    return body + _render_heads(obj, start, end, arrow_size)
+
+
+def _render_heads(obj: BaseObject, start: Head | None, end: Head | None, size: float) -> str:
+    """終端・始端の順に矢じりを出す（`arrow_axis` が None にした端は描かない）。"""
+    parts = []
+    for head, shape in ((end, obj.arrow_end), (start, obj.arrow_start)):
+        if head is None:
+            continue
+        (tip_x, tip_y), (dx, dy) = head
+        parts.append(
+            _render_arrowhead(tip_x, tip_y, dx, dy, shape, size, obj.stroke, obj.stroke_width)
+        )
     return "".join(parts)
 
 
@@ -387,39 +375,14 @@ def _render_connector(document: Document, obj: BaseObject) -> str:
     points = build_routing(src_pt, tgt_pt, obj.routing, obstacles)
 
     arrow_size = max(float(obj.arrow_size), 0.0)
-    start_amount = end_amount = 0.0
-    if arrow_visible(obj.arrow_start, arrow_size):
-        start_amount = shorten_amount(obj.arrow_start, arrow_size)
-    if arrow_visible(obj.arrow_end, arrow_size):
-        end_amount = shorten_amount(obj.arrow_end, arrow_size)
-    line_points = shorten_polyline(points, start_amount, end_amount)
-    if end_amount > 0.0 and line_points[-1] == points[-1]:
-        # 末端の長さが 0 の経路は `shorten_polyline` が端を動かさないが、従来の出力は
-        # `endpoint_direction` の代替値 (1,0) で縮めていた。SVG のバイト列を変えない。
-        dx, dy = endpoint_direction(points)
-        tip_x, tip_y = points[-1]
-        line_points[-1] = (tip_x - dx * end_amount, tip_y - dy * end_amount)
-
-    d = segments_to_svg_d(rounded_path(line_points, obj.corner_radius), _fmt)
-    body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{_CONNECTOR_BODY_CAP_JOIN}/>'
-    parts = [body]
-    if arrow_visible(obj.arrow_end, arrow_size):
-        dx, dy = endpoint_direction(points)
-        tip_x, tip_y = points[-1]
-        parts.append(
-            _render_arrowhead(
-                tip_x, tip_y, dx, dy, obj.arrow_end, arrow_size, obj.stroke, obj.stroke_width
-            )
-        )
-    if arrow_visible(obj.arrow_start, arrow_size):
-        dx, dy = start_direction(points)
-        tip_x, tip_y = points[0]
-        parts.append(
-            _render_arrowhead(
-                tip_x, tip_y, dx, dy, obj.arrow_start, arrow_size, obj.stroke, obj.stroke_width
-            )
-        )
-    return _wrap_opacity("".join(parts), obj.opacity)
+    axis, start, end = arrow_axis(
+        points, obj.arrow_start, obj.arrow_end, arrow_size, float(obj.stroke_width)
+    )
+    body = ""
+    if axis:  # 空 = 矢じりの分で軸が残らなかった（矢じりだけを出す）
+        d = segments_to_svg_d(rounded_path(axis, obj.corner_radius), _fmt)
+        body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{_CONNECTOR_BODY_CAP_JOIN}/>'
+    return _wrap_opacity(body + _render_heads(obj, start, end, arrow_size), obj.opacity)
 
 
 def _build_text_font(obj: BaseObject) -> QFont:

@@ -172,7 +172,7 @@ myproject/
 | `p1_id`, `p2_id` | int or null | 接着先オブジェクト ID。null なら固定端点（コネクタの `source_id`/`target_id` と同型。項目8・2026-08-21 追加） |
 | `p1_anchor`, `p2_anchor` | str | 接着先のアンカー名。"start"/"center"/"end"（直線/矢印）または箱型9点 + "nearest"（コネクタの `source_anchor`/`target_anchor` と同型） |
 | `stroke`, `stroke_width`, `dash` | — | 線プロパティ |
-| `arrow_start`, `arrow_end` | str | 矢じり形状 "none"/"triangle"/"open"/"circle" |
+| `arrow_start`, `arrow_end` | str | 矢じり形状 "none"/"triangle"/"open"/"circle"/"bar"（**bar = 抑制を表す T 字**。2026-12-25 追加） |
 | `arrow_size` | float | 矢じりサイズ |
 
 **freehand**
@@ -207,7 +207,9 @@ myproject/
 | `source_anchor`, `target_anchor` | str | 箱型の接続先は "tl"/"top"/"tr"/"left"/"center"/"right"/"bl"/"bottom"/"br"、直線/矢印の接続先は "start"/"center"/"end"、共通で "nearest"（既定 "center"） |
 | `source_point`, `target_point` | [x,y] | 固定端点の座標（`*_id` が null のとき有効） |
 | `routing` | str | **既定 "orthogonal"**（直角折れ線。間にある図形を避ける） / "straight"（直線・何も避けない） |
-| `stroke`, `stroke_width`, `dash`, `arrow_end` | — | 線・矢じりプロパティ |
+| `corner_radius` | float | 折れ角を丸める半径（既定 0 = 直角。`orthogonal` の経路にだけ効く。2026-12-25 追加） |
+| `stroke`, `stroke_width`, `dash` | — | 線プロパティ |
+| `arrow_start`, `arrow_end` | str | 矢じり形状（line/arrow と同じ 5 種。`arrow_start` は 2026-12-25 追加、既定 "none"。`arrow_end` の既定は "triangle"） |
 | `arrow_size` | float | 矢じりサイズ（既定 12.0） |
 
 用語定義: **アンカー（接続点）** = コネクタが図形の縁のどこに接続するかを示す定義済み点。
@@ -257,6 +259,24 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   `stroke-linejoin="miter"`。open 矢じり（V 字）は破線の線に付いても画面・SVG とも実線。
   freehand/curve は両方 round。旧実装は line/arrow が round で画面と食い違っていた
   （`tests/test_svg_line_cap_parity.py` が固定）。
+- **矢じりと軸の規則は `app/graphics/polyline.py::arrow_axis` 1 つ**（2026-12-25）。line/arrow/connector の
+  画面（`arrow_paint.paint_line`）・当たり判定（`line_hit.ink_path`）・SVG（`_render_line` /
+  `_render_connector`）がこの関数の `(縮めた軸, 始端の矢じり, 終端の矢じり)` だけを使う。新しい矢じり形は
+  `arrows.py` の幾何＋`paint_arrowhead`・`line_hit.add_head`・`_render_arrowhead` の 3 分岐に足す。
+  - 経路は先に `simplify_polyline` する（整列した orthogonal は `[p1, 中点, 中点, p2]` で、そのままだと
+    端のセグメントが全長の半分しかなく straight と結果が食い違う）。SVG の `d` にも直進するだけの
+    中間点は出ない。
+  - 短縮量は端のセグメント長で頭打ち（超えると軸が角や反対の端を越えて折り返す）。縮めて軸が
+    残らなければ軸は**空**で、矢じりだけを描く。長さ 0 の線は矢じりを描かない（向きが無い）。
+  - **bar（T 字）は tip から `0.4 × arrow_size ＋ 線幅` 手前**に置く（`arrows.bar_setback`）。tip は
+    接続先の輪郭線の上にあるので、tip に置くと棒が輪郭線に重なって T 字が見えない。軸は棒の中心で
+    止める。open と bar は線で描く矢じりで、破線の線に付いても実線（`arrows.STROKED_HEADS`）。
+  - connector の角丸は `polyline.rounded_path`（3 次ベジエ近似。各角は隣接セグメントの半分まで）。
+    画面は `segments_path`、SVG は `segments_to_svg_d` で同じセグメント列を使う。
+  - **半透明（opacity < 1）で矢じりがあるとき、画面は軸と矢じりを 1 つの塗り（WindingFill）にまとめて
+    描く**（`paint_line`）。Qt はアイテムの不透明度を描画命令ごとに合成するので、別々に描くと重なり
+    （T 字の交点・三角の底辺）だけ濃くなる。SVG の `<g opacity>` は 1 回で合成するので、こちらは画面を
+    SVG に合わせた（text の背景とは逆向き。重なりが濃いのは意図した見た目ではないため）。
 
 > 注釈（批判的観点・トレードオフ）: テキストのアウトライン化は「他環境・入稿で確実に再現」できる反面、出力後にテキスト編集できず SVG が重くなり、**投稿規定（Nature: "no outlining permitted"）に抵触する**。このため既定は OFF（編集可能なテキスト）とし、フォント埋め込みを受け付けない入稿先向けに ON を選べるようにする（2026-08-02 反転）。
 
@@ -362,7 +382,17 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
     読まない**——`refresh_hit_shape()` が `prepareGeometryChange()` → `_hit_tol` 更新の順で変える
     （ズームで先に矩形が縮むと BSP に古い参照が残り、削除後に segfault した）。`ink_rect()` は許容幅を
     含まない（選択範囲コピーがズームで変わらない）。curve/freehand/rect/ellipse の帯は従来どおり
-    シーン px（`_MIN_HIT_WIDTH`）。
+    シーン px（`_MIN_HIT_WIDTH`）。当たり判定のパスは WindingFill（軸と矢じりは重なるので、既定の
+    OddEvenFill だと重なりが穴になって掴めない）。
+  - **item は `boundingRect` ではなく `_current_bounds` を実装する**（2026-12-25。
+    `base_item.StableBoundsMixin`）。Qt の BSP は登録時と除去時に `boundingRect()` を読む。モデルを
+    直接読んで矩形を作る item は、`Document` の書き換えだけで通知前に矩形が縮み、
+    `prepareGeometryChange()` が外側の葉を見落として古い参照が残る（その item を削除した後の
+    問い合わせで segfault。線幅を細くして削除、本文を短くして削除、で実際に落ちていた）。mixin の
+    `boundingRect` は「前回の `prepareGeometryChange()` 以降に返した矩形すべて ∪ 現在値」を返す。
+    `boundingRect` を直接実装すると保護が黙って外れるので、`tests/test_arrowheads_fixes.py` が
+    登録済みの全 item クラスについて固定している。経路（＝矩形）を変える箇所は代入の前に
+    `prepareGeometryChange()` を呼ぶ（`ConnectorItem._recompute_points`）。
   - ラバーバンド選択（`IntersectsItemShape`）は**囲めば従来どおり選択できる**（帯に交差するため）。
     矩形の内部だけを通るマーキーでは選択されない。
   - **左クリック（選択ツール）と右クリック（コンテキストメニュー）の拾いは `app/scene/hit.py::

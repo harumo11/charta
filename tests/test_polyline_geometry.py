@@ -8,14 +8,23 @@ import pytest
 
 from app.graphics.arrows import (
     BAR_HALF_LENGTH_RATIO,
+    BAR_SETBACK_RATIO,
     SHORTEN,
     STROKED_HEADS,
     arrow_visible,
     bar_segment_ends,
+    bar_setback,
     shorten_amount,
 )
-from app.graphics.polyline import rounded_path, segments_to_svg_d, shorten_polyline
-from app.graphics.routing import endpoint_direction, start_direction
+from app.graphics.avoid import build_orthogonal_route
+from app.graphics.polyline import (
+    arrow_axis,
+    rounded_path,
+    segments_to_svg_d,
+    shorten_polyline,
+    simplify_polyline,
+)
+from app.graphics.routing import endpoint_direction
 from app.model.objects import BaseObject, ConnectorObject
 from app.model.properties import PROPERTIES
 
@@ -51,8 +60,8 @@ def test_shorten_end_is_bit_identical_to_the_legacy_expression() -> None:
 
 
 def test_shorten_both_ends_of_two_points_uses_the_original_direction() -> None:
-    # 両端の合計が全長を超えて向きが反転しても、それぞれ元の向きで計算する。
-    assert shorten_polyline([(0.0, 0.0), (10.0, 0.0)], 8.0, 8.0) == [(8.0, 0.0), (2.0, 0.0)]
+    # 両端の合計が全長を超えるときは比を保って全長に収める（向きは反転しない）。
+    assert shorten_polyline([(0.0, 0.0), (10.0, 0.0)], 8.0, 8.0) == [(5.0, 0.0), (5.0, 0.0)]
 
 
 def test_shorten_leaves_degenerate_ends_alone() -> None:
@@ -64,8 +73,12 @@ def test_shorten_leaves_degenerate_ends_alone() -> None:
     assert shorten_polyline([(0.0, 0.0), (10.0, 0.0)], -1.0, 0.0) == [(0.0, 0.0), (10.0, 0.0)]
 
 
-def test_shorten_amount_longer_than_segment_is_not_clamped() -> None:
-    assert shorten_polyline([(0.0, 0.0), (10.0, 0.0)], 0.0, 25.0)[-1] == (-15.0, 0.0)
+def test_shorten_amount_is_clamped_to_the_end_segment() -> None:
+    assert shorten_polyline([(0.0, 0.0), (10.0, 0.0)], 0.0, 25.0)[-1] == (0.0, 0.0)
+    elbow = [(0.0, 0.0), (50.0, 0.0), (50.0, 8.0)]
+    # 角を越えて (50,-4) へ折り返さない。角丸も逆向きの円弧を作らない。
+    assert shorten_polyline(elbow, 0.0, 12.0)[-1] == (50.0, 0.0)
+    assert "C" not in [s[0] for s in rounded_path(shorten_polyline(elbow, 0.0, 12.0), 8.0)]
 
 
 # -- rounded_path -------------------------------------------------------------
@@ -165,28 +178,78 @@ def test_svg_d_with_a_curve() -> None:
 # -- 矢じり・向き -------------------------------------------------------------
 
 
-def test_bar_segment_is_perpendicular_and_centered_on_the_tip() -> None:
+def test_bar_segment_is_perpendicular_and_set_back_from_the_tip() -> None:
     assert BAR_HALF_LENGTH_RATIO == 0.5
-    plus, minus = bar_segment_ends((10.0, 20.0), (1.0, 0.0), 12.0)
-    assert plus == pytest.approx((10.0, 26.0))
-    assert minus == pytest.approx((10.0, 14.0))
-    plus, minus = bar_segment_ends((0.0, 0.0), (0.6, 0.8), 10.0)
-    assert plus == pytest.approx((-4.0, 3.0))
-    assert minus == pytest.approx((4.0, -3.0))
+    plus, minus = bar_segment_ends((10.0, 20.0), (1.0, 0.0), 12.0, 0.0)
+    assert plus == pytest.approx((5.2, 26.0))
+    assert minus == pytest.approx((5.2, 14.0))
+    plus, minus = bar_segment_ends((0.0, 0.0), (0.6, 0.8), 10.0, 0.0)
+    assert plus == pytest.approx((-6.4, -0.2))
+    assert minus == pytest.approx((1.6, -6.2))
+
+
+def test_bar_setback_keeps_the_gap_for_thick_lines() -> None:
+    # 棒の中心は 0.4 * size + 線幅だけ手前。同じ線幅の輪郭線（中心が tip）との隙間は
+    # 線幅によらず 0.4 * size になる。
+    for width in (0.0, 2.0, 6.0, 12.0):
+        plus, minus = bar_segment_ends((100.0, 0.0), (1.0, 0.0), 12.0, width)
+        assert plus[0] == minus[0] == pytest.approx(100.0 - 4.8 - width)
+        bar_edge, outline_edge = plus[0] + width / 2.0, 100.0 - width / 2.0
+        assert outline_edge - bar_edge == pytest.approx(4.8)
+        assert shorten_amount("bar", 12.0, width) == pytest.approx(100.0 - plus[0])
+    assert bar_setback(12.0, -3.0) == pytest.approx(4.8)
 
 
 def test_bar_constants() -> None:
-    assert SHORTEN["bar"] == 0.0
-    assert shorten_amount("bar", 30.0) == 0.0
+    assert SHORTEN["bar"] == BAR_SETBACK_RATIO == 0.4
+    assert shorten_amount("bar", 30.0, 0.0) == 12.0
+    assert shorten_amount("triangle", 30.0, 8.0) == 30.0  # 線幅を使うのは bar だけ
     assert arrow_visible("bar", 12.0)
     assert STROKED_HEADS == {"open", "bar"}
 
 
-def test_start_direction_points_toward_the_start_tip() -> None:
-    assert start_direction(_CORNER) == (-1.0, 0.0)
-    assert start_direction([(3.0, 4.0), (0.0, 0.0)]) == pytest.approx((0.6, 0.8))
-    assert start_direction([(1.0, 1.0)]) == (-1.0, 0.0)
-    assert start_direction([(1.0, 1.0), (1.0, 1.0)]) == (-1.0, 0.0)
+# -- arrow_axis ---------------------------------------------------------------
+
+
+def test_simplify_drops_duplicates_and_straight_through_points() -> None:
+    aligned = [(0.0, 5.0), (20.0, 5.0), (20.0, 5.0), (40.0, 5.0)]
+    assert simplify_polyline(aligned) == [(0.0, 5.0), (40.0, 5.0)]
+    elbow = [(0.0, 0.0), (50.0, 0.0), (50.0, 0.0), (50.0, 30.0)]
+    assert simplify_polyline(elbow) == [(0.0, 0.0), (50.0, 0.0), (50.0, 30.0)]
+    fold = [(0.0, 0.0), (50.0, 0.0), (20.0, 0.0)]  # 折り返しの頂点は残す
+    assert simplify_polyline(fold) == fold
+    assert simplify_polyline([(1.0, 1.0), (1.0, 1.0)]) == [(1.0, 1.0)]
+
+
+@pytest.mark.parametrize("gap", [4.0, 10.0, 16.0, 40.0, 200.0])
+@pytest.mark.parametrize("shapes", [("none", "bar"), ("triangle", "bar"), ("circle", "open")])
+def test_aligned_orthogonal_axis_equals_straight(gap: float, shapes: tuple[str, str]) -> None:
+    """整列した orthogonal（`[p1, 中点, 中点, p2]`）は straight と同じ軸・同じ矢じりになる。"""
+    p1, p2 = (10.0, 50.0), (10.0 + gap, 50.0)
+    straight = arrow_axis([p1, p2], *shapes, 24.0, 2.0)
+    assert arrow_axis(build_orthogonal_route(p1, p2, []), *shapes, 24.0, 2.0) == straight
+
+
+def test_axis_is_empty_when_the_heads_use_up_the_whole_line() -> None:
+    axis, start, end = arrow_axis([(0.0, 0.0), (10.0, 0.0)], "none", "triangle", 12.0, 2.0)
+    assert axis == [] and start is None and end == ((10.0, 0.0), (1.0, 0.0))
+    axis, start, end = arrow_axis([(0.0, 0.0), (16.0, 0.0)], "bar", "bar", 24.0, 2.0)
+    assert axis == [] and start is not None and end is not None
+    # 角のある経路は端のセグメントが潰れても軸が残る。
+    axis, _start, _end = arrow_axis(
+        [(0.0, 0.0), (50.0, 0.0), (50.0, 8.0)], "none", "bar", 24.0, 2.0
+    )
+    assert axis == [(0.0, 0.0), (50.0, 0.0), (50.0, 0.0)]
+
+
+def test_axis_of_a_zero_length_line_is_one_point_twice_without_heads() -> None:
+    same = [(3.0, 4.0)] * 4
+    assert arrow_axis(same, "triangle", "bar", 12.0, 2.0) == ([(3.0, 4.0), (3.0, 4.0)], None, None)
+    assert arrow_axis([(3.0, 4.0)], "triangle", "bar", 12.0, 2.0) == ([(3.0, 4.0)], None, None)
+
+
+def test_rounded_path_ignores_a_nan_radius() -> None:
+    assert rounded_path(_CORNER, float("nan")) == rounded_path(_CORNER, 0.0)
 
 
 # -- モデル -------------------------------------------------------------------
