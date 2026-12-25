@@ -174,6 +174,13 @@ myproject/
 | `stroke`, `stroke_width`, `dash` | — | 線プロパティ |
 | `arrow_start`, `arrow_end` | str | 矢じり形状 "none"/"triangle"/"open"/"circle"/"bar"（**bar = 抑制を表す T 字**。2026-12-25 追加） |
 | `arrow_size` | float | 矢じりサイズ |
+| `label` | str | **線に付いて動くラベル**の本文（2026-12-25 追加。§9.3a）。空・空白だけ＝ラベルなし。`\n` で複数行 |
+| `label_position` | float | ラベルを置く経路上の点。全長に対する割合 0.0–1.0（既定 0.5） |
+| `label_offset` | [dx,dy] | 経路上の点からラベル中心までのずれ（アートボード px、+y が下。既定 [0,0] = 線の上）。**相対ベクトル**なので、線の移動・複製・整列で値は変わらない |
+| `label_font_family`, `label_font_size` | str/float | 文字（既定は text と同じ Noto Sans CJK JP / 18） |
+| `label_bold`, `label_italic` | bool | 太字・斜体（下線は持たない） |
+| `label_color` | str | 文字色 |
+| `label_background` | str or null | 背景色。**既定 `#FFFFFF`（線を隠す）**。null=背景なし（線が文字の下を通る） |
 
 **freehand**
 | フィールド | 型 | 説明 |
@@ -211,6 +218,7 @@ myproject/
 | `stroke`, `stroke_width`, `dash` | — | 線プロパティ |
 | `arrow_start`, `arrow_end` | str | 矢じり形状（line/arrow と同じ 5 種。`arrow_start` は 2026-12-25 追加、既定 "none"。`arrow_end` の既定は "triangle"） |
 | `arrow_size` | float | 矢じりサイズ（既定 12.0） |
+| `label` ほか `label_*` | — | 線に付いて動くラベル。line/arrow と同じ 9 フィールド（§9.3a） |
 
 用語定義: **アンカー（接続点）** = コネクタが図形の縁のどこに接続するかを示す定義済み点。
 
@@ -244,6 +252,12 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   付ける**——Qt（画面/PNG/PDF）はアイテムの不透明度を描画命令ごとに合成するため、`<g opacity>`
   （グループを 1 回合成）だと文字色が画面と食い違う。背景なし・不透明度 1 の出力は従来とバイト単位で同一。
   rect/ellipse の塗り＋線で同種の差が残っている（既存・範囲外）。
+- line/arrow/connector のラベル → 軸と矢じりの後ろに `<g transform="translate(x,y)">` で text と同じ出力
+  （`_compose_line` → `_render_text`。既定は `<text>`、アウトライン化 ON ならパス）。位置と寸法は画面と同じ
+  `label_text_object` の結果だけを使う（§9.3a）。**線に不透明度 < 1 があるときは、軸＋矢じりだけを
+  `<g opacity>` で包み、ラベルは背景 `<rect>` と文字の要素ごとに opacity を付ける**（text の背景と同じ理由。
+  全体を 1 つの `<g opacity>` にすると、画面では半透明の背景越しに見える線が SVG では隠れる）。
+  ラベルの無い線の出力は、ラベル導入前とバイト単位で同じ。
 - image → `<image>` に Base64 埋め込み。クロップ・補正を反映した最終ビットマップを埋める。
 - math → matplotlib が生成した数式 SVG を `<g transform=...>` として**そのまま入れ子挿入**（ベクター保持）。
 - z順は要素の出力順で表現。回転・不透明度は `transform` / `opacity` 属性。
@@ -316,7 +330,9 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   `CanvasView._belongs_to`）。位置は `place(local)` が `owner.mapToScene(local)` で決め、追従と後始末は
   `BaseItem.itemChange`（位置/回転/変形/表示/シーン）→ `_sync_handle_layer()` と `CanvasScene` の
   明示破棄が担う（ズーム時の `refresh_handles` も `_sync_handle_layer` を通り crop 枠・曲線ノードも
-  置き直す）。ハンドルは常に不透明（子のときは親の不透明度を継承していた）。crop 枠は回転を持たない
+  置き直す）。ハンドルは常に不透明（子のときは親の不透明度を継承していた）。**例外は線のラベルの
+  掴み用 item（`_LabelGrabItem`）だけで、最前面ではなく持ち主の線の z の直上に置く**（§9.3a。手前の
+  図形の操作をラベルが奪わないため）。crop 枠は回転を持たない
   ので `BoxHandleSet(rotatable=False)` で回転ハンドルを作らない。
 - **左 release の取りこぼし**（モーダルメニューがグラブを奪う等）は `CanvasView.mouseMoveEvent` が
   「`_left_down` なのに buttons に Left が無い」ことで検知し、`ToolManager.abort_lost_left_press()`
@@ -495,7 +511,8 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   `row_label`「書式」。qtawesome に off 版グリフが無いので、オフ=灰色／オン=アクセント色＋背景）。
   dataclass のフィールドではない合成キーを `PROPERTIES` に入れてはいけない
   （`schema.properties_for` がエージェントへ書き込み可能キーとして公開してしまう）。
-  `widget="stepper"`（kind=number。text と math の `font_size` だけ。2026-10-30 要望1）はスピンの右に
+  `widget="stepper"`（kind=number。text と math の `font_size` と、線のラベルの `label_font_size`。
+  2026-10-30 要望1）はスピンの右に
   縦 2 段の ▲▼ `QToolButton`（`mdi6.triangle`/`triangle-down`。chevron 系は em 箱の半分しか使わず
   見えない。objectName `propertyStepperButton` で padding 0）。QSS の `::up-button` は Fusion で
   角括弧に化けるので戻さない。ボタンは `stepUp`/`stepDown` を呼ぶだけで、コミットはスピンの
@@ -504,6 +521,14 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
 - **複数選択で値が混在のときのステップ**（▲▼・↑↓・PageUp/Down・ホイール）は各オブジェクトの
   現在値を**相対的に**増減する（PowerPoint 式。`_MixedDoubleSpinBox.stepBy` が `stepped` を出し、
   `stepEnabled` は混在中は上下とも有効）。以前は隠れた内部値 0 から増え、全員が同じ値にそろっていた。
+- **混在した数値欄に、隠れた内部値と同じ値を打った場合も適用する**（2026-12-25。`typed_same` シグナル）。
+  以前は「全員を 0 にする」つもりで 0 と打っても、内部値が 0 なら `valueChanged` が出ず無視されていた。
+  打っていないのに書く経路（フォーカスを外しただけ・Tab で通過・打ちかけで表示が「混在」へ戻った後）は無い。
+- **複数選択でも `requires` 付きの行を出す**（2026-12-25）: 選択中の全員がその spec を持ち、かつ全員の
+  `requires` の値が真のときだけ共通行にする（全員がラベルを持つ線のフォント・サイズ・書式・色・位置・ずれ、
+  全員がマスクを持つ画像の mask 行）。`requires="label"` の判定は `has_label`（空白だけはラベルなし）。
+  途中で誰かのラベルが空になる/付くと行構成が変わるので、複数選択モードも共通 spec の集合で作り直しを
+  判定し、遅延再構築を通す（シグナル処理中に自分のウィジェットを破棄しない）。本文の「ラベル」行は出さない。
 - スピンの最小/最大は `_spin_bounds` が表示精度（decimals）へ切り上げ/切り捨てる（`font_size` の
   minimum 0.01 が小数 1 桁で 0.0 に丸まり、▼ で不正値 0 を書けていた）。
 - **ホイール**: パネル内のコンボ/スピンは、フォーカスが無い間のホイールで値を変えない
@@ -587,6 +612,70 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   （`resolved_bounding_box`・`line_endpoints_from_model`・
   `connector_endpoints_from_model`）側へ寄せること。
 
+### 9.3a 線に付いて動くラベル（2026-12-25 追加）
+
+line / arrow / connector は 1 本につき 1 個のラベルを持てる（§7.2 の `label` と `label_*`）。文字は常に水平
+（線の向きに回転しない）。新しいオブジェクト型ではなく線のフィールドなので、接続先や端点を動かすと付いてくる。
+
+- **位置は「経路上の点（`label_position`）＋画面座標のずれ（`label_offset` = [dx, dy]）」**。ラベル中心 =
+  `polyline.point_at_fraction(経路, position)` ＋ ずれ（`polyline.label_anchor`）。逆変換は
+  `project_onto_polyline`（最も近い経路上の点の割合と、そこからのベクトル。**往復は常に元の点に戻る**）。
+  ずれを「線の法線方向の 1 つの数」で持つ初版は、orthogonal 経路の中央の短い段（接続先が 1px ずれるだけで
+  できる）で法線が横を向き、「線の上」のラベルが「線の横」へ飛んだ。しきい値で隣のセグメントの向きを借りる
+  修正を 2 回入れても別の跳びが残ったので、法線を使う設計ごとやめた。**法線・進行方向に依存する式を
+  戻さないこと**（`tests/test_polyline_geometry.py` が段差 0/±1/6/20 × 間隔 40/60/63/165 で固定）。
+  経路は矢じりの短縮や角丸を掛ける**前**の点列（line/arrow は実効端点 2 点、connector は経路計算の結果）。
+- **レイアウトの真実源は `app/export/line_label.py::label_text_object`**。ラベルを「その場限りの
+  `TextObject`」（中央揃え・背景つき・余白 `LABEL_PAD_X/Y`）に変換し、画面（`LineLabelMixin._paint_label`）・
+  SVG（`_compose_line`）・診断の全部がこの結果だけを使う。位置や寸法の式を別に書かない。
+  ラベルの有無の判定は `has_label`（空白・改行だけはラベルなし）に一本化。行末の空白（全角・NBSP を含む）は
+  配置に影響させない（中央揃えが空白の分だけずれ、SVG の `<text>` とも食い違うため）。
+  モデルから経路を解く入口は `label_path` / `model_label_box` / `visual_bounding_box`（幾何とラベルの箱の和）。
+  エージェントの render の切り出し・`get_scene(intersecting)`・highlight は `visual_bounding_box` を使う
+  （整列・配置に使う bbox は幾何のまま）。
+- **画面**（`app/scene/items/line_label_item.py::LineLabelMixin`。`LineItem` と `ConnectorItem` が `BaseItem` より
+  前に継承）: 軸と矢じりの後に背景 → 文字の順で描く。`_current_bounds()` / `ink_rect()` / `shape()` は
+  ラベルの箱を含む（ラベルをクリックすると線が選択される）。**`connect_shape()`（コネクタの接続先の
+  拾い用）はラベルを含まない**——含めると、線から離したラベルの上でコネクタを離したとき端点が線へ飛び、
+  ラベルの下の矩形への接続を横取りする（§9.1「選択と接続は役割で分ける」）。
+- **編集**: 線をダブルクリックすると、プロパティパネルの「ラベル」欄へフォーカスが移り全選択される
+  （`CanvasScene.label_edit_requested` → `MainWindow` → `PropertyPanel.focus_field("label", return_to=…)`。
+  新しい編集モードは作らない）。この経路で入った編集は **Enter で確定・Esc で取消してキャンバスへ
+  フォーカスを戻す**（残すと Ctrl+Z や Delete が欄に吸われる）。欄は 1 行表示のままで、Shift+Enter が改行。
+  ラベルが空の間は「ラベル」の 1 行だけが出て、非空になると残りの行（フォント・サイズ・書式・文字色・
+  背景色・位置・ずれ）が現れる。行構成が変わる作り直しは既存の遅延再構築を通し、同じオブジェクトの
+  作り直しではフォーカスを元の行へ戻す。
+- **ラベルは箱そのものを掴んで動かす**（専用の丸ハンドルは廃止）。線が単独で選択されている間
+  （グループなし、または入っているグループのメンバー）、ラベルの箱と同じ形の掴み用 item
+  `_LabelGrabItem`（1px の枠だけ。書き出しに写らない）を置く。ドラッグは画面 3px 動いてから始まり、
+  `目標 = 開始時の中心 + ポインタの移動量` を `project_onto_polyline` に通す。ずれの長さが画面 6px 未満なら
+  線の上へ吸着（Alt で無効）。吸着していない間、ラベルはポインタと同じ量だけ動く（角の外側・端の先でも
+  跳ばない）。release で `label_position` と `label_offset` を 1 undo で確定（`SetGeometryCommand`）。
+  - **未選択の線のラベルを押してそのままドラッグしても、ラベルだけが動く**（`ToolManager._is_label_press` /
+    `_press_on_label` が press の時点で線を選択し、同じ press を Qt に掴み用 item へ配送させる）。
+    **ラベルを掴んだドラッグで線全体が動くことはない。** 複数選択にその線が含まれるとき・入っていない
+    グループのメンバーは、従来どおり全体が動く。Shift / Ctrl 付きは選択操作のままで何も動かない。
+  - **掴み用 item は最前面ではなく「持ち主の線の z ＋ 0.5」**。最前面に置くと、ラベルの上に重なった
+    手前の図形のクリック・ドラッグ・右クリック・ダブルクリックを、見えていないラベルが取る。手前の形を
+    `QPainterPath` のブール演算で引く方式は、手描きの筆跡が重なると数秒〜数分固まり、斜めの線では
+    結果が欠けたので使わない。z の変化に付いていくよう、`BaseItem` のハンドル追従は
+    `ItemZValueHasChanged` も見る。SizeAll カーソルは item に常設せず、掴める所にホバーしている間だけ
+    `CanvasView` が付ける（Qt は覆われた item のカーソルも使うため）。
+  - 未選択の線では 1 回目のクリックで掴み用 item が現れ、2 回目の押下がそれに当たるので、Qt は item の
+    ダブルクリックではなく通常の press にする。ラベル上のダブルクリックは `CanvasView.
+    mouseDoubleClickEvent`（`_double_click_on_label`）が拾う。
+  - 後始末（release の取りこぼし・ドラッグ中の undo/削除/ロック/非表示/ラベルを空にする・`destroy()`）は
+    既存のハンドルの経路（`_LabelHandle.cancel` / `destroy`）に乗る。
+- **書き出し**: PNG / PDF は `scene.render()` なので画面と同じ。PDF のアウトライン化は
+  `pdf_exporter` が `LineLabelMixin` にも `set_export_outline` を呼ぶ。SVG は §8。
+- **診断**（§15）: `small_text` / `low_contrast` / `clipped` / `offscreen` / `occluded`（不透明な背景が自分の線と
+  矢じりをほぼ隠す）/ `overlap`（不透明な背景が他の箱型オブジェクトに**部分的に**掛かる。完全に内側なら
+  黙る）を `part="label"` で出す。
+- 既知の制約: 不透明度 < 1 の線では、半透明の背景越しに線が文字を貫いて見える。既定フォント
+  （Noto Sans CJK JP）は斜体の字形を持たないので、SVG の `<text>` の斜体は Inkscape では傾かない
+  （画面・PNG・PDF・アウトライン化した SVG は傾く。text オブジェクトも同じ）。`overlap`（label）は回転した
+  図形と楕円を外接矩形で判定するので、触れていないラベルに出ることがある。
+
 ### 9.4 数式
 - `math/mathtext_render.py`: LaTeX 文字列 → matplotlib SVG バックエンドで SVG 文字列を生成 → `math_item.py`（`QGraphicsSvgItem`）に読み込み表示。
 - ダブルクリックで LaTeX 再編集ダイアログ → SVG 再生成 → 差し替え（`latex` が真実源）。
@@ -621,7 +710,10 @@ text オブジェクトの編集は旧 `QDialog` 方式（`TextItem.edit_text()`
   `QTextLine.ascent()`（いずれも Qt ネイティブの値）。`lineSpacing()`/`ascent()`
   固定だった旧実装の「画面と SVG/PDF アウトラインの 1 行あたり ~0.3px ドリフト」
   「フォールバックフォント（欧文フォント指定＋日本語）でのベースラインずれ」も
-  この統一で解消した。タブは全経路でスペース 1 個に正規化して扱う。
+  この統一で解消した。タブは全経路でスペース 1 個に正規化して扱う。2026-12-25 からは
+  `text_outline.normalize_text` が改行の異体（CR・垂直タブ・U+2028/2029）を `\n` にそろえ、XML に書けない
+  制御文字を除く（PowerPoint から貼った段落内改行＝垂直タブで SVG 全体が不正な XML になっていた）。
+  画面・採寸・SVG・エディタが同じ関数を通る（SVG だけで落とすと、画面に代替字形が出て書き出しに出ない）。
   `TextEditorItem` には同一条件（documentMargin 0／同一 `QFont`／同一
   `QTextOption`／同一折返し幅／同一文字色／`valign_offset()` の手動 y オフセット）
   を与える。**一致することはピクセル比較テストで固定する**
@@ -1035,6 +1127,26 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
 `side` は above/below/left_of/right_of/inside、`align` は start/center/end、
 `gap` 既定 24。要素は配列順に解決するので、同じ呼び出しの中で先に動かした
 オブジェクトを後の要素の基準にできる（「A の下に B、B の下に C」が 1 往復）。
+
+### 線のラベルとエージェント（2026-12-25 追加）
+
+- line / arrow / connector の説明文は、別の text を重ねずに `label` に書く（線に付いて動く。§9.3a）。
+  `create_objects` の items・connections、`connect_objects`、`update_objects` で書ける。線に `text` /
+  `font_size` / `font_family` / `color` / `background` を書いた場合は、`key_not_on_type` に対応する
+  `label_*` の suggestion を付ける（曖昧一致ではなく確定した対応表）。`label_offset` に数 1 個を渡したら
+  `[dx, dy]` の形を `corrected_call` 付きで案内する。
+- `get_scene` の summary / outline は、ラベルがある線に `label` を出す（無ければ省く）。出さないと、
+  エージェントは既存のラベルに気付かず text を重ねる。
+- 診断の `part="label"` の所見には、`label_position` / `label_offset`（`small_text` は `label_font_size`）を
+  書き換える `update_objects` の `corrected_call` が付く。移し先は `app/agent/diagnose.py::_LabelPlanner` が
+  決める: アートボードに収まり、自分の線を隠さず、図形を部分的に欠かず、**他の線・他のラベル（同じ
+  critique で先に決めた移し先を含む）に掛からない位置を優先**し、無いときだけ条件を落とす。`overlap` は
+  欠かない位置が無ければ案を付けない（収束しない案を返さない）。文字を大きくする案は、大きくした箱が
+  何かに掛かるなら位置も同じ item に入れる。**修正案が別の破綻を新しく作り、次の critique が何も言わない**
+  のが最悪の失敗なので、候補の判定を緩めるときはこの点を確かめる（`tests/test_line_label_suggestions.py`）。
+  同じラベルの探索は 1 回にまとめ、判定は NumPy で行う（密な図で 2 分以上固まっていた）。
+- まとめ選択（`select_exactly`・グループ展開）は `selectionChanged` を 1 回だけ出す（1 個ごとにパネルを
+  作り直すと、ラベル付きの線 100 本の選択に数秒かかっていた）。
 
 ### ブリッジの再送規則・保存・選択（2026-12-24 追加）
 
