@@ -58,6 +58,8 @@ STYLE_KEYS: tuple[str, ...] = (
     # 線のラベル（本文と位置 label/label_position/label_offset は内容・幾何なので含めない）
     "label_font_family",
     "label_font_size",
+    "label_bold",
+    "label_italic",
     "label_color",
     "label_background",
 )

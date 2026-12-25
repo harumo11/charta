@@ -22,6 +22,7 @@ from app.model.objects import BaseObject, binding_slots
 from app.scene.anchor_snap import logical_box_for_item
 from app.scene.items import create_item
 from app.scene.items.base_item import BaseItem
+from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.snapping import guides_active, magnet_active
 
 Box = tuple[float, float, float, float]  # (x, y, w, h)
@@ -168,6 +169,8 @@ class CanvasScene(QGraphicsScene):
             self._try_add_item_for(obj)
         self.rebind_connectors()
         self.selectionChanged.connect(self._expand_group_selection)
+        self.selectionChanged.connect(self._sync_label_grabs)
+        self.entered_group_changed.connect(self._sync_label_grabs)
 
     def set_undo_stack(self, stack: QUndoStack) -> None:
         """MainWindow が生成した QUndoStack を後から注入する。"""
@@ -909,6 +912,15 @@ class CanvasScene(QGraphicsScene):
                 item.setSelected(True)
         finally:
             self._expanding_selection = False
+
+    def _sync_label_grabs(self, *_args: object) -> None:
+        """線のラベルの掴み用 item を、選択数と「入っているグループ」の変化に追従させる。
+
+        選ばれたままの item には `ItemSelectedHasChanged` が来ないので、ここで呼び直す。
+        """
+        for item in self.selectedItems():
+            if isinstance(item, LineLabelMixin):
+                item.refresh_handles()
 
     def _try_add_item_for(self, obj: BaseObject) -> BaseItem | None:
         """add_item_for を試み、M1 非対応種別（NotImplementedError）はスキップして警告する。"""

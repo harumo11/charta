@@ -2382,8 +2382,9 @@ def _format_outline(document: Document, entries: list[dict[str, Any]]) -> str:
             geom = f"p1={tuple(entry['p1'])} p2={tuple(entry['p2'])}"
         elif "source_id" in entry:
             geom = f"{entry['source_id']} -> {entry['target_id']} ({entry['routing']})"
-        label = entry.get("label") or entry.get("properties", {}).get("label")
-        if label:
+        obj = document.object_by_id(entry["id"])
+        if has_label(obj):
+            label = obj.label
             short = label if len(label) <= 24 else label[:23] + "…"
             geom += f" label={short!r}"
         lines.append(

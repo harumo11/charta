@@ -2,7 +2,8 @@
 
 `BoxHandleSet`（矩形/楕円: 8方向リサイズ+回転）、`EndpointHandleSet`（line: 2端点）、
 `ConnectorHandleSet`（connector: 端点+アンカードット）。line / connector にラベルが
-あるときは、両者が `_LabelHandle`（role "label"）も 1 個持つ。ハンドルは画面上で一定サイズ
+あるときは、両者が `_LabelHandle`（role "label"。ラベルの箱と同じ形の掴み用 item
+`_LabelGrabItem`）も 1 個持つ。それ以外のハンドルは画面上で一定サイズ
 （`ItemIgnoresTransformations`）とし、自身で mousePress/Move/Release を処理して
 親アイテムの幾何を「ライブ更新」する（モデルは書かない）。ドラッグ終了時に
 `parent_item.commit_geometry(old, new)`（`ConnectorHandleSet` は
@@ -19,6 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QPen
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
 
+from app.export.line_label import has_label
 from app.graphics.constraints import constrain_to_axis_or_diagonal
 from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import Point
@@ -311,15 +313,6 @@ class _HandleItem(QGraphicsItem):
         self.owner.begin_drag(self.role, event.scenePos())
         event.accept()
 
-    def mouseDoubleClickEvent(self, event: QGraphicsSceneMouseEvent) -> None:
-        """ラベル用ハンドルは、線の本体のダブルクリックと同じくラベル欄へ移る。"""
-        signal = getattr(self.scene(), "label_edit_requested", None)
-        if self.role != "label" or signal is None:
-            super().mouseDoubleClickEvent(event)
-            return
-        event.accept()
-        signal.emit(self.owner_item.obj)
-
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         self.owner.drag_to(self.role, event.scenePos(), event.modifiers())
         event.accept()
@@ -330,6 +323,50 @@ class _HandleItem(QGraphicsItem):
             scene.active_handle_owner = None
         self.owner.end_drag(self.role)
         event.accept()
+
+
+class _LabelGrabItem(_HandleItem):
+    """線のラベルを掴む場所。ラベルの箱と同じ形・同じ位置の 1px の枠（role "label"）。
+
+    他のハンドルと違いシーン寸法（ズームで拡大縮小する）。press/move/release の転送・
+    `owner_item`・`active_handle_owner`・`detach` は `_HandleItem` のまま。
+    """
+
+    #: 基底の `__init__` 中に `boundingRect` が呼ばれても動くようクラス既定値を持つ。
+    _box = QRectF()
+
+    def __init__(self, owner: Any, parent_item: QGraphicsItem) -> None:
+        super().__init__(owner, "label", parent_item)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, False)
+
+    def set_box(self, rect: QRectF) -> None:
+        """所有者ローカル座標の矩形 `rect` に重ねる。"""
+        box = QRectF(-rect.width() / 2.0, -rect.height() / 2.0, rect.width(), rect.height())
+        if box != self._box:
+            self.prepareGeometryChange()
+            self._box = box
+        self.place(rect.center())
+
+    def boundingRect(self) -> QRectF:
+        return self._box
+
+    def paint(self, painter: Any, option: Any, widget: Any = None) -> None:
+        pen = QPen(QColor(_HANDLE_DEFAULT_PEN))
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(self._box)
+
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        # 修飾付きは従来の選択操作。中ボタン/Space のパンも左押下として届くので掴まない。
+        widget = event.widget()
+        view = widget.parentWidget() if widget is not None else None
+        if getattr(view, "is_panning", False) or event.modifiers() & (
+            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        ):
+            event.ignore()  # 下の線の item へ渡す
+            return
+        super().mousePressEvent(event)
 
 
 def _restore_item_from_model(item: Any) -> None:
@@ -997,17 +1034,18 @@ class _AnchorDotSet:
         return True
 
 
-_LABEL_HANDLE_COLOR = "#AA00FF"  # 端点(青四角)・アンカードット(橙/緑の円)と区別する紫。
 _LABEL_SNAP_SCREEN_PX = 6.0  # ラベルが線の上へ吸着する距離(画面px)。
 _LABEL_DRAG_START_SCREEN_PX = 3.0  # これ未満の揺れはクリック扱い(`ToolManager` と同じ)。
 
 
 class _LabelHandle:
-    """線のラベル用ハンドル（role "label"）の生成・追従・ドラッグを担う共有ヘルパー。
+    """線のラベルの掴み用 item（role "label"）の生成・追従・ドラッグを担う共有ヘルパー。
 
-    `EndpointHandleSet` と `ConnectorHandleSet` が持つ。ハンドルはラベルがある間だけ
-    存在し、位置はラベルの箱の上辺の中点。`parent_item` は `LineLabelMixin` を継承した
-    item、`owner` はハンドルの `_HandleItem.owner`（呼び出し元のハンドル集合）。
+    `EndpointHandleSet` と `ConnectorHandleSet` が持つ。掴み用 item はラベルがあり、
+    かつ所有者が単独で選択され、入っていないグループのメンバーでない間だけ存在する
+    （複数選択やグループでは、ラベルの上からのドラッグも全体の移動にする）。
+    `parent_item` は `LineLabelMixin` を継承した item、
+    `owner` は item の `_HandleItem.owner`（呼び出し元のハンドル集合）。
     """
 
     _destroyed = False
@@ -1021,29 +1059,25 @@ class _LabelHandle:
         self._moved = False
 
     def sync(self) -> None:
-        """ラベルの有無と位置に合わせてハンドルを生成・移動・破棄する。
-
-        ここから `set_live_label` を呼ばない（`set_live_label` がここを呼ぶ）。
-        """
+        """ラベルの有無・位置・選択数に合わせて掴み用 item を生成・移動・破棄する。"""
         if self._destroyed:
             return  # 破棄後に作り直すと孤児ハンドルになる（R5-1）
-        rect = self.parent_item.label_rect()
-        if rect is None:
+        parent = self.parent_item
+        scene = parent.scene()
+        rect = parent.label_rect()
+        if (
+            rect is None
+            or not parent.label_group_open()
+            or (scene is not None and any(o is not parent for o in scene.selectedItems()))
+        ):
             self._remove()
             return
         if self.handle is None:
-            self.handle = _HandleItem(
-                self.owner,
-                "label",
-                self.parent_item,
-                shape="circle",
-                pen_color=_LABEL_HANDLE_COLOR,
-                brush_color=_LABEL_HANDLE_COLOR,
-            )
-        self.handle.place(QPointF(rect.center().x(), rect.top()))
+            self.handle = _LabelGrabItem(self.owner, parent)
+        self.handle.set_box(rect)
 
     def _remove(self) -> None:
-        """ハンドルだけを外す（セットは生きている）。"""
+        """掴み用 item だけを外す（セットは生きている）。"""
         if self.handle is None:
             return
         scene = self.parent_item.scene()
@@ -1051,9 +1085,8 @@ class _LabelHandle:
         self.handle.detach()
         self.handle = None
         if self._drag is not None:
-            # ラベル自身のドラッグ中に消えた（Ctrl+Z 等）。release は届かない。
-            self._drag = None
-            self._moved = False
+            # ラベル自身のドラッグ中に消えた（Ctrl+Z・選択の追加等）。release は届かない。
+            self.cancel()
         elif active is self.owner:
             # `detach()` が消した端点ドラッグの登録を戻す（`_AnchorDotSet._rebuild` と同じ）。
             scene.active_handle_owner = active
@@ -1071,8 +1104,9 @@ class _LabelHandle:
             return
         self._drag = None
         self._moved = False
-        if shiboken6.isValid(self.parent_item):
-            self.parent_item.set_live_label(None, None)
+        item = self.parent_item
+        if shiboken6.isValid(item) and item.live_label() != (None, None):
+            item.set_live_label(None, None)
 
     def begin_drag(self, scene_pos: QPointF) -> None:
         obj = self.parent_item.obj
@@ -1096,10 +1130,10 @@ class _LabelHandle:
         position, offset = project_onto_polyline(
             self.parent_item._label_points(), (center[0] + dx, center[1] + dy)
         )
-        if abs(offset) < scene_threshold(scene, _LABEL_SNAP_SCREEN_PX) and not getattr(
+        if math.hypot(*offset) < scene_threshold(scene, _LABEL_SNAP_SCREEN_PX) and not getattr(
             scene, "snap_bypassed", False
         ):
-            offset = 0.0
+            offset = (0.0, 0.0)
         self.parent_item.set_live_label(position, offset)
 
     def end_drag(self) -> None:
@@ -1113,11 +1147,18 @@ class _LabelHandle:
         position, offset = item.live_label()
         item.set_live_label(None, None)
         obj = item.obj
-        if position is None or offset is None or obj.locked or not obj.visible or not obj.label:
+        if position is None or offset is None or obj.locked or not obj.visible:
             return
-        new = {"label_position": position, "label_offset": offset}
-        old = {key: getattr(obj, key) for key in new}
-        if all(math.isclose(new[key], old[key], rel_tol=0.0, abs_tol=1e-6) for key in new):
+        if not has_label(obj):
+            return
+        old = {"label_position": obj.label_position, "label_offset": list(obj.label_offset)}
+        new = {"label_position": position, "label_offset": list(offset)}
+        before = (old["label_position"], *old["label_offset"])
+        after = (new["label_position"], *new["label_offset"])
+        if all(
+            math.isclose(a, b, rel_tol=0.0, abs_tol=1e-6)
+            for a, b in zip(after, before, strict=True)
+        ):
             return
         undo_stack = getattr(item.scene(), "undo_stack", None)
         if undo_stack is None:

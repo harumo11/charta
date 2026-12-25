@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 class PropSpec:
     """1 プロパティの UI 仕様。
 
-    key: オブジェクトの属性名（getattr/setattr で使う）。"p1"/"p2" は point。
+    key: オブジェクトの属性名（getattr/setattr で使う）。"p1"/"p2"/"label_offset" は point。
     kind: "number"|"int"|"color"|"color_opt"|"enum"|"bool"|"text"|"point"
     color_opt = null 許容色（rect/ellipse の fill）。
 
@@ -177,6 +177,8 @@ _ELLIPSE_PROPS = _compose(
 
 # 線に付いて動くラベル（line/arrow/connector）。ラベルが空の間は「ラベル」の
 # 1 行だけを出す（他は requires="label" で隠す）。
+_LABEL_STYLE_ROW = "label_format"
+
 _LABEL_PROPS: list[PropSpec] = [
     PropSpec(key="label", label="ラベル", kind="text", group=GROUP_LABEL),
     PropSpec(
@@ -193,6 +195,27 @@ _LABEL_PROPS: list[PropSpec] = [
         kind="number",
         minimum=0.01,
         widget="stepper",
+        requires="label",
+        group=GROUP_LABEL,
+    ),
+    PropSpec(
+        key="label_bold",
+        label="太字",
+        kind="bool",
+        widget="toggle",
+        icon="mdi6.format-bold",
+        row=_LABEL_STYLE_ROW,
+        row_label="書式",
+        requires="label",
+        group=GROUP_LABEL,
+    ),
+    PropSpec(
+        key="label_italic",
+        label="斜体",
+        kind="bool",
+        widget="toggle",
+        icon="mdi6.format-italic",
+        row=_LABEL_STYLE_ROW,
         requires="label",
         group=GROUP_LABEL,
     ),
@@ -215,7 +238,7 @@ _LABEL_PROPS: list[PropSpec] = [
         requires="label",
         group=GROUP_LABEL,
     ),
-    PropSpec(key="label_offset", label="ずれ", kind="number", requires="label", group=GROUP_LABEL),
+    PropSpec(key="label_offset", label="ずれ", kind="point", requires="label", group=GROUP_LABEL),
 ]
 
 # line/arrow は x/y/width/height/rotation を出さない（p1/p2 が幾何の真実源）。

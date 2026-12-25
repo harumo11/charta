@@ -122,9 +122,11 @@ _KEY_NOTES: dict[str, str] = {
     "p2": "p2_id が非 None の間はキャッシュ。実効座標は get_scene が返す",
     "source_point": "source_id が非 None の間はキャッシュ。実効座標は get_scene が返す",
     "target_point": "target_id が非 None の間はキャッシュ。実効座標は get_scene が返す",
-    "label": "線に付いて動くラベル（空 = なし・\\n で改行）。別の text を重ねる代わりに使う",
+    "label": "線に付いて動くラベル（空や空白だけ = なし・\\n で改行）。"
+    "別の text を重ねる代わりに使う",
     "label_position": "経路の全長に対する割合（0 = 始端、1 = 終端）",
-    "label_offset": "線からラベル中心までの距離(px)。正 = 進行方向の左側、0 = 線の上",
+    "label_offset": "経路上の点からラベル中心までのずれ [dx, dy](px)。+x 右・+y 下"
+    "（線の上側に離すなら dy を負に）。[0, 0] = 線の上",
     "label_background": "null = 背景なし（線が文字の下を通る）",
     "latex": "matplotlib mathtext（LaTeX のサブセット）。\\usepackage 不可・日本語不可",
     "routing": "straight = 直線（何も避けない）/ orthogonal = 直角折れ線で"

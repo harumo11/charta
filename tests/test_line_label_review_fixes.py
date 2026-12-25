@@ -16,7 +16,6 @@ from app.agent.render import union_region
 from app.agent.validate import AgentError
 from app.export.line_label import label_text_object, model_label_box
 from app.export.svg_exporter import document_to_svg
-from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.ui.main_window import MainWindow
 
 
@@ -52,52 +51,6 @@ def _obj(api: AgentAPI, oid: int) -> Any:
     return api._document.object_by_id(oid)
 
 
-# -- R1-1: 短い段の法線 ---------------------------------------------------
-
-
-def _jog(dy: float) -> list[tuple[float, float]]:
-    return [(140.0, 150.0), (305.0, 150.0), (305.0, 150.0 + dy), (470.0, 150.0 + dy)]
-
-
-@pytest.mark.parametrize("dy", [0.0, 1.0, 6.0, 20.0, -6.0])
-def test_small_jog_keeps_the_label_above_the_line(dy: float) -> None:
-    x, y = label_anchor(_jog(dy), 0.5, 20.0)
-    assert x == pytest.approx(305.0, abs=10.5)
-    assert y == pytest.approx(150.0 + dy / 2.0 - 20.0, abs=0.5)
-
-
-def test_projection_uses_the_same_normal_as_the_anchor() -> None:
-    position, offset = project_onto_polyline(_jog(20.0), (305.0, 140.0))
-    assert offset == pytest.approx(10.0)
-    position, offset = project_onto_polyline(_jog(20.0), (307.0, 160.0))
-    assert offset == pytest.approx(0.0)  # 段の上の点。横方向のずれは法線ではない
-    assert label_anchor(_jog(20.0), position, offset)[0] == pytest.approx(305.0)
-
-
-def test_long_segments_keep_their_own_normal() -> None:
-    path = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]
-    assert label_anchor(path, 0.75, 10.0) == pytest.approx((110.0, 50.0))
-    # 長いセグメントが無ければ自分の向き。
-    assert label_anchor([(0.0, 0.0), (0.0, 10.0)], 0.5, 5.0) == pytest.approx((5.0, 5.0))
-
-
-def _narrow(gap: float, dy: float) -> list[tuple[float, float]]:
-    """間隔 gap の箱をつなぐ orthogonal の経路（段差 dy）。どの足も 32px に届かない。"""
-    mid = 300.0 + gap / 2.0
-    return [(300.0, 230.0), (mid, 230.0), (mid, 230.0 + dy), (300.0 + gap, 230.0 + dy)]
-
-
-@pytest.mark.parametrize("gap", [40.0, 50.0, 60.0, 63.0, 64.0])
-@pytest.mark.parametrize("dy", [0.0, 1.0, -1.0])
-def test_small_jog_between_close_boxes_keeps_the_label_above(gap: float, dy: float) -> None:
-    path = _narrow(gap, dy)
-    x, y = label_anchor(path, 0.5, 24.0)
-    assert x == pytest.approx(300.0 + gap / 2.0, abs=1.0)
-    assert y == pytest.approx(230.0 + dy / 2.0 - 24.0, abs=0.5)
-    position, offset = project_onto_polyline(path, (x, y))
-    assert label_anchor(path, position, offset) == pytest.approx((x, y))
-
-
 def _close_boxes(api: AgentAPI, **label: Any) -> tuple[int, Any]:
     """間隔 60px の 2 つの箱をラベル付きコネクタでつなぐ。(B の id, コネクタ)。"""
     result = api.create_objects(
@@ -119,7 +72,7 @@ def _close_boxes(api: AgentAPI, **label: Any) -> tuple[int, Any]:
 
 
 def test_one_pixel_move_keeps_the_label_of_a_short_connector(api: AgentAPI) -> None:
-    b, conn = _close_boxes(api, label="act", label_offset=24)
+    b, conn = _close_boxes(api, label="act", label_offset=[0, -24])
     before = model_label_box(api._document, conn)
     assert before is not None
     for y in (401, 399):
@@ -150,7 +103,7 @@ def test_label_does_not_steal_connections(window: Any, api: AgentAPI) -> None:
         p1=[200, 300],
         p2=[600, 300],
         label="a far label",
-        label_offset=-210,
+        label_offset=[0, 210],
         label_background=None,
     )
     box = model_label_box(api._document, _obj(api, line))
@@ -196,9 +149,9 @@ def _converge(api: AgentAPI, rounds: int = 3) -> None:
 @pytest.mark.parametrize(
     "p1,p2,extra,code",
     [
-        ([200, 10], [900, 10], {"label_offset": 5}, "clipped"),
+        ([200, 10], [900, 10], {"label_offset": [0, -5]}, "clipped"),
         ([1900, 200], [1900, 600], {}, "clipped"),
-        ([200, 300], [900, 300], {"label_offset": 900}, "offscreen"),
+        ([200, 300], [900, 300], {"label_offset": [0, -900]}, "offscreen"),
         ([2, 500], [700, 500], {"label_position": 0.0}, "clipped"),
     ],
 )
@@ -272,7 +225,7 @@ def test_long_line_label_is_not_covering(api: AgentAPI) -> None:
 def test_render_region_scene_query_and_highlight_include_the_label(
     window: Any, api: AgentAPI
 ) -> None:
-    oid = _arrow(api, [300, 300], [700, 300], label="LBL", label_offset=60)
+    oid = _arrow(api, [300, 300], [700, 300], label="LBL", label_offset=[0, -60])
     box = model_label_box(api._document, _obj(api, oid))
     assert box is not None
     region = union_region(api._document, [oid])
@@ -333,12 +286,6 @@ def test_trailing_spaces_do_not_shift_the_label(api: AgentAPI) -> None:
     spaced = label_text_object(obj, points)
     assert plain is not None and spaced is not None
     assert (spaced.text, spaced.x, spaced.width) == ("abc", plain.x, plain.width)
-
-
-def test_blank_label_box_is_not_widened(api: AgentAPI) -> None:
-    oid = _arrow(api, [300, 300], [700, 300], label=" ")
-    box = model_label_box(api._document, _obj(api, oid))
-    assert box is not None and box[2] < 20.0
 
 
 def test_null_label_values_from_a_file(api: AgentAPI) -> None:
@@ -404,9 +351,10 @@ def test_double_click_on_the_label_handle_opens_the_field(window: Any, api: Agen
     viewport = window.view.viewport()
     QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
     QTest.mouseDClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+    QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=pos)
     QApplication.processEvents()
     assert QApplication.focusWidget() is window.property_panel.field_widget_for("label")
-    assert (obj.label_position, obj.label_offset) == (0.5, 0.0)
+    assert (obj.label_position, obj.label_offset) == (0.5, [0.0, 0.0])
 
 
 # -- R1-2: 破線の角丸（半透明） ----------------------------------------------
@@ -453,3 +401,15 @@ def test_dashed_round_corner_stays_round_when_zoomed(window: Any, api: AgentAPI,
         for y in range(0, 200 * scale, 2)
     )
     assert different < 40
+
+
+def test_control_characters_are_dropped_on_screen_as_well_as_in_svg(qapp):
+    """制御文字を SVG だけで落とすと、画面には豆腐が出て書き出しには出ない。"""
+    from PySide6.QtGui import QFont
+
+    from app.export.text_outline import measure_text, normalize_text
+
+    assert normalize_text("d\x01e\x7f") == "de\x7f"  # DEL は XML に書ける
+    font = QFont("Noto Sans CJK JP")
+    font.setPixelSize(20)
+    assert measure_text("d\x01e", font, 1000.0) == measure_text("de", font, 1000.0)

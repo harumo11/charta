@@ -128,7 +128,8 @@ charta は研究図用の単ページ・ベクター作図アプリ（ローカ�
   `line`/`arrow`/`freehand`/`connector` の `stroke` は null 不可（消すには `stroke_width` を
   0 にする）。
 - `opacity` は 0.0–1.0（パーセントではない）。
-- 線や矢印の説明文は、別の `text` を重ねずに `label` を使うと線に付いて動く。
+- 線や矢印の説明文は、別の `text` を重ねずに `label` を使うと線に付いて動く。ずれ
+  `label_offset` は `[dx, dy]`（+y が下。線の上側に離すなら dy を負に）。
 - `math` は matplotlib mathtext（LaTeX のサブセット）。`\\usepackage` 不可・**日本語不可**。
   不正な式は適用前に弾かれ、matplotlib のエラーメッセージがそのまま返る。
 - `text` の既定フォントは Noto Sans CJK JP。`width` / `height` を省くと内容に合わせて採寸される。
@@ -526,8 +527,9 @@ def create_objects(
                         "source_anchor": "right", "target_anchor": "left"}])
 
     矩形内の文字は、text を矩形と同じ box に置き `align`/`valign` で寄せると y の手計算が要らない。
-    line / arrow と `connections` の説明文は `label` に書く（線に付いて動く）。`label_position`
-    は 0〜1、`label_offset` は線からのずれ(px)・正が進行方向の左、`label_background` の
+    line / arrow と `connections` の説明文は `label` に書く（線に付いて動く。空白だけは
+    ラベルなし）。`label_position` は 0〜1、`label_offset` は `[dx, dy]`(px)・+y が下
+    （線の上側は dy が負）、`label_bold` / `label_italic` は bool、`label_background` の
     null は背景なし。
     有効なキーは `describe_schema` で確認すること。items も connections も
     1 件でも不正なら**何も適用されない**。"""
@@ -731,8 +733,9 @@ def connect_objects(
     アンカーは box 型が tl/top/tr/left/center/right/bl/bottom/br、line が start/center/end、
     共通で "nearest"（既定）。
     `label` で線に付いて動くラベルを付ける（例: `{"source_id": 3, "target_id": 5,
-    "label": "yes"}`。`label_position` は 0〜1、`label_offset` は線からのずれ(px)・
-    正が進行方向の左、`label_background` の null は背景なし）。
+    "label": "yes"}`。空白だけはラベルなし。`label_position` は 0〜1、`label_offset` は
+    `[dx, dy]`(px)・+y が下（線の上側は dy が負）、`label_bold` / `label_italic` は bool、
+    `label_background` の null は背景なし）。
 
     これから作る図形も一緒に結ぶなら `create_objects` の `items`（`ref` 付き）+
     `connections` のほうが 1 往復で済む。"""

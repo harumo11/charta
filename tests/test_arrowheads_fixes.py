@@ -473,9 +473,11 @@ def test_apply_style_from_connector_keeps_rect_corner_radius(qapp: Any) -> None:
         "arrow_start",
         "corner_radius",
         "label_background",
+        "label_bold",
         "label_color",
         "label_font_family",
         "label_font_size",
+        "label_italic",
     ]
     # 明示の束はそのまま配る。
     api.apply_style(ids=[a, cid], style={"corner_radius": 8.0})

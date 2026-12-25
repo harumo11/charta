@@ -29,6 +29,7 @@ from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsView, QWidge
 from app.commands.commands import SetArtboardCommand
 from app.model.document import ARTBOARD_PX_MAX, artboard_with_pixel_size
 from app.scene.canvas_scene import CanvasScene
+from app.scene.hit import topmost_item_at
 
 # 純データ（tokens）にのみ依存する。`app.ui.theme`（QApplication 依存の `apply_theme` を
 # 含むパッケージ）を経由すると app/scene → app/ui への逆依存が不要に重くなるため。
@@ -713,6 +714,11 @@ class CanvasView(QGraphicsView):
 
     # -- パン（中ボタン/Space） ---------------------------------------------
 
+    @property
+    def is_panning(self) -> bool:
+        """中ボタンまたは Space によるパン中か。"""
+        return self._space_panning or self._middle_panning
+
     def _begin_temp_pan(self) -> None:
         if self.dragMode() == QGraphicsView.DragMode.ScrollHandDrag:
             return
@@ -1304,7 +1310,32 @@ class CanvasView(QGraphicsView):
             if self.tool_manager.handle_mouse_double_click(event, scene_pos):
                 event.accept()
                 return
+        if self._double_click_on_label(event):
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
+
+    def _double_click_on_label(self, event: QMouseEvent) -> bool:
+        """線のラベルの掴み用 item の上の左ダブルクリックなら、ラベル欄への移動を要求する。
+
+        未選択の線では 1 回目の押下で掴み用 item が現れ、2 回目は別の item に当たるため
+        Qt がダブルクリックではなく通常の press にする。item に任せずここで拾う。
+        """
+        scene = self.scene()
+        signal = getattr(scene, "label_edit_requested", None)
+        if (
+            signal is None
+            or event.button() != Qt.MouseButton.LeftButton
+            or event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            return False
+        top = topmost_item_at(
+            scene, self.mapToScene(event.pos()), event, button=Qt.MouseButton.LeftButton
+        )
+        if getattr(top, "role", None) != "label":
+            return False
+        signal.emit(top.owner_item.obj)
+        return True
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._sync_snap_bypass(event.modifiers())

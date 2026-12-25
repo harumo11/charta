@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar
 
@@ -124,6 +125,35 @@ class EllipseObject(BaseObject):
     TYPE: ClassVar[str] = "ellipse"
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # float に収まらない巨大な int（手編集の JSON）。
+        return False
+
+
+def _normalize_label_fields(d: dict[str, Any]) -> dict[str, Any]:
+    """読み込む辞書のラベルの値をそろえた写しを返す（手編集の project.json 対策）。
+
+    `label` が str でなければ `""`、`label_offset` が有限の数 2 個の列でなければ
+    `[0.0, 0.0]`。キーが無ければ足さない（dataclass の既定値になる）。
+    """
+    d = dict(d)
+    if "label" in d and not isinstance(d["label"], str):
+        d["label"] = ""
+    if "label_offset" in d:
+        offset = d["label_offset"]
+        valid = (
+            isinstance(offset, list | tuple)
+            and len(offset) == 2
+            and all(_is_finite_number(v) for v in offset)
+        )
+        d["label_offset"] = [float(v) for v in offset] if valid else [0.0, 0.0]
+    return d
+
+
 @dataclass(kw_only=True)
 class LineObject(BaseObject):
     """直線/矢印。type="line" と "arrow" の両方に使う。
@@ -147,14 +177,18 @@ class LineObject(BaseObject):
     p1_anchor: str = "center"
     p2_id: int | None = None
     p2_anchor: str = "center"
-    # --- 線に付いて動くラベル（1 本につき 1 個。`label == ""` = なし）。
+    # --- 線に付いて動くラベル（1 本につき 1 個。空白だけの `label` = なし）。
     # キー名の `label_` は、text の font_size/color/background と同名にすると
     # 複数選択の共通行・apply_style・箱の追従・文字の診断に巻き込まれるため。
     label: str = ""
     label_position: float = 0.5  # 経路の全長に対する割合。0 = 始端、1 = 終端
-    label_offset: float = 0.0  # 線からラベル中心までの符号付き距離(px)。正 = 進行方向の左側
+    # 経路上の点からラベル中心までのずれ [dx, dy]（アートボード px。+x 右、+y 下）。
+    # 相対ベクトルなので、移動・複製で線と一緒に平行移動してはいけない。
+    label_offset: list[float] = field(default_factory=lambda: [0.0, 0.0])
     label_font_family: str = "Noto Sans CJK JP"
     label_font_size: float = 18.0
+    label_bold: bool = False
+    label_italic: bool = False
     label_color: str = "#000000"
     label_background: str | None = "#FFFFFF"  # None = 背景なし
 
@@ -164,6 +198,10 @@ class LineObject(BaseObject):
         ("p1_id", "p1_anchor", "p1"),
         ("p2_id", "p2_anchor", "p2"),
     )
+
+    @classmethod
+    def _from_dict_own(cls, d: dict[str, Any]) -> BaseObject:
+        return super()._from_dict_own(_normalize_label_fields(d))
 
 
 @dataclass(kw_only=True)
@@ -266,14 +304,18 @@ class ConnectorObject(BaseObject):
     arrow_start: str = "none"
     # orthogonal の折れ角を丸める半径。経路計算は変えず描画の段階で効く（0 = 直角）。
     corner_radius: float = 0.0
-    # --- 線に付いて動くラベル（1 本につき 1 個。`label == ""` = なし）。
+    # --- 線に付いて動くラベル（1 本につき 1 個。空白だけの `label` = なし）。
     # キー名の `label_` は、text の font_size/color/background と同名にすると
     # 複数選択の共通行・apply_style・箱の追従・文字の診断に巻き込まれるため。
     label: str = ""
     label_position: float = 0.5  # 経路の全長に対する割合。0 = 始端、1 = 終端
-    label_offset: float = 0.0  # 線からラベル中心までの符号付き距離(px)。正 = 進行方向の左側
+    # 経路上の点からラベル中心までのずれ [dx, dy]（アートボード px。+x 右、+y 下）。
+    # 相対ベクトルなので、移動・複製で線と一緒に平行移動してはいけない。
+    label_offset: list[float] = field(default_factory=lambda: [0.0, 0.0])
     label_font_family: str = "Noto Sans CJK JP"
     label_font_size: float = 18.0
+    label_bold: bool = False
+    label_italic: bool = False
     label_color: str = "#000000"
     label_background: str | None = "#FFFFFF"  # None = 背景なし
 
@@ -283,6 +325,10 @@ class ConnectorObject(BaseObject):
         ("source_id", "source_anchor", "source_point"),
         ("target_id", "target_anchor", "target_point"),
     )
+
+    @classmethod
+    def _from_dict_own(cls, d: dict[str, Any]) -> BaseObject:
+        return super()._from_dict_own(_normalize_label_fields(d))
 
 
 @dataclass(kw_only=True)

@@ -11,7 +11,7 @@ from dataclasses import MISSING
 from dataclasses import fields as dataclass_fields
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainterPath, QPen, QTransform, QUndoCommand
 from PySide6.QtWidgets import (
     QGraphicsItem,
@@ -49,6 +49,7 @@ from app.scene.anchor_snap import (
     scene_threshold,
 )
 from app.scene.hit import topmost_item_at
+from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.snapping import (
     ALIGN_SNAP_SCREEN_PX,
     Box,
@@ -146,6 +147,8 @@ _STYLE_KEYS: frozenset[str] = frozenset(
         "valign",
         "label_font_family",
         "label_font_size",
+        "label_bold",
+        "label_italic",
         "label_color",
         "label_background",
     }
@@ -704,6 +707,8 @@ class ToolManager(QObject):
         if obj is None or getattr(obj, "locked", False):
             # 空白部（ラバーバンド選択の開始）またはハンドル操作: 移動をアームしない。
             return False
+        if self._is_label_press(hit, obj, event, scene_pos):
+            return self._press_on_label(hit, obj, event, scene_pos)
         # round2 finding #1: 掴んだ item 自身が movable かどうかを記録する。
         # line/arrow/connector は `ItemIsMovable=False` のため、これを掴んで
         # 複数選択/グループをドラッグしても Qt は他の box系メンバーを動かして
@@ -791,6 +796,49 @@ class ToolManager(QObject):
             box_starts = self._move_session["box_starts"] if self._move_session else {}
             begin_session(box_starts)
         return False
+
+    def _is_label_press(
+        self, item: QGraphicsItem, obj: BaseObject, event: Any, scene_pos: QPointF
+    ) -> bool:
+        """この press を「線のラベルを掴んだ」と扱うか（線の本体ドラッグにしない）。
+
+        動くものがこの線だけになる場合に限る。複数選択（Ctrl で加える場合を含む）と
+        入っていないグループのメンバーは、従来どおり全体を動かす。
+        """
+        if not isinstance(item, LineLabelMixin):
+            return False
+        label = item.label_rect()
+        if label is None or not item.label_group_open():
+            return False
+        ctrl = bool(_event_modifiers(event) & Qt.KeyboardModifier.ControlModifier)
+        others = any(other is not item for other in self.scene.selectedItems())
+        if others and (ctrl or item.isSelected()):
+            return False
+        # Qt のピックと同じ 1 デバイス px の矩形で判定する（箱の縁で線が動かないように）。
+        views = self.scene.views()
+        pos = getattr(event, "pos", None)
+        if not views or not callable(pos):
+            return label.contains(item.mapFromScene(scene_pos))
+        pixel = views[0].mapToScene(QRect(pos(), QSize(1, 1))).boundingRect()
+        return label.intersects(item.mapRectFromScene(pixel))
+
+    def _press_on_label(
+        self, item: QGraphicsItem, obj: BaseObject, event: Any, scene_pos: QPointF
+    ) -> bool:
+        """線を選択して掴み用 item を出し、同じ press を Qt にそれへ配送させる。
+
+        Shift/Ctrl 付きは何もアームせず、選択操作を Qt に任せる（何も動かない）。
+        掴み用 item が最前面でない（端点ハンドルが重なる等）ときは press を消費し、
+        選択するだけにする（見えていなかったハンドルは掴ませず、線も動かさない）。
+        """
+        if _event_modifiers(event) & (
+            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        ):
+            return False
+        if not item.isSelected():
+            self.scene.select_exactly([obj])
+        top = self._topmost_item_at(scene_pos, event)
+        return not (getattr(top, "role", None) == "label" and top.owner_item is item)
 
     def _record_move_starts(self, targets: list[BaseObject]) -> dict[int, dict[str, Any]]:
         """`targets` それぞれの移動開始時点の旧幾何を `_select_start` 形式で返す。

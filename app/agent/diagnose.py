@@ -24,10 +24,11 @@ import dataclasses
 import math
 from typing import TYPE_CHECKING, Any
 
+from app.graphics import boxes as bx
 from app.graphics import diagnostics
 from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import resolved_bounding_box
-from app.graphics.strokes import FILL_TYPES
+from app.graphics.strokes import FILL_TYPES, is_stroked
 
 if TYPE_CHECKING:
     from app.model.document import Document
@@ -38,7 +39,13 @@ CHECK_NAMES = diagnostics.CHECK_NAMES
 #: 文字採寸が必要な検査。これ以外しか要求されていないなら採寸しない。
 _CHECKS_NEEDING_TEXT_METRICS = frozenset({"text_overflow"})
 #: 線のラベルの箱（採寸が要る）を見る検査。
-_CHECKS_NEEDING_LABEL_BOX = frozenset({"offscreen", "clipped", "occluded"})
+_CHECKS_NEEDING_LABEL_BOX = frozenset({"offscreen", "clipped", "overlap", "occluded"})
+
+#: 修正案の位置が、図形・アートボードの端・線との間に空ける余裕(px)。接続先が
+#: 1px 動いただけで同じ所見が戻らないようにする。
+_LABEL_CLEARANCE_PX = 3.0
+#: 修正案の候補の元にする図形の数の上限（ラベルに近い順）。
+_LABEL_MAX_NEIGHBORS = 30
 
 _TEXTUAL_TYPES = frozenset({"text", "math"})
 #: 線に付いて動くラベルを持てる型。
@@ -79,17 +86,21 @@ def _object_snapshot(
     if measure_text and obj.type == "text":
         layout_size, natural_size = _text_sizes(obj)
     labeled = obj.type in _LINE_LABEL_TYPES
+    has_text = False
+    if labeled:
+        from app.export.line_label import has_label
+
+        has_text = has_label(obj)
     label_box = None
     label_points: tuple[tuple[float, float], ...] = ()
-    if measure_labels and labeled:
-        from app.export.line_label import has_label, label_path, label_text_object
+    if measure_labels and has_text:
+        from app.export.line_label import label_path, label_text_object
 
-        if has_label(obj):
-            points = label_path(document, obj)
-            label_points = tuple((float(p[0]), float(p[1])) for p in points)
-            tobj = label_text_object(obj, points)
-            if tobj is not None:
-                label_box = (tobj.x, tobj.y, tobj.width, tobj.height)
+        points = label_path(document, obj)
+        label_points = tuple((float(p[0]), float(p[1])) for p in points)
+        tobj = label_text_object(obj, points)
+        if tobj is not None:
+            label_box = (tobj.x, tobj.y, tobj.width, tobj.height)
     return diagnostics.ObjectSnapshot(
         id=obj.id,
         type=obj.type,
@@ -110,13 +121,15 @@ def _object_snapshot(
         font_size=float(getattr(obj, "font_size", 0.0)),
         text_layout_size=layout_size,
         text_natural_size=natural_size,
-        label=str(getattr(obj, "label", "") or "") if labeled else "",
+        label=obj.label if has_text else "",
         label_font_size=float(getattr(obj, "label_font_size", 0.0)) if labeled else 0.0,
         label_color=getattr(obj, "label_color", None) if labeled else None,
         label_background=getattr(obj, "label_background", None) if labeled else None,
         label_box=label_box,
         label_points=label_points,
         arrow_size=float(getattr(obj, "arrow_size", 0.0) or 0.0) if labeled else 0.0,
+        line_width=float(obj.stroke_width) if labeled else 0.0,
+        line_stroked=is_stroked(obj) if labeled else True,
     )
 
 
@@ -231,7 +244,7 @@ def suggest_fix(
 
     # 線のラベルの所見は `label_*` を直す（line/connector に font_size / color は無い）。
     if finding.get("part") == "label":
-        return _suggest_label_fix(code, obj, artboard)
+        return _suggest_label_fix(code, obj, snapshot)
 
     if code == "offscreen":
         x, y, w, h = obj.box
@@ -453,11 +466,13 @@ def _readable_font_size(current: float, artboard: diagnostics.ArtboardSnapshot) 
 
 
 def _suggest_label_fix(
-    code: Any, obj: diagnostics.ObjectSnapshot, artboard: diagnostics.ArtboardSnapshot
+    code: Any, obj: diagnostics.ObjectSnapshot, snapshot: diagnostics.DocumentSnapshot
 ) -> dict[str, Any] | None:
     """線のラベルの所見に対する修正案。"""
-    if code in ("offscreen", "clipped", "occluded"):
-        return _suggest_label_move(obj, artboard)
+    artboard = snapshot.artboard
+    if code in ("offscreen", "clipped", "occluded", "overlap"):
+        # 重なりは、図形を欠かない位置が無ければ直らないので案を出さない。
+        return _suggest_label_move(obj, snapshot, require_clear=code == "overlap")
     if code == "small_text":
         font_size = _readable_font_size(obj.label_font_size, artboard)
         if font_size is None:
@@ -474,60 +489,117 @@ def _suggest_label_fix(
     return {"tool": "update_objects", "arguments": {"items": [item]}, "note": note}
 
 
-def _label_placement(
+def _label_candidates(
     obj: diagnostics.ObjectSnapshot,
     artboard: diagnostics.ArtboardSnapshot,
-    position: float,
-    offset: float,
-) -> bool:
-    """その位置のラベルが、アートボードに収まり、かつ線を隠さないか。"""
+    obstacles: list[diagnostics.Box],
+) -> list[tuple[float, tuple[float, float]]]:
+    """ラベルの移し先の候補 `(position, offset)`。いまの位置と線に近い順。
+
+    線の上、線の上下左右に箱の半分＋線幅の半分＋余白だけ離した位置、近くの図形の
+    上下左右へ抜けた位置を作り、アートボードの内側へ寄せる。
+    """
     assert obj.label_box is not None
-    _x, _y, w, h = obj.label_box
-    cx, cy = label_anchor(obj.label_points, position, offset)
-    box = (cx - w / 2.0, cy - h / 2.0, w, h)
-    tol = diagnostics.CLIP_TOLERANCE_PX
-    return (
-        box[0] >= -tol
-        and box[1] >= -tol
-        and box[0] + w <= artboard.width_px + tol
-        and box[1] + h <= artboard.height_px + tol
-        and not diagnostics.label_hides_line(obj, box)
-    )
+    x, y, w, h = obj.label_box
+    current = (x + w / 2.0, y + h / 2.0)
+    margin = max(obj.arrow_size / 2.0, 4.0) + _LABEL_CLEARANCE_PX
+    off_x = w / 2.0 + obj.line_width / 2.0 + margin
+    off_y = h / 2.0 + obj.line_width / 2.0 + margin
+    gap = _LABEL_CLEARANCE_PX + 1.0
+    inset_x = w / 2.0 + _LABEL_CLEARANCE_PX
+    inset_y = h / 2.0 + _LABEL_CLEARANCE_PX
+
+    def clamp(value: float, inset: float, size: float) -> float:
+        return min(max(value, inset), size - inset)
+
+    def distance(box: diagnostics.Box) -> float:
+        bx_, by_, bw, bh = box
+        return math.hypot(
+            max(bx_ - current[0], 0.0, current[0] - bx_ - bw),
+            max(by_ - current[1], 0.0, current[1] - by_ - bh),
+        )
+
+    neighbors = sorted(obstacles, key=distance)[:_LABEL_MAX_NEIGHBORS]
+    nearest_t, _offset = project_onto_polyline(obj.label_points, current)
+    scored: list[tuple[float, float, tuple[float, float]]] = []
+    for t in [nearest_t] + [i / 20.0 for i in range(21)]:
+        ax, ay = label_anchor(obj.label_points, t, (0.0, 0.0))
+        centers = [
+            current,
+            (ax, ay),
+            (ax, ay - off_y),
+            (ax, ay + off_y),
+            (ax - off_x, ay),
+            (ax + off_x, ay),
+        ]
+        for bx_, by_, bw, bh in neighbors:
+            centers += [
+                (ax, by_ - h / 2.0 - gap),
+                (ax, by_ + bh + h / 2.0 + gap),
+                (bx_ - w / 2.0 - gap, ay),
+                (bx_ + bw + w / 2.0 + gap, ay),
+            ]
+        for cx, cy in centers:
+            center = (
+                clamp(cx, inset_x, artboard.width_px),
+                clamp(cy, inset_y, artboard.height_px),
+            )
+            offset = (center[0] - ax, center[1] - ay)
+            score = math.dist(center, current) + math.hypot(*offset)
+            scored.append((score, t, offset))
+    scored.sort(key=lambda item: item[0])
+    return [(t, offset) for _score, t, offset in scored]
 
 
 def _suggest_label_move(
-    obj: diagnostics.ObjectSnapshot, artboard: diagnostics.ArtboardSnapshot
+    obj: diagnostics.ObjectSnapshot,
+    snapshot: diagnostics.DocumentSnapshot,
+    *,
+    require_clear: bool,
 ) -> dict[str, Any] | None:
-    """はみ出し・線隠しを同時に解消する `label_position` / `label_offset`。
+    """はみ出し・線隠し・図形の欠けを解消する `label_position` / `label_offset`。
 
-    候補は**丸めた後の値で箱を作り直して**両方の条件を満たすと確認できたものだけを
-    返す（片方を直すともう片方の警告が出る、という往復を作らない）。無ければ None。
+    候補は**丸めた後の値で箱を作り直して**確かめたものだけを返す。条件は
+    (a) アートボードに収まる、(b) 線を隠さない、(c) 図形を部分的に欠かない。
+    (c) を満たす候補が無いときは、`require_clear` でなければ (a)(b) だけで選ぶ。
+    無ければ None。
     """
     if obj.label_box is None or not obj.label_points:
         return None
-    x, y, w, h = obj.label_box
-    center = (x + w / 2.0, y + h / 2.0)
-    clamped = (
-        min(max(center[0], w / 2.0), artboard.width_px - w / 2.0),
-        min(max(center[1], h / 2.0), artboard.height_px - h / 2.0),
-    )
-    position, offset = project_onto_polyline(obj.label_points, clamped)
-    candidates = [(position, offset)]
-    # いまの位置に近い順。ずれは「0」か「線から箱が離れる量」を両側に試す。
-    margin = max(obj.arrow_size / 2.0, 4.0) + 4.0
-    for t in sorted((i / 20.0 for i in range(21)), key=lambda t: abs(t - position)):
-        ax, ay = label_anchor(obj.label_points, t, 0.0)
-        bx_, by_ = label_anchor(obj.label_points, t, 1.0)
-        clear = abs(bx_ - ax) * w / 2.0 + abs(by_ - ay) * h / 2.0 + margin
-        candidates += [(t, 0.0), (t, clear), (t, -clear)]
-    for t, off in candidates:
-        t, off = round(t, 4), round(off, 1)
-        if _label_placement(obj, artboard, t, off):
-            return {
-                "tool": "update_objects",
-                "arguments": {"items": [{"id": obj.id, "label_position": t, "label_offset": off}]},
-                "note": "ラベルをアートボードに収まり、線を隠さない位置へ移します",
-            }
+    artboard = snapshot.artboard
+    _x, _y, w, h = obj.label_box
+    obstacles = [
+        bx.rotated_aabb(o.box, o.rotation)
+        for o in snapshot.objects
+        if o.id != obj.id and diagnostics.label_obstacle(o)
+    ]
+    candidates = _label_candidates(obj, artboard, obstacles)
+    opaque = diagnostics.label_opaque(obj)
+    tol = diagnostics.CLIP_TOLERANCE_PX
+
+    def fits(position: float, offset: tuple[float, float], pad: float, clear: bool) -> bool:
+        cx, cy = label_anchor(obj.label_points, position, offset)
+        box = (cx - w / 2.0 - pad, cy - h / 2.0 - pad, w + 2.0 * pad, h + 2.0 * pad)
+        return (
+            box[0] >= -tol
+            and box[1] >= -tol
+            and box[0] + box[2] <= artboard.width_px + tol
+            and box[1] + box[3] <= artboard.height_px + tol
+            and not diagnostics.label_hides_line(obj, box)
+            and not (clear and opaque and any(diagnostics.box_cuts(box, o) for o in obstacles))
+        )
+
+    for clear in (True,) if require_clear else (True, False):
+        for pad in (_LABEL_CLEARANCE_PX, 0.0):
+            for t, (dx, dy) in candidates:
+                t, offset = round(t, 4), (round(dx, 1) + 0.0, round(dy, 1) + 0.0)
+                if not fits(t, offset, pad, clear):
+                    continue
+                note = "ラベルをアートボードに収まり、線を隠さない位置へ移します"
+                if clear:
+                    note = "ラベルをアートボードに収まり、線を隠さず、図形を欠かない位置へ移します"
+                item = {"id": obj.id, "label_position": t, "label_offset": list(offset)}
+                return {"tool": "update_objects", "arguments": {"items": [item]}, "note": note}
     return None
 
 

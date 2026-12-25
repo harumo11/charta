@@ -226,43 +226,7 @@ def length_outside_box(points: Sequence[Point], box: tuple[float, float, float, 
     return outside
 
 
-#: これより短いセグメントは、ラベルのずれ（法線）の向きに使わない（px）。既定サイズのラベル
-#: （高さ約 32px）より短い段は、隣の長いセグメントの向きを借りる。わずかに段差のある
-#: orthogonal コネクタで、段の法線（水平）に従ってラベルが線の上へ飛ぶのを防ぐ。
-#: 長いセグメントが 1 本も無い短い経路では、最長のセグメントの向きを使う。
-LABEL_NORMAL_MIN_SEGMENT = 32.0
-
 _Segment = tuple[Point, Point, Point, float]
-
-
-def _normal_direction(segments: Sequence[_Segment], index: int) -> Point:
-    """`segments[index]` 上のラベルの法線を決める向き（`label_anchor` と射影が共有する）。
-
-    十分長いセグメントは自分の向き。短いものは経路に沿って最も近い長いセグメントの向きを
-    借りる（同距離なら手前）。長いセグメントが 1 本も無ければ、経路で最長のセグメントの
-    向き（同じ長さなら手前）。
-    """
-    if segments[index][3] >= LABEL_NORMAL_MIN_SEGMENT:
-        return segments[index][2]
-    best: Point | None = None
-    best_gap = math.inf
-    for step in (-1, 1):  # 手前を先に見るので、同距離は手前が勝つ。
-        gap = 0.0
-        i = index + step
-        while 0 <= i < len(segments) and gap < best_gap:
-            if segments[i][3] >= LABEL_NORMAL_MIN_SEGMENT:
-                best, best_gap = segments[i][2], gap
-                break
-            gap += segments[i][3]
-            i += step
-    if best is not None:
-        return best
-    longest = segments[0]
-    for segment in segments[1:]:
-        # 丸め誤差の差では入れ替えない（中点で 2 分割した同じ長さの足が 1ulp ずれうる）。
-        if segment[3] > longest[3] + _POSITION_EPS:
-            longest = segment
-    return longest[2]
 
 
 def _locate(segments: Sequence[_Segment], t: float) -> tuple[int, float]:
@@ -297,51 +261,43 @@ def point_at_fraction(points: Sequence[Point], t: float) -> tuple[Point, Point]:
     return (a[0] + direction[0] * along, a[1] + direction[1] * along), direction
 
 
-def left_normal(direction: Point) -> Point:
-    """進行方向の左側を向く単位法線。(dx, dy) -> (dy, -dx)（画面座標は y が下向き）。"""
-    return (direction[1], -direction[0])
+def label_anchor(points: Sequence[Point], position: float, offset: Sequence[float]) -> Point:
+    """ラベルの中心 = `point_at_fraction(points, position)` の位置 + (offset[0], offset[1])。
 
-
-def label_anchor(points: Sequence[Point], position: float, offset: float) -> Point:
-    """ラベルの中心。`point_at_fraction` の位置から左法線の向きへ `offset` だけ離した点。
-
-    法線の向きは `_normal_direction`（短いセグメントは隣の長いセグメントに倣う）。
-    有限でない offset は 0 として扱う。
+    ずれは画面座標のベクトルで、経路の向き（法線）には依存しない。
+    offset の成分が有限でなければ 0 として扱う。
     """
-    point, direction = point_at_fraction(points, position)
-    if not math.isfinite(offset):
-        offset = 0.0
-    segments = _segments(points)
-    if segments:
-        direction = _normal_direction(segments, _locate(segments, position)[0])
-    normal = left_normal(direction)
-    return (point[0] + normal[0] * offset, point[1] + normal[1] * offset)
+    (x, y), _direction = point_at_fraction(points, position)
+    dx, dy = (v if math.isfinite(v) else 0.0 for v in (offset[0], offset[1]))
+    return (x + dx, y + dy)
 
 
-def project_onto_polyline(points: Sequence[Point], p: Point) -> tuple[float, float]:
-    """p に最も近い経路上の点の割合 t と、その点の法線（`label_anchor` と同じ）の符号付き距離。
+def project_onto_polyline(points: Sequence[Point], p: Point) -> tuple[float, Point]:
+    """p に最も近い経路上の点の割合 t と、その点から p へのベクトル (dx, dy)。
 
-    `label_anchor(points, t, offset)` は、p の真横に足が下りる場合は p 自身を返す
-    （端や角の外側では最も近い位置へ寄る）。同じ距離のセグメントが複数あるとき（頂点）は
-    先の（そこで終わる）セグメントを採る。`point_at_fraction` が頂点で使う向きと同じで、
-    符号付き距離が `label_anchor` の使う法線で測られる。全長 0 なら (0.5, 0.0)。
+    常に `label_anchor(points, t, (dx, dy)) == p`（角の外側・端の先・経路の真上のどこでも）。
+    最も近い点が複数あるときは経路の手前側。全長 0 なら (0.5, p - points[0])。
+    点が無ければ (0.5, (0.0, 0.0))。
     """
+    if not points:
+        return 0.5, (0.0, 0.0)
     segments = _segments(points)
-    total = sum(length for *_, length in segments)
     if not segments:
-        return 0.5, 0.0
+        return 0.5, (p[0] - points[0][0], p[1] - points[0][1])
+    total = sum(length for *_, length in segments)
     best_distance = math.inf
-    best = (0.5, 0.0)
+    best_travelled = 0.0
     travelled = 0.0
-    for index, (a, b, direction, length) in enumerate(segments):
+    for a, b, direction, length in segments:
         along = (p[0] - a[0]) * direction[0] + (p[1] - a[1]) * direction[1]
         along = min(max(along, 0.0), length)
         foot = b if along >= length else (a[0] + direction[0] * along, a[1] + direction[1] * along)
         distance = math.dist(p, foot)
-        normal = left_normal(_normal_direction(segments, index))
-        offset = (p[0] - foot[0]) * normal[0] + (p[1] - foot[1]) * normal[1]
         if distance < best_distance - _POSITION_EPS:
             best_distance = distance
-            best = ((travelled + along) / total, offset)
+            best_travelled = travelled + along
         travelled += length
-    return min(best[0], 1.0), best[1]
+    t = min(best_travelled / total, 1.0)
+    # 足の座標からではなく `label_anchor` が使うのと同じ点から引く（往復を保証する）。
+    (x, y), _direction = point_at_fraction(points, t)
+    return t, (p[0] - x, p[1] - y)

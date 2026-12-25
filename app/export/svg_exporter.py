@@ -24,7 +24,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QFont, QFontInfo, QPainterPath
 
 from app.export.line_label import label_path, label_text_object
-from app.export.text_outline import text_to_path, valign_offset, wrapped_lines
+from app.export.text_outline import XML_ILLEGAL_RE, text_to_path, valign_offset, wrapped_lines
 from app.graphics import curves
 from app.graphics.arrows import (
     bar_segment_ends,
@@ -139,10 +139,6 @@ def qpainterpath_to_svg_path_d(path: QPainterPath) -> str:
 # --------------------------------------------------------------------------
 # box 幾何オブジェクト（rect/ellipse/text/image/freehand）の g ラップ
 # --------------------------------------------------------------------------
-
-
-#: XML 1.0 に書けない文字（出力するとファイル全体が開けなくなる）。
-_XML_ILLEGAL_RE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
 def _group_open(x: float, y: float, w: float, h: float, rotation: float, opacity: float) -> str:
@@ -508,7 +504,7 @@ def _render_text(obj: BaseObject, outline_text: bool, element_opacity: float | N
     # で保持する（折返し行の字下げ・連続スペースが SVG の既定空白処理で潰れないように）。
     tspans = "".join(
         f'<tspan x="{_fmt(x)}" y="{_fmt(offset + top + ascent)}">'
-        f'{escape(_XML_ILLEGAL_RE.sub("", line_text.rstrip()))}</tspan>'
+        f'{escape(XML_ILLEGAL_RE.sub("", line_text.rstrip()))}</tspan>'
         for line_text, _natural_width, top, ascent in lines
     )
     text_el = (

@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QPainterPath, QPen
 
-from app.export.line_label import label_font, label_text_object
+from app.export.line_label import has_label, label_font, label_text_object
 from app.export.text_outline import draw_text_block, text_to_path
 from app.graphics.polyline import Point
 from app.model.objects import TextObject
@@ -21,7 +22,7 @@ from app.model.objects import TextObject
 class LineLabelMixin:
     #: ドラッグ中の一時値（`set_live_label`）。None の側はモデルの値を使う。
     _live_label_position: float | None = None
-    _live_label_offset: float | None = None
+    _live_label_offset: tuple[float, float] | None = None
     #: (キー, レイアウト結果)。`boundingRect` は頻繁に呼ばれ、フォントの解決が重い。
     _label_cache: tuple[tuple[Any, ...], TextObject | None] | None = None
     _export_outline: bool = False
@@ -32,17 +33,19 @@ class LineLabelMixin:
 
     def _label_object(self) -> TextObject | None:
         obj = self.obj
-        if not obj.label:
+        if not has_label(obj):
             return None
         points = self._label_points()
         key = (
             obj.label,
             obj.label_font_family,
             obj.label_font_size,
+            obj.label_bold,
+            obj.label_italic,
             obj.label_color,
             obj.label_background,
             obj.label_position,
-            obj.label_offset,
+            tuple(obj.label_offset),
             self._live_label_position,
             self._live_label_offset,
             tuple((p[0], p[1]) for p in points),
@@ -58,6 +61,14 @@ class LineLabelMixin:
             cached = self._label_cache = (key, tobj)
         return cached[1]
 
+    def label_group_open(self) -> bool:
+        """ラベルを単独で掴めるか: グループに属さないか、そのグループに入っている。"""
+        group_id = self.obj.group_id
+        if group_id is None:
+            return True
+        entered = getattr(self.scene(), "entered_group_id", None)
+        return callable(entered) and group_id == entered()
+
     def label_rect(self) -> QRectF | None:
         """ラベルの箱（item 座標）。ラベルが無ければ None。"""
         tobj = self._label_object()
@@ -65,16 +76,16 @@ class LineLabelMixin:
             return None
         return QRectF(tobj.x, tobj.y, tobj.width, tobj.height)
 
-    def set_live_label(self, position: float | None, offset: float | None) -> None:
+    def set_live_label(self, position: float | None, offset: Sequence[float] | None) -> None:
         """ハンドルドラッグ中の一時値。`None, None` で解除。モデルは変えない。"""
         self.prepareGeometryChange()
         self._live_label_position = position
-        self._live_label_offset = offset
+        self._live_label_offset = None if offset is None else (offset[0], offset[1])
         self.update()
         if self._handles is not None:
             self._handles.update_positions()
 
-    def live_label(self) -> tuple[float | None, float | None]:
+    def live_label(self) -> tuple[float | None, tuple[float, float] | None]:
         """ドラッグ中の一時値 (position, offset)。解除中は (None, None)。"""
         return self._live_label_position, self._live_label_offset
 
@@ -118,7 +129,10 @@ class LineLabelMixin:
 
     def mouseDoubleClickEvent(self, event: Any) -> None:
         """ダブルクリックでプロパティパネルの「ラベル」行へ（`MathItem` と同じ条件）。"""
-        if event.button() != Qt.MouseButton.LeftButton:
+        if (
+            event.button() != Qt.MouseButton.LeftButton
+            or event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
             super().mouseDoubleClickEvent(event)
             return
         if self.obj.locked:

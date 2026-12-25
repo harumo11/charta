@@ -87,8 +87,11 @@ def _label_handles(w: Any, item: Any) -> list[_HandleItem]:
 def _assert_on_label(w: Any, item: Any) -> None:
     (handle,) = _label_handles(w, item)
     rect = item.label_rect()
-    assert handle.pos().x() == pytest.approx(rect.center().x())
-    assert handle.pos().y() == pytest.approx(rect.top())
+    box = handle.sceneBoundingRect()
+    assert box.center().x() == pytest.approx(rect.center().x())
+    assert box.center().y() == pytest.approx(rect.center().y())
+    assert box.width() == pytest.approx(rect.width())
+    assert box.height() == pytest.approx(rect.height())
 
 
 def _grab(w: Any, item: Any) -> QPoint:
@@ -162,10 +165,12 @@ def test_handle_follows_property_changes_and_zoom(win: Any, type_name: str) -> N
     obj, item = _add(w, type_name)
     for key, value in [
         ("label_position", 0.2),
-        ("label_offset", 40.0),
+        ("label_offset", [30.0, -40.0]),
         ("label", "two\nlines"),
         ("label_font_size", 40.0),
         ("label_font_family", "DejaVu Serif"),
+        ("label_bold", True),
+        ("label_italic", True),
     ]:
         _set(w, obj, key, value)
         _assert_on_label(w, item)
@@ -255,16 +260,16 @@ def test_drag_along_and_off_the_line_is_one_undo_each(win: Any, type_name: str) 
     index = w.undo_stack.index()
     _drag(w, item, -100, 0)
     assert obj.label_position == pytest.approx(0.25, abs=0.01)
-    assert obj.label_offset == 0.0
+    assert obj.label_offset == [0.0, 0.0]
     assert w.undo_stack.index() == index + 1
     _assert_on_label(w, item)
     _drag(w, item, 0, -40)
-    assert obj.label_offset == pytest.approx(40.0, abs=1.5)  # 右向きの線の左 = 上
+    assert obj.label_offset == pytest.approx([0.0, -40.0], abs=1.5)
     assert w.undo_stack.index() == index + 2
     _assert_on_label(w, item)
     assert item.live_label() == (None, None)
     _undo(w)
-    assert obj.label_offset == 0.0
+    assert obj.label_offset == [0.0, 0.0]
     assert obj.label_position == pytest.approx(0.25, abs=0.01)
     _undo(w)
     assert obj.label_position == 0.5
@@ -279,7 +284,7 @@ def test_drag_follows_an_orthogonal_route(win: Any) -> None:
     start = item.label_rect().center()
     assert start.x() == pytest.approx(400.0, abs=1.0)  # 中央は縦の区間の上
     _drag(w, item, 0, 100)
-    assert obj.label_position > 0.55 and obj.label_offset == 0.0
+    assert obj.label_position > 0.55 and obj.label_offset == [0.0, 0.0]
     assert item.label_rect().center().x() == pytest.approx(400.0, abs=1.0)
     assert item.label_rect().center().y() == pytest.approx(start.y() + 100, abs=2.0)
     _assert_on_label(w, item)
@@ -288,17 +293,17 @@ def test_drag_follows_an_orthogonal_route(win: Any) -> None:
 @pytest.mark.parametrize("zoom", [0.5, 1.0, 2.0])
 def test_snap_to_the_line_uses_screen_pixels(win: Any, zoom: float) -> None:
     w = win
-    obj, item = _add(w, "line", label_offset=40.0)
+    obj, item = _add(w, "line", label_offset=[0.0, -40.0])
     _zoom(w, zoom)
     _drag(w, item, 0, 40 - 4 / zoom)  # 線から画面 4px
-    assert obj.label_offset == 0.0
+    assert obj.label_offset == [0.0, 0.0]
     _drag(w, item, 0, -10 / zoom)  # 画面 10px
-    assert obj.label_offset == pytest.approx(10 / zoom, abs=1.5 / zoom)
+    assert obj.label_offset == pytest.approx([0.0, -10 / zoom], abs=1.5 / zoom)
 
 
 def test_alt_move_event_does_not_snap(win: Any) -> None:
     w = win
-    obj, item = _add(w, "arrow", label_offset=40.0)
+    obj, item = _add(w, "arrow", label_offset=[0.0, -40.0])
     start = _grab(w, item)
     end = start + QPoint(0, 36)
     vp = w.view.viewport()
@@ -314,13 +319,13 @@ def test_alt_move_event_does_not_snap(win: Any) -> None:
         ),
     )
     _send(w, RELEASE, end, LEFT, NOB)
-    assert obj.label_offset == pytest.approx(4.0, abs=1.0)
+    assert obj.label_offset == pytest.approx([0.0, -4.0], abs=1.0)
 
 
 @pytest.mark.parametrize("type_name", LINE_TYPES)
 def test_click_or_jitter_does_not_push(win: Any, type_name: str) -> None:
     w = win
-    obj, item = _add(w, type_name, label_offset=3.0)  # 吸着圏内でもクリックでは動かない
+    obj, item = _add(w, type_name, label_offset=[0.0, -3.0])  # 吸着圏内でも動かない
     index = w.undo_stack.index()
     p = _grab(w, item)
     _send(w, RELEASE, p, LEFT, NOB)
@@ -328,7 +333,7 @@ def test_click_or_jitter_does_not_push(win: Any, type_name: str) -> None:
     _send(w, MOVE, p + QPoint(1, 1), NOB, LEFT)
     _send(w, RELEASE, p + QPoint(1, 1), LEFT, NOB)
     assert w.undo_stack.index() == index
-    assert obj.label_offset == 3.0 and obj.label_position == 0.5
+    assert obj.label_offset == [0.0, -3.0] and obj.label_position == 0.5
 
 
 @pytest.mark.parametrize("type_name", LINE_TYPES)
@@ -411,7 +416,7 @@ def test_undo_removes_the_label_during_the_drag(win: Any, type_name: str) -> Non
     w.undo_stack.redo()
     QTest.qWait(1)
     _assert_on_label(w, item)
-    assert obj.label_position == 0.5 and obj.label_offset == 0.0
+    assert obj.label_position == 0.5 and obj.label_offset == [0.0, 0.0]
 
 
 @pytest.mark.parametrize("key,value", [("locked", True), ("visible", False)])
@@ -431,7 +436,7 @@ def test_target_becomes_locked_or_hidden_during_the_drag(
     assert item.live_label() == (None, None)
     assert _handles(w, item) == []
     assert w.undo_stack.index() == index - 1 and w.undo_stack.canRedo()
-    assert obj.label_position == 0.5 and obj.label_offset == 0.0
+    assert obj.label_position == 0.5 and obj.label_offset == [0.0, 0.0]
 
 
 @pytest.mark.parametrize("type_name", ["line", "arrow"])

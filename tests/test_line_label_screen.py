@@ -25,6 +25,8 @@ LINE_TYPES = ["line", "arrow", "connector"]
 ROWS = (
     "label_font_family",
     "label_font_size",
+    "label_bold",
+    "label_italic",
     "label_color",
     "label_background",
     "label_position",
@@ -99,12 +101,14 @@ def test_empty_label_ignores_the_label_fields(qapp: Any, type_name: str) -> None
         label="",
         label_color="#FF0000",
         label_background="#00FF00",
-        label_offset=30.0,
+        label_offset=[0.0, -30.0],
         label_font_size=40.0,
     )
     assert np.array_equal(_draw(type_name), styled)
     doc = Document()
-    obj = _add(doc, type_name, **_ends(type_name, [20.0, 60.0], [380.0, 60.0]), label_offset=50.0)
+    obj = _add(
+        doc, type_name, **_ends(type_name, [20.0, 60.0], [380.0, 60.0]), label_offset=[0.0, -50.0]
+    )
     with CanvasScene(doc) as scene:
         item = scene.item_for(obj)
         assert item.label_rect() is None
@@ -122,7 +126,7 @@ def test_bounds_and_shape_contain_the_label(qapp: Any, type_name: str) -> None:
         type_name,
         **_ends(type_name, [50.0, 200.0], [500.0, 200.0]),
         label="far label\nsecond",
-        label_offset=80.0,
+        label_offset=[0.0, -80.0],
     )
     item = scene.item_for(obj)
     label = item.label_rect()
@@ -180,15 +184,15 @@ def test_set_live_label_does_not_touch_the_model(qapp: Any, type_name: str) -> N
     item = scene.item_for(obj)
     item.setSelected(True)
     revision = scene.document.revision
-    item.set_live_label(0.0, 40.0)
+    item.set_live_label(0.0, [0.0, -40.0])
     assert item.label_rect().center() == QPointF(50.0, 160.0)
     assert item.boundingRect().contains(item.label_rect())
-    assert (obj.label_position, obj.label_offset) == (0.5, 0.0)
+    assert (obj.label_position, obj.label_offset) == (0.5, [0.0, 0.0])
     assert scene.document.revision == revision
     item.set_live_label(None, None)
     assert item.label_rect().center() == QPointF(250.0, 200.0)
     # モデル同期はライブ値より優先する。
-    item.set_live_label(0.0, 40.0)
+    item.set_live_label(0.0, [0.0, -40.0])
     scene.document.set_values(obj, {"label_position": 1.0})
     assert item.label_rect().center() == QPointF(450.0, 200.0)
 
@@ -213,7 +217,7 @@ def test_no_stale_index_entries_after_the_label_shrinks(
                 type_name,
                 **_ends(type_name, [x, y], [x + 60.0, y]),
                 label="a very long label that sticks far out\nand down",
-                label_offset=-90.0,
+                label_offset=[0.0, 90.0],
                 label_font_size=30.0,
             )
         )
@@ -227,7 +231,7 @@ def test_no_stale_index_entries_after_the_label_shrinks(
         "shorten": {"label": "a"},
         "clear": {"label": ""},
         "font": {"label_font_size": 6.0},
-        "offset": {"label_offset": 0.0},
+        "offset": {"label_offset": [0.0, 0.0]},
     }.get(how)
     before = held[0].boundingRect()
     if change:
@@ -243,7 +247,7 @@ def test_no_stale_index_entries_after_the_label_shrinks(
             scene.document.set_values(obj, change)
     elif how == "live":
         for item in held:
-            item.set_live_label(0.0, 300.0)
+            item.set_live_label(0.0, [0.0, -300.0])
         scene.items(everywhere)
         for item in held:
             item.set_live_label(None, None)
@@ -321,7 +325,7 @@ def _assert_label_focused(window: Any, obj: BaseObject) -> None:
 
 
 def test_click_on_an_offset_label_selects_the_line(window: Any) -> None:
-    obj = _line(window, label="offset label", label_offset=120.0)
+    obj = _line(window, label="offset label", label_offset=[0.0, -120.0])
     _send(window, 500.0, 180.0, double=False)
     assert window.scene.selected_objects() == [obj]
 
@@ -437,7 +441,7 @@ def test_multiline_label_is_not_rewritten_by_the_line_edit(window: Any) -> None:
     assert obj.label == "a\nb" and window.undo_stack.count() == count
 
 
-def test_multi_selection_has_no_label_rows(window: Any) -> None:
+def test_multi_selection_with_an_unlabeled_line_has_no_label_rows(window: Any) -> None:
     a = _line(window, y=300.0, label="a")
     b = _line(window, "connector", y=400.0)
     window.scene.select_exactly([a, b])
@@ -487,7 +491,7 @@ def test_export_outline_paints_the_label_in_the_same_place(qapp: Any) -> None:
         p1=[50.0, 150.0],
         p2=[550.0, 150.0],
         label="OUTLINE",
-        label_offset=60.0,
+        label_offset=[0.0, -60.0],
         label_background=None,
         label_font_size=30.0,
     )

@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 import shiboken6
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFocusEvent, QKeyEvent
+from PySide6.QtGui import QFocusEvent, QKeyEvent, QValidator
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -64,6 +64,7 @@ from app.commands.commands import (
     SetPropertyWithFollowCommand,
     TranslateGroupCommand,
 )
+from app.export.line_label import has_label
 from app.model.document import Artboard, Physical, artboard_with_pixel_size
 from app.model.geometry import translate_geom
 from app.model.objects import BaseObject
@@ -123,9 +124,11 @@ _DISTRIBUTE_ACTIONS: tuple[tuple[str, str, str], ...] = (
 _ALIGN_BUTTON_SIZE = 24
 _ALIGN_ICON_SIZE = 16
 
-# multi モードで対象にする kind（point は対象外）。text は widget=="font_family"
-# のときだけ例外的に許可する（`_multi_common_specs` 参照）。
+# multi モードで対象にする kind。text は widget=="font_family" のときだけ、point は
+# `_MULTI_POINT_KEYS`（座標ではなく相対ベクトル）だけ例外的に許可する
+# （`_multi_common_specs` 参照）。
 _MULTI_KINDS = frozenset({"number", "int", "color", "color_opt", "enum", "bool"})
+_MULTI_POINT_KEYS = frozenset({"label_offset"})
 
 #: color と color_opt は「色を選ぶ」という操作としては互換（複数選択で
 #: rect+line の「線色」行を消さないための互換扱い）。
@@ -162,6 +165,16 @@ def _pin_control_height(widget: QWidget) -> None:
     には抵触しない。QSS 側の min-height はこれと矛盾しない下限として残してある。
     """
     widget.setFixedHeight(current_theme().control_h)
+
+
+def _requires_met(obj: BaseObject, key: str) -> bool:
+    """`PropSpec.requires` の判定（単一・複数選択と作り直し判定で共通）。
+
+    ラベルの有無は画面・診断と同じ `has_label`（空白だけのラベルはラベルなし）。
+    """
+    if key == "label":
+        return has_label(obj)
+    return bool(getattr(obj, key, None))
 
 
 def _color_eq(a: str | None, b: str | None) -> bool:
@@ -287,10 +300,32 @@ class _MixedDoubleSpinBox(QDoubleSpinBox):
     # （PowerPoint と同じ）。内部 value() は混在のとき意味を持たない（生成時の最小値の
     # まま）ので、素の stepBy だと 2 回目以降に全員がその隠れた値へそろってしまう。
     stepped = Signal(int)
+    # 混在中に打った値が内部値と同じだと `valueChanged` が出ない（下限 0 の位置・
+    # 線幅・不透明度で「0」と打つと無視される）。その場合の確定はこちらで通知する。
+    typed_same = Signal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.mixed = False
+        self._typed: str | None = None
+        self.lineEdit().textEdited.connect(self._remember_typed)
+        self.editingFinished.connect(self._commit_typed)
+
+    def _remember_typed(self, text: str) -> None:
+        self._typed = text
+
+    def _commit_typed(self) -> None:
+        text, self._typed = self._typed, None
+        if text is None or not self.mixed:
+            return  # 打っていない／`valueChanged` で確定済み
+        if self.validate(text, len(text))[0] == QValidator.State.Acceptable:
+            self.typed_same.emit(self.valueFromText(text))
+
+    def show_mixed(self) -> None:
+        """混在表示にする（打ちかけの文字列は置き換わるので捨てる）。"""
+        self.mixed = True
+        self._typed = None
+        self.lineEdit().setText(_MIXED_TEXT)
 
     def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt override)
         if self.mixed:
@@ -393,6 +428,9 @@ class PropertyPanel(QWidget):
         # グループ化直後に X を書くとメンバーが同じ座標へ収束してグループが崩れる
         # （findings #1/#10）。これも識別に含めて変化を検出する。
         self._current_multi_group_id: int | None = None
+        # multi モードの共通行の構成。選択 id が同じでも、誰かのラベル/マスクが
+        # 無くなる・付くと requires 付きの行が増減するので、これも識別に含める。
+        self._current_multi_rows: frozenset[tuple[str, str]] | None = None
         # 各ウィジェット生成時に登録する「モデル値→ウィジェットへ反映する」updater。
         # undo/redo 等で対象が変わらないまま値だけ変わった場合、フォームを
         # 破棄せずこれらを呼ぶだけで再同期する（§M8クラッシュ修正、下記参照）。
@@ -635,6 +673,7 @@ class PropertyPanel(QWidget):
                 self._current_mode == "multi"
                 and ids == self._current_multi_ids
                 and group_id == self._current_multi_group_id
+                and self._multi_rows(self._multi_common_specs(selected)) == self._current_multi_rows
             ):
                 self._update_align_enabled(len(selected))
                 self._refresh_values()
@@ -664,6 +703,7 @@ class PropertyPanel(QWidget):
             self._current_requires_state = self._requires_state(obj)
             self._current_multi_ids = None
             self._current_multi_group_id = None
+            self._current_multi_rows = None
             self._clear_form()
             self._build_form(obj)
             self._info_label.hide()
@@ -675,19 +715,27 @@ class PropertyPanel(QWidget):
             return
 
         if len(selected) >= 2:
+            ids = tuple(sorted(o.id for o in selected))
+            # 同じ選択のまま行構成だけが変わる作り直しでは、フォーカスを同じ行へ戻す。
+            same_selection = self._current_mode == "multi" and self._current_multi_ids == ids
+            focused_key = self._focused_key() if same_selection else None
             self._current_mode = "multi"
             self._current_obj_id = None
             self._current_type = None
             self._current_requires_state = None
-            self._current_multi_ids = tuple(sorted(o.id for o in selected))
+            self._current_multi_ids = ids
             self._current_multi_group_id = self._whole_group_selection(selected)
+            specs = self._multi_common_specs(selected)
+            self._current_multi_rows = self._multi_rows(specs)
             self._clear_form()
-            self._build_multi_form(selected, group_id=self._current_multi_group_id)
+            self._build_multi_form(selected, specs, group_id=self._current_multi_group_id)
             self._info_label.setText(f"{len(selected)} 個選択中")
             self._info_label.show()
             self._form_widget.show()
             self._set_align_row_visible(True)
             self._update_align_enabled(len(selected))
+            if focused_key is not None and focused_key in self._field_widgets:
+                self._give_focus(self._field_widgets[focused_key])
             return
 
         # 未選択 = artboard モード（表示上は「未選択」ラベルをアートボード設定
@@ -700,6 +748,7 @@ class PropertyPanel(QWidget):
         self._current_requires_state = None
         self._current_multi_ids = None
         self._current_multi_group_id = None
+        self._current_multi_rows = None
         self._clear_form()
         self._build_artboard_form()
         self._info_label.setText("未選択")
@@ -729,7 +778,12 @@ class PropertyPanel(QWidget):
         フォーム再構築を行う判定に使う。
         """
         specs = PROPERTIES.get(obj.type, [])
-        return tuple(bool(getattr(obj, s.requires, None)) for s in specs if s.requires is not None)
+        return tuple(_requires_met(obj, s.requires) for s in specs if s.requires is not None)
+
+    @staticmethod
+    def _multi_rows(specs: list[PropSpec]) -> frozenset[tuple[str, str]]:
+        """multi フォームの行構成の識別子（選択の列挙順に依存しないよう集合）。"""
+        return frozenset((s.key, s.kind) for s in specs)
 
     def _refresh_values(self) -> None:
         """フォームを再構築せず、登録済み updater で現在値を再設定する。"""
@@ -990,7 +1044,7 @@ class PropertyPanel(QWidget):
             specs = [
                 s
                 for s in PROPERTIES.get(obj.type, [])
-                if s.requires is None or getattr(obj, s.requires, None)
+                if s.requires is None or _requires_met(obj, s.requires)
             ]
             i = 0
             while i < len(specs):
@@ -1181,6 +1235,11 @@ class PropertyPanel(QWidget):
             old_point = list(getattr(obj, spec.key))
             new_point = [spin_x.value(), spin_y.value()]
             if new_point == old_point:
+                return
+            if spec.key in _MULTI_POINT_KEYS:
+                # ラベルのずれは幾何ではない。SetGeometryCommand は obj 単位で統合する
+                # ため、直前の始点/終点の編集と 1 エントリに潰れてしまう。
+                self._commit_scalar(obj, spec.key, new_point, old_point)
                 return
             cmd = SetGeometryCommand(
                 self.scene.document,
@@ -1376,7 +1435,8 @@ class PropertyPanel(QWidget):
                     return
                 # 離散的な1回きりのクリック。連続クリックが1エントリへ潰れると
                 # クリック1回=undo1回の要件が壊れる（レビュー2巡目 finding #1）。
-                self._commit_scalar(obj, spec.key, checked, old_value, mergeable=False)
+                label = None if obj.type == "text" else f"{spec.label}を変更"
+                self._commit_scalar(obj, spec.key, checked, old_value, mergeable=False, label=label)
 
             button.toggled.connect(on_toggled)
             hlayout.addWidget(button)
@@ -1529,6 +1589,9 @@ class PropertyPanel(QWidget):
         回帰になる）。実効 kind は「全員 color_opt のときだけ color_opt、
         1つでも color が混ざれば color」に寄せる（狭い方＝null を許容しない方へ
         寄せることで、実際に None を送れない対象を含む行にメニューを出さない）。
+
+        `requires` を持つ行（ラベル・マスクの見た目）は、全員がその spec を持ち、
+        かつ全員の `requires` が満たされるときだけ共通行にする。
         """
         if not objs:
             return []
@@ -1538,13 +1601,16 @@ class PropertyPanel(QWidget):
         result: list[PropSpec] = []
         for spec in base_specs:
             is_font_family = spec.kind == "text" and spec.widget == "font_family"
-            if (spec.kind not in _MULTI_KINDS and not is_font_family) or spec.requires is not None:
+            is_offset = spec.kind == "point" and spec.key in _MULTI_POINT_KEYS
+            if spec.kind not in _MULTI_KINDS and not is_font_family and not is_offset:
+                continue
+            if spec.requires is not None and not all(_requires_met(o, spec.requires) for o in objs):
                 continue
             ok = True
             kinds = {spec.kind}
             for spec_map in other_spec_maps:
                 other = spec_map.get(spec.key)
-                if other is None or other.requires is not None:
+                if other is None or other.requires != spec.requires:
                     ok = False
                     break
                 if other.kind == spec.kind and other.widget == spec.widget:
@@ -1564,8 +1630,11 @@ class PropertyPanel(QWidget):
             result.append(spec)
         return result
 
-    def _build_multi_form(self, objs: list[BaseObject], group_id: int | None = None) -> None:
-        """`group_id` は `_apply_selection_state` が計算済みの
+    def _build_multi_form(
+        self, objs: list[BaseObject], specs: list[PropSpec], group_id: int | None = None
+    ) -> None:
+        """`specs` は `_multi_common_specs(objs)`（作り直し判定と同じもの）。
+        `group_id` は `_apply_selection_state` が計算済みの
         `_whole_group_selection(objs)` の結果を渡す（省略時はここで計算し直す。
         値は `objs` に対して常に一意に決まるので、その場合も結果は変わらない）。
         `_current_multi_group_id` と実際に構築するフォームの食い違いを構造的に
@@ -1579,7 +1648,6 @@ class PropertyPanel(QWidget):
             if group_id is not None:
                 self._add_group_xy_rows(objs, group_id)
 
-            specs = self._multi_common_specs(objs)
             if group_id is not None:
                 # 幅/高さ/回転(と生の x/y)の行はグループ全体では出さない（項目8）。
                 specs = [s for s in specs if s.key not in _GEOMETRY_KEYS]
@@ -1783,6 +1851,8 @@ class PropertyPanel(QWidget):
             return self._make_multi_bool_widget(objs, spec)
         if spec.kind == "text" and spec.widget == "font_family":
             return self._make_multi_font_widget(objs, spec)
+        if spec.kind == "point":
+            return self._make_multi_point_widget(objs, spec)
         raise NotImplementedError(f"multi モード未対応の kind: {spec.kind!r}")
 
     def _make_multi_number_widget(self, objs: list[BaseObject], spec: PropSpec) -> QDoubleSpinBox:
@@ -1806,8 +1876,7 @@ class PropertyPanel(QWidget):
                     spin.mixed = False
                     spin.setValue(next(iter(values)))
                 else:
-                    spin.mixed = True
-                    spin.lineEdit().setText(_MIXED_TEXT)
+                    spin.show_mixed()
             finally:
                 spin.blockSignals(False)
 
@@ -1872,8 +1941,87 @@ class PropertyPanel(QWidget):
 
         spin.stepped.connect(on_stepped)
         spin.valueChanged.connect(on_changed)
+        spin.typed_same.connect(on_changed)
         self._updaters.append(sync_widget)
         return spin
+
+    def _make_multi_point_widget(self, objs: list[BaseObject], spec: PropSpec) -> QWidget:
+        """複数選択の「ずれ」行。x / y は独立に混在表示し、編集した成分だけを配る。"""
+        container = QWidget()
+        _pin_control_height(container)
+        hlayout = QHBoxLayout(container)
+        hlayout.setContentsMargins(0, 0, 0, 0)
+        hlayout.setSpacing(6)
+
+        for axis, name in enumerate(("x", "y")):
+            spin = _MixedDoubleSpinBox()
+            _pin_control_height(spin)
+            install_wheel_guard(spin)
+            spin.setKeyboardTracking(False)
+            spin.setDecimals(_NUMBER_DECIMALS)
+            spin.setRange(-_SPIN_RANGE, _SPIN_RANGE)
+            spin.setMinimumWidth(80)  # 単一選択の point 行と同じ床
+
+            def sync_widget(spin: _MixedDoubleSpinBox = spin, axis: int = axis) -> None:
+                if not shiboken6.isValid(spin):
+                    return
+                values = {float(getattr(o, spec.key)[axis]) for o in objs}
+                spin.blockSignals(True)
+                try:
+                    if len(values) == 1:
+                        spin.mixed = False
+                        spin.setValue(next(iter(values)))
+                    else:
+                        spin.show_mixed()
+                finally:
+                    spin.blockSignals(False)
+
+            sync_widget()
+
+            def commit(values_for: Callable[[float], float], axis: int = axis) -> None:
+                entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
+                for o in objs:
+                    old_value = list(getattr(o, spec.key))
+                    new_value = list(old_value)
+                    new_value[axis] = values_for(float(old_value[axis]))
+                    entries.append((o, {spec.key: new_value}, {spec.key: old_value}))
+                if all(new == old for _, new, old in entries):
+                    return
+                self._push(
+                    SetMultiPropertyCommand(
+                        self.scene.document, spec.key, entries, f"{spec.label}を変更"
+                    )
+                )
+
+            def on_changed(value: float, commit: Callable[..., None] = commit) -> None:
+                if self._rebuilding:
+                    return
+                commit(lambda _old: value)
+
+            def on_stepped(
+                steps: int,
+                spin: _MixedDoubleSpinBox = spin,
+                commit: Callable[..., None] = commit,
+            ) -> None:
+                if self._rebuilding:
+                    return
+                commit(
+                    lambda old: round(
+                        min(max(old + steps * spin.singleStep(), spin.minimum()), spin.maximum()),
+                        spin.decimals(),
+                    )
+                )
+
+            spin.stepped.connect(on_stepped)
+            spin.valueChanged.connect(on_changed)
+            spin.typed_same.connect(on_changed)
+            self._updaters.append(sync_widget)
+
+            label = QLabel(name)
+            label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            hlayout.addWidget(label)
+            hlayout.addWidget(spin)
+        return container
 
     def _make_multi_int_widget(self, objs: list[BaseObject], spec: PropSpec) -> QSpinBox:
         spin = _MixedSpinBox()

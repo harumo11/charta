@@ -19,7 +19,7 @@
 | `offscreen` | アートボードの外にあり描画されない |
 | `clipped` | 一部がアートボードからはみ出しており、書き出すと切れる |
 | `degenerate` | 幅か高さが 0 で見えない |
-| `overlap` | オブジェクト同士が部分的に重なっている |
+| `overlap` | オブジェクト同士、または線のラベルと図形が部分的に重なっている |
 | `occluded` | 不透明なオブジェクトに完全に覆われている／線が自分のラベルに隠れている |
 | `text_overflow` | 文字が自分の箱／ラベル先の図形からあふれている |
 | `low_contrast` | 文字色と背景色のコントラストが WCAG AA を下回る |
@@ -73,6 +73,8 @@ CLIP_TOLERANCE_PX = 0.5
 #: （最小 `LABEL_MIN_VISIBLE_PX`）を下回り、かつ線の半分以上が箱の下にあるとき。
 LABEL_MIN_VISIBLE_ARROWS = 2.0
 LABEL_MIN_VISIBLE_PX = 16.0
+#: ラベルと図形の重なりをこの px 以下なら黙る（縁が触れているだけ）。
+LABEL_OVERLAP_TOLERANCE_PX = 1.0
 
 #: 文字がその図形の「ラベル」だとみなすのに必要な、図形内に入っている面積の比。
 #: 中心が乗っているだけで判定すると、上を流れてきただけの注釈を誤ってラベル扱いする。
@@ -138,6 +140,9 @@ class ObjectSnapshot:
     label_box: Box | None = None
     label_points: tuple[tuple[float, float], ...] = ()
     arrow_size: float = 0.0
+    #: line / arrow / connector の線幅と、線が描かれるか（`strokes.is_stroked`）。
+    line_width: float = 0.0
+    line_stroked: bool = True
 
     @property
     def areal(self) -> bool:
@@ -219,12 +224,39 @@ def labels_shape(text: ObjectSnapshot, shape: ObjectSnapshot) -> bool:
 # --------------------------------------------------------------------------
 
 
+def label_opaque(obj: ObjectSnapshot) -> bool:
+    """ラベルの背景が、下にあるものを隠しきるか。"""
+    return bool(obj.label_background) and obj.opacity >= OPAQUE_THRESHOLD
+
+
+def label_obstacle(obj: ObjectSnapshot) -> bool:
+    """ラベルの背景に欠かれうる、見えている箱型のオブジェクトか。"""
+    if not obj.visible or not obj.areal or obj.opacity <= 0.0:
+        return False
+    if obj.type in FILL_TYPES and obj.fill is None:
+        return bool(obj.stroke) and obj.stroke_width > 0.0
+    if obj.type == "text":
+        return bool(obj.text) or obj.background is not None
+    return obj.box[2] != 0.0 and obj.box[3] != 0.0
+
+
+def box_cuts(box: Box, other: Box) -> bool:
+    """`box` が `other` に部分的に重なる（離れていない・完全に内側でもない）か。"""
+    x, y, w, h = box
+    ox, oy, ow, oh = other
+    tol = LABEL_OVERLAP_TOLERANCE_PX
+    if min(x + w, ox + ow) - max(x, ox) <= tol or min(y + h, oy + oh) - max(y, oy) <= tol:
+        return False
+    inside = x >= ox - tol and y >= oy - tol and x + w <= ox + ow + tol and y + h <= oy + oh + tol
+    return not inside
+
+
 def label_hides_line(obj: ObjectSnapshot, box: Box) -> bool:
     """`box` に置いたラベルが、線（と矢じり）をほぼ隠してしまうか。
 
-    背景なし・半透明のラベルは線が透けて見えるので対象外。
+    背景なし・半透明のラベルは線が透けて見えるので対象外。描かれない線も対象外。
     """
-    if not obj.label_background or obj.opacity < OPAQUE_THRESHOLD:
+    if not label_opaque(obj) or not obj.line_stroked:
         return False
     total = polyline_length(obj.label_points)
     outside = length_outside_box(obj.label_points, box)
@@ -412,6 +444,40 @@ def check_label_cover(snapshot: DocumentSnapshot) -> list[dict]:
     ]
 
 
+def check_label_overlap(snapshot: DocumentSnapshot) -> list[dict]:
+    """不透明なラベルの背景が、図形を部分的に欠いている（`overlap`、`part="label"`）。
+
+    ラベルが図形の外接矩形の内側に収まる場合（背景パネルや画像の上のラベル）は黙る。
+    """
+    obstacles = [
+        (o, bx.rotated_aabb(o.box, o.rotation)) for o in snapshot.objects if label_obstacle(o)
+    ]
+    findings: list[dict[str, Any]] = []
+    for obj in snapshot.objects:
+        if not obj.visible or obj.label_box is None or not label_opaque(obj):
+            continue
+        x, y, w, h = obj.label_box
+        for other, aabb in obstacles:
+            if other.id == obj.id or not box_cuts(obj.label_box, aabb):
+                continue
+            ox, oy, ow, oh = aabb
+            inter = (min(x + w, ox + ow) - max(x, ox)) * (min(y + h, oy + oh) - max(y, oy))
+            smaller = min(w * h, ow * oh)
+            findings.append(
+                _finding(
+                    "overlap",
+                    obj,
+                    f"オブジェクト {obj.id} ({obj.type}) のラベルの背景が"
+                    f" {other.id} ({other.type}) に部分的に重なっています",
+                    part="label",
+                    other_id=other.id,
+                    ratio=round(inter / smaller, 4) if smaller > 0.0 else 0.0,
+                    area=round(inter, 2),
+                )
+            )
+    return findings
+
+
 def check_overlap(snapshot: DocumentSnapshot, *, overlap: bool, occluded: bool) -> list[dict]:
     """オブジェクト同士の重なりと遮蔽。
 
@@ -579,7 +645,8 @@ def check_text(
     artboard = snapshot.artboard
     findings: list[dict[str, Any]] = []
     for obj in snapshot.objects:
-        if obj.type in _LINE_LABEL_TYPES and obj.visible and obj.label:
+        # `label` が空でないのはラベルを持つ線だけ（`diagnose` が `has_label` で決める）。
+        if obj.visible and obj.label:
             findings.extend(
                 _line_label_findings(
                     snapshot, obj, low_contrast=low_contrast, small_text=small_text
@@ -823,6 +890,8 @@ def analyze(
         overlap="overlap" in enabled,
         occluded="occluded" in enabled,
     )
+    if "overlap" in enabled:
+        findings += check_label_overlap(snapshot)
     if "occluded" in enabled:
         findings += check_label_cover(snapshot)
     findings += check_text(

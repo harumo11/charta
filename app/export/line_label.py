@@ -14,6 +14,7 @@ from typing import Any
 
 from PySide6.QtGui import QFont
 
+from app.export.text_outline import normalize_text
 from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import Point, label_anchor
 from app.graphics.routing import (
@@ -31,12 +32,13 @@ LABEL_PAD_Y = 2.0  # 背景の上下の余白(px)
 
 
 def has_label(obj: Any) -> bool:
-    """`label` フィールドを持ち、空でない。"""
-    return bool(getattr(obj, "label", None))
+    """`label` が str で、空白・改行以外の文字を含む（空白だけのラベルはラベルなし）。"""
+    label = getattr(obj, "label", None)
+    return isinstance(label, str) and bool(label.strip())
 
 
 def label_font(obj: Any) -> QFont:
-    """ラベルの `QFont`。太字・斜体・下線なし。
+    """ラベルの `QFont`（`label_bold` / `label_italic` を反映。下線なし）。
 
     `text_item.font_for`（ピクセル実寸へ固定）にそのまま委譲する。SVG は
     `label_text_object` の結果から同じ関数でフォントを作るので、画面と食い違わない。
@@ -44,7 +46,13 @@ def label_font(obj: Any) -> QFont:
     from app.scene.items.text_item import font_for
 
     return font_for(
-        TextObject(id=0, font_family=obj.label_font_family, font_size=obj.label_font_size)
+        TextObject(
+            id=0,
+            font_family=obj.label_font_family,
+            font_size=obj.label_font_size,
+            bold=obj.label_bold,
+            italic=obj.label_italic,
+        )
     )
 
 
@@ -86,9 +94,9 @@ def label_text_object(
     points: Sequence[Point],
     *,
     position: float | None = None,
-    offset: float | None = None,
+    offset: Sequence[float] | None = None,
 ) -> TextObject | None:
-    """ラベルを「その場限りの TextObject」に変換する。ラベルが空・点が 2 未満なら None。
+    """ラベルを「その場限りの TextObject」に変換する。ラベルなし・点が 2 未満なら None。
 
     `points` は矢じりの短縮や角丸を掛ける前の経路。`position` / `offset` は
     ドラッグ中の一時値で、None のときだけモデルの値を使う。x / y は丸めない。
@@ -97,10 +105,9 @@ def label_text_object(
         return None
     from app.scene.items.text_item import default_text_size
 
-    # 行末の空白は中央揃えを空白の分だけずらし、SVG `<text>`（rstrip する）とも食い違う。
-    text = "\n".join(line.rstrip(" \t\r") for line in str(obj.label).split("\n"))
-    if not text.strip("\n"):
-        text = str(obj.label)  # 空白だけを削ると空テキストの最小寸法になり、箱が広がる
+    # 行末の空白（全角空白・NBSP を含む）は中央揃えを空白の分だけずらし、SVG `<text>`
+    # （rstrip する）とも食い違うので、ここで除いて画面と SVG に同じ文字列を渡す。
+    text = "\n".join(line.rstrip() for line in normalize_text(obj.label).split("\n"))
     text_width, text_height = default_text_size(text, label_font(obj))
     width = text_width + 2 * LABEL_PAD_X
     height = text_height + 2 * LABEL_PAD_Y
@@ -118,6 +125,8 @@ def label_text_object(
         text=text,
         font_family=obj.label_font_family,
         font_size=obj.label_font_size,
+        bold=obj.label_bold,
+        italic=obj.label_italic,
         color=obj.label_color or "#000000",
         background=obj.label_background,
         align="center",

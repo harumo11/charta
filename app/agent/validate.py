@@ -306,6 +306,28 @@ _LINE_LABEL_KEYS = {
 }
 
 
+def _scalar_label_offset_error(type_name: str, value: float, obj_id: int | None) -> FieldError:
+    """`label_offset` に数 1 個を渡した（法線方向の距離だった旧い形）ときの案内。"""
+    error = _err(
+        "type_mismatch",
+        "label_offset",
+        "label_offset は [dx, dy] で渡します（+x 右・+y 下）。例: 線の 20px 上は [0, -20]",
+    )
+    note = "[dx, dy] の 2 要素にしてください（線の上側は dy が負）"
+    if obj_id is None:
+        tool = "connect_objects" if type_name == "connector" else "create_objects"
+        error.extra["corrected_call"] = {"tool": tool, "note": note}
+    else:
+        # 正の値は、左から右へ引いた線では上側だった。
+        item = {"id": obj_id, "label_offset": [0.0, 0.0 - value]}
+        error.extra["corrected_call"] = {
+            "tool": "update_objects",
+            "arguments": {"items": [item]},
+            "note": note,
+        }
+    return error
+
+
 def validate_values(
     type_name: str,
     values: dict[str, Any],
@@ -385,6 +407,9 @@ def validate_values(
                     tool=prop.get("tool"),
                 )
             )
+            continue
+        if key == "label_offset" and _is_number(value) and _finite(float(value)):
+            errors.append(_scalar_label_offset_error(type_name, float(value), obj_id))
             continue
         value_out, error = coerce(key, value, prop)
         if error is not None:

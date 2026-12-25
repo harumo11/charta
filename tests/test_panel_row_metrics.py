@@ -125,7 +125,8 @@ _OBJECT_KWARGS: dict[str, dict[str, Any]] = {
     "curve": dict(x=0, y=0, width=10, height=10, points=[[0, 0], [0.5, 1], [1, 0]]),
 }
 _OBJECT_TYPES: tuple[str, ...] = tuple(_OBJECT_KWARGS)
-# 線の 3 型はラベルがあるときだけ 6 行（ステッパー・フォント・色 2 個を含む）が増える。
+# 線の 3 型はラベルがあるときだけ行（ステッパー・フォント・B/I トグル・色 2 個・
+# ずれの point 行を含む）が増える。
 for _kind in ("line", "arrow", "connector"):
     _OBJECT_KWARGS[f"{_kind}_labeled"] = dict(_OBJECT_KWARGS[_kind], label="x")
 # 行高/中心の各テストが回すケース: 全オブジェクト種別 + artboard(未選択) +
@@ -137,7 +138,23 @@ for _kind in ("line", "arrow", "connector"):
 # （項目8の X/Y 平行移動、findings #1/#10 が対象にした「選択したままグループ化」
 # 経路の行）もケースが無かった。ミューテーションテストで実際に検出漏れになる
 # ことを確認済み（scratchpad の検証記録参照）。
-_ALL_CASES: tuple[str, ...] = tuple(_OBJECT_KWARGS) + ("artboard", "multi", "multi_text", "group")
+_ALL_CASES: tuple[str, ...] = tuple(_OBJECT_KWARGS) + (
+    "artboard",
+    "multi",
+    "multi_text",
+    "multi_labeled",
+    "group",
+)
+_LABEL_ROW_KEYS = (
+    "label_font_family",
+    "label_font_size",
+    "label_bold",
+    "label_italic",
+    "label_color",
+    "label_background",
+    "label_position",
+    "label_offset",
+)
 
 
 def _make_and_select(env: dict[str, Any], obj_type: str) -> Any:
@@ -220,6 +237,26 @@ def _prepare_case(env: dict[str, Any], case_id: str) -> Any:
         scene.item_for(text_a).setSelected(True)
         scene.item_for(text_b).setSelected(True)
         app.processEvents()
+    elif case_id == "multi_labeled":
+        # ラベルあり arrow + connector（値が混在する共通行を測る）。
+        arrow = new_object(
+            "arrow",
+            id=scene.document.new_id(),
+            **_OBJECT_KWARGS["arrow_labeled"],
+        )
+        connector = new_object(
+            "connector",
+            id=scene.document.new_id(),
+            **_OBJECT_KWARGS["connector_labeled"],
+            label_font_size=30.0,
+            label_bold=True,
+            label_offset=[4.0, -20.0],
+        )
+        _add(env, arrow)
+        _add(env, connector)
+        scene.select_exactly([arrow, connector])
+        app.processEvents()
+        assert set(_LABEL_ROW_KEYS) <= set(panel.keys_in_form())
     elif case_id == "group":
         rect_a = new_object(
             "rect", id=scene.document.new_id(), x=0.0, y=0.0, width=10.0, height=10.0
@@ -243,6 +280,8 @@ def _prepare_case(env: dict[str, Any], case_id: str) -> Any:
         ), "group ケースの前提（X/Y平行移動フォーム）が成立していない"
     else:
         _make_and_select(env, case_id)
+        if case_id.endswith("_labeled"):
+            assert set(_LABEL_ROW_KEYS) <= set(panel.keys_in_form())
     app.processEvents()
     return panel
 
@@ -293,12 +332,23 @@ def test_label_and_field_share_row_center(env: dict[str, Any], case_id: str) -> 
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("obj_type", ["line", "arrow"])
-def test_point_row_inner_spins_share_row_center(env: dict[str, Any], obj_type: str) -> None:
-    panel = _prepare_case(env, obj_type)
+@pytest.mark.parametrize(
+    "case_id, key",
+    [
+        ("line", "p1"),
+        ("arrow", "p1"),
+        ("line_labeled", "label_offset"),
+        ("connector_labeled", "label_offset"),
+        ("multi_labeled", "label_offset"),
+    ],
+)
+def test_point_row_inner_spins_share_row_center(
+    env: dict[str, Any], case_id: str, key: str
+) -> None:
+    panel = _prepare_case(env, case_id)
 
-    outer_label = panel.label_widget_for("p1")
-    container = panel.field_widget_for("p1")
+    outer_label = panel.label_widget_for(key)
+    container = panel.field_widget_for(key)
     # container 自体は QLabel を持たない QWidget、内側の x/y ラベルだけが該当する
     # （外側の ScrubLabel はラベル列側にあり container の子ではない）。
     inner_labels = container.findChildren(QLabel)
@@ -308,7 +358,7 @@ def test_point_row_inner_spins_share_row_center(env: dict[str, Any], obj_type: s
 
     widgets: list[QWidget] = [outer_label, *inner_labels, *spins]
     centers = [_center_y(w, panel) for w in widgets]
-    assert max(centers) - min(centers) <= 1, f"{obj_type}: p1行の中心がずれている: {centers}"
+    assert max(centers) - min(centers) <= 1, f"{case_id}: {key}行の中心がずれている: {centers}"
 
 
 # --------------------------------------------------------------------------

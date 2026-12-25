@@ -11,6 +11,8 @@ SVG/PDF アウトライン（`text_to_path`）・SVG `<text>`（`wrapped_lines`�
 
 from __future__ import annotations
 
+import re
+
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QFont,
@@ -143,15 +145,22 @@ _LAYOUT_CACHE: dict[
 _LAYOUT_CACHE_MAX = 1024
 
 
+#: XML 1.0 に書けない文字（タブ・改行・CR 以外の制御文字、サロゲート、U+FFFE/FFFF）。
+XML_ILLEGAL_RE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
 def normalize_text(text: str) -> str:
-    """改行の異体（CR・垂直タブ・U+2028/2029）を `\n` に、タブを空白にそろえる。
+    """改行の異体（CR・垂直タブ・U+2028/2029）を `\n` に、タブを空白にそろえ、
+    XML に書けない制御文字を除く（画面・採寸・SVG が同じ文字列を使う）。
 
     垂直タブは PowerPoint の段落内改行がクリップボードに残る形。XML 1.0 では禁止文字で、
     そのまま出すと SVG 全体が開けなくなる。
     """
     for mark in ("\r\n", "\r", "\x0b", "\u2028", "\u2029"):
         text = text.replace(mark, "\n")
-    return text.replace("\t", " ")
+    # 残りの制御文字（XML 1.0 の禁止文字）はここで落とす。SVG だけで落とすと、画面には
+    # 豆腐（□）が出て書き出しには出ない、という食い違いになる。
+    return XML_ILLEGAL_RE.sub("", text.replace("\t", " "))
 
 
 def _compute_layout_lines_untrimmed(
