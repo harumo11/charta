@@ -236,6 +236,9 @@ class ToolManager(QObject):
         # release まで戻さない（ドラッグ中にカーソルが press 位置付近へ戻っても
         # ちらつかせないため）。
         self._select_dragging: bool = False
+        # 押下中にカーソルが少しでも動いたか。閾値未満でも Qt は item を動かすので、
+        # release 後に経路の引き直しが要るかはこちらで判定する。
+        self._select_moved: bool = False
         # select ツール: press で掴んだ item が `ItemIsMovable` を持つか
         # （round2 finding #1）。line/arrow/connector は `ItemIsMovable=False`
         # のため、これらを掴んで複数選択/グループをドラッグしても Qt の既定
@@ -635,6 +638,7 @@ class ToolManager(QObject):
                 # その再生が作り直すため、両方で要る）。
                 self._resync_discarded_drag()
                 self._reset_qt_move_table()
+                self._reroute_after_unchanged_drag()
             # release は消費しない: Qt 側のグラブを畳ませる。
             self._select_discarded = False
             self._select_discarded_ids = ()
@@ -692,6 +696,7 @@ class ToolManager(QObject):
         return topmost_item_at(self.scene, scene_pos, event, button=button)
 
     def _select_press(self, event: Any, scene_pos: QPointF) -> bool:
+        self._select_moved = False
         self._select_press_pos = None
         self._select_start = {}
         self._group_entry_candidate = None
@@ -1020,6 +1025,8 @@ class ToolManager(QObject):
             return False
         dx = scene_pos.x() - self._select_press_pos.x()
         dy = scene_pos.y() - self._select_press_pos.y()
+        if dx or dy:
+            self._select_moved = True
         if not self._select_dragging:
             threshold = scene_threshold(self.scene, _DRAG_START_SCREEN_PX)
             if math.hypot(dx, dy) < threshold:
@@ -1193,6 +1200,17 @@ class ToolManager(QObject):
         self.scene.sendEvent(probe, QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseRelease))
         self.scene.removeItem(probe)
 
+    def _reroute_after_unchanged_drag(self) -> None:
+        """モデルを変えずに終わるドラッグの後で、コネクタの経路の引き直しを予約する。
+
+        複数の item は 1 個ずつ動くので、コネクタは障害物がまだ古い位置にある状態で
+        経路を解くことがある。引き直しはモデルの変更でしか予約されないため、ここで呼ぶ。
+        予約は次のイベントループで走るので、item をモデルへ戻す前に呼んでもよい。
+        """
+        schedule = getattr(self.scene, "_schedule_connector_reroute", None)
+        if callable(schedule):
+            schedule()
+
     def _abort_select_drag(self) -> None:
         """選択ツールのドラッグ状態をモデル変更なしで破棄し、ライブ表示をモデルへ戻す。"""
         old_geoms = self._select_start
@@ -1221,6 +1239,7 @@ class ToolManager(QObject):
         self._left_press_active = False
         # release が来ない経路（取りこぼし）でも Qt の移動開始位置表を残さない。
         self._reset_qt_move_table()
+        self._reroute_after_unchanged_drag()
 
     def _select_release(self, event: Any, scene_pos: QPointF) -> bool:
         start_pos = self._select_press_pos
@@ -1298,6 +1317,10 @@ class ToolManager(QObject):
                     set_entered_group(candidate.group_id)
         if not old_geoms:
             return False
+        # 動かしたがコマンドを積まずに終わることがある。動かないクリックでは呼ばない
+        # （引き直しは図形・コネクタが多い図で重い）。
+        if is_drag or self._select_moved:
+            self._reroute_after_unchanged_drag()
         document = self.scene.document
         undo_stack = self.scene.undo_stack
         if undo_stack is None:

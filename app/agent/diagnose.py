@@ -31,14 +31,11 @@ from app.graphics import boxes as bx
 from app.graphics import diagnostics
 from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import label_anchor, project_onto_polyline
-from app.graphics.routing import (
-    connector_route,
-    connector_route_bounding_box,
-    resolved_bounding_box,
-)
+from app.graphics.routing import connector_route
 from app.graphics.strokes import FILL_TYPES, is_stroked
 
 if TYPE_CHECKING:
+    from app.export.line_label import RouteMemo
     from app.model.document import Document
     from app.model.objects import BaseObject
 
@@ -129,7 +126,10 @@ def _object_snapshot(
     measure_text: bool,
     measure_labels: bool,
     measure_routes: bool,
+    routes: RouteMemo,
 ) -> diagnostics.ObjectSnapshot:
+    from app.export.line_label import memo_bounding_box, memo_route_bounding_box
+
     layout_size: tuple[float, float] | None = None
     natural_size: tuple[float, float] | None = None
     if measure_text and obj.type == "text":
@@ -146,7 +146,7 @@ def _object_snapshot(
     if measure_labels and labeled:
         from app.export.line_label import label_path, label_text_object
 
-        points = label_path(document, obj)
+        points = label_path(document, obj, routes)
         label_points = tuple((float(p[0]), float(p[1])) for p in points)
         tobj = label_text_object(obj, points) if has_text else None
         if tobj is not None:
@@ -154,13 +154,15 @@ def _object_snapshot(
     route_box = None
     moved_route_box = None
     if measure_routes and obj.type == "connector":
-        route_box = connector_route_bounding_box(document, obj)
+        route_box = memo_route_bounding_box(document, obj, routes)
         moved_route_box = _moved_route_box(document, obj)
+    # 経路を使う検査が無く、呼び出し側も解いていなければ、端点だけを解く。
+    use_route = measure_labels or measure_routes or obj.id in routes
     return diagnostics.ObjectSnapshot(
         id=obj.id,
         type=obj.type,
         name=obj.name,
-        box=resolved_bounding_box(document, obj),
+        box=memo_bounding_box(document, obj, routes if use_route else None),
         rotation=float(getattr(obj, "rotation", 0.0)),
         opacity=float(obj.opacity),
         visible=bool(obj.visible),
@@ -191,12 +193,16 @@ def _object_snapshot(
 
 
 def build_snapshot(
-    document: Document, checks: tuple[str, ...] | None = None
+    document: Document,
+    checks: tuple[str, ...] | None = None,
+    routes: RouteMemo | None = None,
 ) -> diagnostics.DocumentSnapshot:
     """`Document` から解析用スナップショットを作る（**GUI スレッドで呼ぶこと**）。
 
-    `checks` に文字採寸を要する検査が無ければ採寸しない。
+    `checks` に文字採寸を要する検査が無ければ採寸しない。`routes` は呼び出し側が
+    同じ呼び出しの中で解いたコネクタの経路（`line_label.RouteMemo`）。
     """
+    routes = {} if routes is None else routes
     enabled = set(CHECK_NAMES if checks is None else checks)
     measure_text = bool(enabled & _CHECKS_NEEDING_TEXT_METRICS)
     measure_labels = bool(enabled & _CHECKS_NEEDING_LABEL_BOX)
@@ -224,6 +230,7 @@ def build_snapshot(
                 measure_text=measure_text,
                 measure_labels=measure_labels,
                 measure_routes=measure_routes,
+                routes=routes,
             )
             for index, obj in enumerate(document.objects)
         ),
@@ -241,6 +248,7 @@ def collect_detailed(
     document: Document,
     checks: tuple[str, ...] | None = None,
     ids: tuple[int, ...] | None = None,
+    routes: RouteMemo | None = None,
 ) -> tuple[list[dict[str, Any]], diagnostics.DocumentSnapshot]:
     """所見とスナップショットを返す（GUI スレッド用の同期経路）。
 
@@ -253,7 +261,7 @@ def collect_detailed(
     if _cache is not None and _cache[0] == key:
         _key, findings, snapshot = _cache
     else:
-        snapshot = build_snapshot(document, checks)
+        snapshot = build_snapshot(document, checks, routes)
         findings = diagnostics.analyze(snapshot, checks)
         _cache = (key, findings, snapshot)
     return (filter_by_ids(findings, ids), snapshot)
@@ -263,9 +271,10 @@ def collect(
     document: Document,
     checks: tuple[str, ...] | None = None,
     ids: tuple[int, ...] | None = None,
+    routes: RouteMemo | None = None,
 ) -> list[dict[str, Any]]:
     """診断を実行して所見の一覧を返す。"""
-    return collect_detailed(document, checks, ids)[0]
+    return collect_detailed(document, checks, ids, routes)[0]
 
 
 def filter_by_ids(

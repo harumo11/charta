@@ -102,6 +102,8 @@ class CanvasScene(QGraphicsScene):
         self.document.add_listener(self)
         self.undo_stack: QUndoStack | None = None
         self._items: dict[int, BaseItem] = {}
+        # True の間は `add_item_for` が接続の張り直しをしない（`_populate_items`）。
+        self._populating: bool = False
         self._background_visible: bool = True
 
         # グリッド（ビュー状態。非シリアライズ、既定 off）。
@@ -165,9 +167,7 @@ class CanvasScene(QGraphicsScene):
             float(self.document.artboard.width_px),
             float(self.document.artboard.height_px),
         )
-        for obj in list(self.document.objects):
-            self._try_add_item_for(obj)
-        self.rebind_connectors()
+        self._populate_items()
         self.selectionChanged.connect(self._expand_group_selection)
         self.selectionChanged.connect(self._sync_label_grabs)
         self.entered_group_changed.connect(self._sync_label_grabs)
@@ -416,9 +416,7 @@ class CanvasScene(QGraphicsScene):
         self._detach()
         self.document = document
         self.document.add_listener(self)
-        for obj in list(self.document.objects):
-            self._try_add_item_for(obj)
-        self.rebind_connectors()
+        self._populate_items()
         self.apply_artboard_change()
         self.clearSelection()
         self.document_replaced.emit()
@@ -957,11 +955,48 @@ class CanvasScene(QGraphicsScene):
             print(message, file=sys.stderr)
             return None
 
+    def _populate_items(self) -> None:
+        """document の全オブジェクトの item を作り、最後に 1 回だけ接続を張り直す。
+
+        1 個足すたびに全コネクタを引き直すと、経路の計算がオブジェクト数×コネクタ数に
+        なる（図形 200・コネクタ 100 で数千回）。途中の経路は最後の張り直しで
+        上書きされるので、構築中は張り直さない。使い捨てシーンはイベントループを
+        回さないため、最後の 1 回は同期で行う。
+        """
+        self._populating = True
+        try:
+            for obj in list(self.document.objects):
+                self._try_add_item_for(obj)
+        finally:
+            self._populating = False
+        self.rebind_connectors()
+
+    def _rebind_dependents(self, obj_id: int, added: BaseItem | None = None) -> None:
+        """`obj_id` に接続している item と `added` だけ接続を張り直し、残りは予約に任せる。
+
+        接続先の付け外しで購読が変わるのはこれらだけ。接着の連鎖の先は
+        `geometryChanged` で追従し、無関係な orthogonal コネクタの経路（障害物の
+        増減）は `_schedule_connector_reroute` が次のイベントループで引き直す。
+        判定は item の購読先ではなくモデルの id で行う（接続先より先に足された
+        item は id を覚えていても購読していない）。
+        """
+        for item in list(self._items.values()):
+            bind_endpoints = getattr(item, "bind_endpoints", None)
+            if not callable(bind_endpoints):
+                continue
+            if item is added or any(
+                getattr(item.obj, id_key) == obj_id
+                for id_key, _anchor_key, _point_key in binding_slots(item.obj.type)
+            ):
+                bind_endpoints()
+        self._schedule_connector_reroute()
+
     def add_item_for(self, obj: BaseObject) -> BaseItem:
         """obj に対応する QGraphicsItem を生成し、シーンに追加して登録する。
 
         新規追加は既存コネクタの接続先になり得る（あるいは新規追加自体が
-        ConnectorItem である）ため、登録後に `rebind_connectors()` を呼ぶ。
+        ConnectorItem である）ため、登録後にその分の接続を張り直す
+        （一括構築中は `_populate_items` が最後にまとめて行う）。
         """
         item = create_item(obj, self.document)
         self.addItem(item)
@@ -973,15 +1008,16 @@ class CanvasScene(QGraphicsScene):
         # （M7レビュー所見: z順不整合）。
         item.setZValue(float(self.document.index_of(obj)))
         item.sync_from_model()
-        self.rebind_connectors()
+        if not self._populating:
+            self._rebind_dependents(obj.id, item)
         return item
 
     def remove_item_for(self, obj: BaseObject) -> None:
         """obj に対応する item をシーンから除去し、登録を解除する。
 
         削除された item への接続を保持しているコネクタが残らないよう、
-        除去後に `rebind_connectors()` を呼ぶ（端点の固定化自体は commands 側
-        の責務。ここでは各コネクタの接続先解決をやり直すだけ）。
+        除去後に接続していた item の接続を張り直す（端点の固定化自体は commands 側
+        の責務。ここでは接続先解決をやり直すだけ）。
 
         除去対象自身が `ConnectorItem`（＝`destroy_bindings` を持つ）の場合は
         `removeItem()` の前に `destroy_bindings()` を呼ぶ。Qt のシグナル/スロット
@@ -1004,7 +1040,7 @@ class CanvasScene(QGraphicsScene):
                 destroy_bindings()
             item._hide_handles()  # ハンドルは最前面レイヤーのトップレベル item（孤児化を防ぐ）
             self.removeItem(item)
-        self.rebind_connectors()
+        self._rebind_dependents(obj.id)
 
     def item_for(self, obj: BaseObject) -> BaseItem | None:
         """obj に対応する item を返す（未登録なら None）。"""
@@ -1035,9 +1071,7 @@ class CanvasScene(QGraphicsScene):
             float(self.document.artboard.width_px),
             float(self.document.artboard.height_px),
         )
-        for obj in list(self.document.objects):
-            self._try_add_item_for(obj)
-        self.rebind_connectors()
+        self._populate_items()
 
     def rebind_connectors(self) -> None:
         """全 ConnectorItem に `bind_endpoints()` を呼び、接続先バインドを張り直す(§4)。

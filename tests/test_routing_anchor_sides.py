@@ -892,11 +892,16 @@ def _captioned_document() -> tuple[Document, ConnectorObject]:
     return document, conn
 
 
-def test_captions_touching_the_connected_boxes_are_not_obstacles() -> None:
+def test_captions_touching_the_connected_boxes_are_attached() -> None:
     """辺の中点の真ん前にあるキャプションをよけると、線が箱の縁を 2〜3px で這い、
     矢じりが収まらない。接続先に接した text は接続先の一部として扱い、まっすぐ引く。"""
     document, conn = _captioned_document()
-    assert avoid.collect_obstacles(document, conn) == []
+    obstacles = avoid.collect_obstacles(document, conn)
+    assert obstacles == []
+    assert obstacles.attached == [
+        bx.inflate(box, avoid.DEFAULT_PADDING)
+        for box in ((130.0, 156.0, 140.0, 18.0), (160.0, 276.0, 80.0, 18.0))
+    ]
     assert routing.model_connector_route(document, conn) == [(200.0, 150.0), (200.0, 300.0)]
 
 
@@ -1072,3 +1077,224 @@ def test_unblocked_default_pair_is_kept() -> None:
             kept += 1
             assert chosen == default, (set_a, set_b, walls)
     assert kept > 100 and changed > 10
+
+
+def _shortcut_case(rng: random.Random):
+    """近道が効く配置と効かない配置の両方が出る乱数の 1 例。"""
+
+    def size() -> tuple[float, float]:
+        return (rng.choice((10.0, 40.0, 100.0, 220.0)), rng.choice((10.0, 30.0, 60.0, 160.0)))
+
+    w1, h1 = size()
+    w2, h2 = size()
+    a = (400.0, 400.0, w1, h1)
+    gx = rng.choice((-30.0, 1.0, 4.0, 12.0, 23.0, 47.0, 48.0, 49.0, 80.0, 200.0, 200.0, 300.0))
+    gy = rng.choice((-30.0, 1.0, 12.0, 24.0, 47.0, 48.0, 90.0, 200.0, 200.0, 300.0))
+    x = a[0] + w1 + gx if rng.random() < 0.5 else a[0] - gx - w2
+    y = rng.choice(
+        (a[1], a[1] + (h1 - h2) / 2.0, a[1] + h1 + gy, a[1] - gy - h2, a[1] + rng.uniform(-90, 90))
+    )
+    b = (x, y, w2, h2)
+    ends = []
+    # 半分は相手に向いた辺（素直な形が作れる組）、半分は任意の辺。
+    facing = rng.random() < 0.75
+    for box, other in ((a, b), (b, a)):
+        anchors = _set(box, rng.choice((0.0,) * 9 + (30.0,)))
+        name = rng.choice(SIDES)
+        if facing:
+            dx = other[0] + other[2] / 2.0 - box[0] - box[2] / 2.0
+            dy = other[1] + other[3] / 2.0 - box[1] - box[3] / 2.0
+            across = "right" if dx > 0 else "left"
+            along = "bottom" if dy > 0 else "top"
+            name = rng.choice((across, along))
+        xs = [p[0] for p in anchors.values()]
+        ys = [p[1] for p in anchors.values()]
+        aabb = (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        outline = tuple(anchors[n] for n in ("tl", "tr", "br", "bl"))
+        ends.append((anchors[name], avoid.RouteEnd(OUTWARD[name], aabb, outline)))
+
+    def obstacle():
+        return bx.inflate(
+            (rng.uniform(0, 900), rng.uniform(0, 900), rng.uniform(0, 160), rng.uniform(0, 100)),
+            avoid.DEFAULT_PADDING,
+        )
+
+    walls = [obstacle() for _ in range(rng.choice((0, 0, 0, 0, 1, 2, 4, 8, 16, 40)))]
+    captions = []
+    if rng.random() < 0.3:
+        for box in (a, b):
+            if rng.random() < 0.5:
+                dy = rng.choice((-30.0, -18.0, box[3] - 6.0, box[3] + 6.0))
+                captions.append(bx.inflate((box[0] + 2.0, box[1] + dy, box[2], 18.0), 12.0))
+    arrow = rng.choice((12.0, 12.0, 30.0, 60.0))
+    stub = max(avoid.ROUTE_STUB_MIN, arrow + 2.0)
+    heads = (rng.choice((0.0, arrow + 2.0)), rng.choice((0.0, arrow + 2.0)))
+    return ends, avoid.Obstacles(walls, captions), stub, heads
+
+
+def test_plain_shortcut_matches_full_enumeration(monkeypatch) -> None:
+    """入口の近道は、全候補を列挙した結果と同じ経路・同じ採点になる。"""
+    taken = []
+    original = avoid._plain_shortcut
+
+    def counting(*args):
+        result = original(*args)
+        taken.append(result is not None)
+        return result
+
+    monkeypatch.setattr(avoid, "_plain_shortcut", counting)
+    rng = random.Random(20261226)
+    for index in range(5000):
+        ends, obstacles, stub, heads = _shortcut_case(rng)
+        (p1, start), (p2, finish) = ends
+        kwargs = {"heads": heads}
+        fast = avoid.directed_route(p1, p2, obstacles, start, finish, stub, **kwargs)
+        full = avoid.directed_route(
+            p1, p2, obstacles, start, finish, stub, shortcut=False, **kwargs
+        )
+        assert fast == full, (index, p1, p2, list(obstacles), obstacles.attached, start, finish)
+    assert sum(taken) > 1000, sum(taken)
+
+
+# --------------------------------------------------------------------------
+# 余白は総長への加点・辺に乗らない・接した text・同じ側の組の選び直し
+# --------------------------------------------------------------------------
+
+
+def _add(document: Document, kind: type, box, **extra):
+    name = "text" if kind is TextObject else "rect"
+    x, y, w, h = box
+    obj = kind(id=document.new_id(), type=name, x=x, y=y, width=w, height=h, **extra)
+    document.add_object(obj)
+    return obj
+
+
+def _length_of(route) -> float:
+    return sum(_segment(p, q) for p, q in zip(route, route[1:], strict=False))
+
+
+def _inside(route, box, segments=None) -> float:
+    pairs = list(zip(route, route[1:], strict=False))
+    return sum(bx.segment_box_penetration(p, q, box) for p, q in (segments or pairs))
+
+
+@pytest.mark.parametrize("gap", [10, 16])
+def test_skipping_a_row_uses_the_neighbouring_lane(gap: int) -> None:
+    """列が詰まり行が空いた層の図で、1 行飛ばしの線が何列も先へ回らない。"""
+    boxes = [
+        (60.0 + c * (100 + gap), 60.0 + r * 120.0, 100.0, 60.0) for r in range(3) for c in range(8)
+    ]
+    document, rects = _document(*boxes)
+    for column in range(8):
+        a, b = rects[column], rects[16 + column]
+        route = _between(document, a, b)
+        assert _length_of(route) <= 320.0, (gap, column, route)
+        assert _through(route, rects, a, b) == []
+
+
+@pytest.mark.parametrize(
+    ("boxes", "note"),
+    [
+        *[
+            (((0.0, 0.0), (140.0, 0.0), (280.0, 0.0)), (0.0, -gap - height, 380.0, height))
+            for gap, height in ((6.0, 24.0), (8.0, 30.0), (10.0, 40.0))
+        ],
+        (((0.0, 0.0), (0.0, 100.0), (0.0, 200.0)), (-90.0, 0.0, 82.0, 260.0)),
+    ],
+)
+def test_large_notes_stay_obstacles(boxes, note) -> None:
+    """接続先より大きい text（見出し・横の注記）は、接していても避ける。"""
+    document = Document()
+    a, _c, b = [_add(document, RectObject, (x, y, 100.0, 60.0)) for x, y in boxes]
+    _add(document, TextObject, note)
+    assert _inside(_between(document, a, b), note) == 0.0
+
+
+@pytest.mark.parametrize("target", ["nearest", "top", "left"])
+def test_paragraph_under_the_source_is_not_run_through(target: str) -> None:
+    note = (0.0, 64.0, 280.0, 90.0)
+    document = Document()
+    a = _add(document, RectObject, (0.0, 0.0, 100.0, 60.0))
+    b = _add(document, RectObject, (300.0, 200.0, 100.0, 60.0))
+    _add(document, TextObject, note)
+    source = "nearest" if target == "nearest" else "bottom"
+    assert _inside(_between(document, a, b, source, target), note) == 0.0
+
+
+def test_a_text_between_both_ends_stays_an_obstacle() -> None:
+    document = Document()
+    a = _add(document, RectObject, (0.0, 0.0, 100.0, 60.0))
+    text = _add(document, TextObject, (108.0, 0.0, 100.0, 60.0))
+    b = _add(document, RectObject, (216.0, 0.0, 100.0, 60.0))
+    assert _inside(_between(document, a, b), (text.x, text.y, text.width, text.height)) == 0.0
+
+
+def test_a_text_with_a_background_stays_an_obstacle() -> None:
+    document, conn = _captioned_document()
+    document.object_by_id(3).background = "#ffffff"
+    obstacles = avoid.collect_obstacles(document, conn)
+    assert len(obstacles) == 1 and len(obstacles.attached) == 1
+
+
+def test_a_line_does_not_run_along_inside_a_caption() -> None:
+    """両端の箱の真上にキャプションがあるとき、横の区間が文字の中を走らない。"""
+    document = Document()
+    a, _m, b = [_add(document, RectObject, (x, 200.0, 100.0, 60.0)) for x in (60.0, 240.0, 420.0)]
+    captions = [(x + 20.0, 174.0, 60.0, 26.0) for x in (60.0, 420.0)]
+    for caption in captions:
+        _add(document, TextObject, caption)
+    route = _between(document, a, b)
+    horizontal = [s for s in zip(route, route[1:], strict=False) if s[0][1] == s[1][1]]
+    for caption in captions:
+        assert _inside(route, caption, horizontal) == 0.0, route
+
+
+def test_return_line_of_a_captioned_row_uses_the_same_side() -> None:
+    """上下にキャプションがある行の戻り線は、キャプションの外を通る同じ側の組になる。"""
+    document = Document()
+    rects = [_add(document, RectObject, (50.0 + i * 240.0, 130.0, 150.0, 60.0)) for i in range(4)]
+    captions = [(r.x + 45.0, y, 60.0, 20.0) for r in rects for y in (r.y - 28.0, r.y + 68.0)]
+    for caption in captions:
+        _add(document, TextObject, caption)
+    names, route = _ends_in(document, rects[3], rects[0])
+    assert names in (("top", "top"), ("bottom", "bottom"))
+    assert len(route) == 4
+    assert _unit(route[0], route[1]) != (-1, 0)
+    assert _through(route, rects, rects[3], rects[0]) == []
+    horizontal = [s for s in zip(route, route[1:], strict=False) if s[0][1] == s[1][1]]
+    assert all(_inside(route, c, horizontal) == 0.0 for c in captions)
+
+
+def test_lines_do_not_ride_on_the_edges_of_other_boxes() -> None:
+    """辺の高さをそろえて並べた図で、線が無関係な箱の辺の真上を走らない。"""
+    boxes = [
+        (60.0, 60.0, 160.0, 80.0),
+        (60.0, 360.0, 160.0, 80.0),
+        (420.0, 100.0, 180.0, 80.0),
+        (760.0, 300.0, 180.0, 80.0),
+        (420.0, 340.0, 180.0, 80.0),
+    ]
+    document, rects = _document(*boxes)
+    a, b, c, d, e = rects
+    for source, target in ((b, c), (a, c), (b, e), (e, d), (d, a)):
+        route = _between(document, source, target)
+        for r in rects:
+            if r not in (source, target):
+                edge = bx.inflate((r.x, r.y, r.width, r.height), avoid.BODY_GRAZE - 0.1)
+                assert _inside(route, edge) == 0.0, (source.id, target.id, r.id, route)
+
+
+def test_reselect_limit_returns_the_best_tried_route(monkeypatch) -> None:
+    """選び直しの上限に達しても本体を通るときは、全障害物で採点して最良の経路を返す。"""
+    obstacles = [(40.0, y, 20.0 + 2 * 12.0, 50.0) for y in (500.0, 600.0, 700.0)]
+
+    def through(y: float):
+        return [(0.0, 0.0), (0.0, y), (100.0, y), (100.0, 0.0)]
+
+    two = [(0.0, 0.0), (60.0, 0.0), (60.0, 650.0), (100.0, 650.0), (100.0, 0.0)]
+    routes = iter([through(525.0), two, through(725.0)])
+    monkeypatch.setattr(avoid, "_best_route", lambda *a: (next(routes), (0, 0, 0.0, 2, 0, 0.0)))
+    end = avoid.RouteEnd(None, None)
+    route, score = avoid.directed_route((0.0, 0.0), (100.0, 0.0), obstacles, end, end)
+    assert route == through(525.0)
+    assert score[1] == 1

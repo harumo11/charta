@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -431,3 +432,18 @@ def test_reselected_ends_match_everywhere(api: Any, window: Any, qapp: Any, name
     qapp.processEvents()
     assert conn.target_id is None
     assert tuple(conn.target_point) == ends[1]
+
+
+def test_the_three_orthogonal_descriptions_are_the_same_text(api: Any) -> None:
+    """schema / methods / MCP ブリッジの docstring は同じ文面（片方だけ古くならないように）。"""
+    from app.agent import methods, schema
+
+    note = schema._ORTHOGONAL_ANCHOR_NOTE
+    assert note in methods.METHOD_SPECS["connect_objects"].notes[0]
+    bridge = (Path(__file__).resolve().parents[1] / "tools" / "charta_mcp.py").read_text("utf-8")
+    start = bridge.index("    orthogonal は辺のアンカー")
+    end = bridge.index("    `label` で線に付いて動くラベル", start)
+    joined = "".join(line.strip() for line in bridge[start:end].splitlines())
+    assert joined.rstrip("。") == note
+    assert "キャプション）は避けずにまっすぐ通る" in schema._KEY_NOTES["routing"]
+    assert schema._KEY_NOTES["routing"].count("キャプション）") == 1

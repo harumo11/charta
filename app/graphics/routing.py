@@ -22,6 +22,7 @@ from typing import Any
 
 from app.graphics import boxes as bx
 from app.graphics.avoid import (
+    BODY_GRAZE,
     DEFAULT_PADDING,
     ROUTE_STUB_MIN,
     RouteEnd,
@@ -29,6 +30,7 @@ from app.graphics.avoid import (
     build_orthogonal_route,
     collect_obstacles,
     directed_route,
+    plain_shape,
 )
 from app.graphics.boxes import EPS, Box, Point
 from app.graphics.boxes import box_center as _box_center
@@ -511,7 +513,7 @@ def _side_rank(
 def _choice_rank(score: RouteScore) -> tuple[Any, ...]:
     """経路の採点を、辺の組を比べる順
     (違反, 本体の交差, 本体の貫通長, 矢じりが収まらない終端, 折れ数, 総長) に並べ替える。"""
-    violations, count, depth, bends, cramped, _margin, length = score
+    violations, count, depth, bends, cramped, length = score
     return (violations, count, depth, cramped, bends, length)
 
 
@@ -790,7 +792,8 @@ def _reselect_pair(
     if source.direction is None or target.direction is None:
         return (source, target, None)
     # 障害物が無ければ、回転していない箱の既定の組はふさがれようがない。
-    if not obstacles and _axis_aligned(source) and _axis_aligned(target):
+    attached = getattr(obstacles, "attached", [])
+    if not obstacles and not attached and _axis_aligned(source) and _axis_aligned(target):
         return (source, target, None)
 
     def solve(
@@ -819,6 +822,7 @@ def _reselect_pair(
     #     （図の外周を回る 1400px の線）が勝ってしまう、(2) ふさがれたコネクタごとに
     #     経路を 4 回解くので全体の引き直しが 2.8 倍遅くなる、の 2 つが起きた。
     bodies = _bodies(obstacles, source.point, target.point)
+    captions = [bx.inflate(box, BODY_GRAZE - DEFAULT_PADDING) for box in attached]
     best: tuple[tuple[int, float], tuple[ConnectorEnd, ConnectorEnd]] | None = None
     seen = {(source.anchor, target.anchor)}
     for pair in _other_pairs(src_set, tgt_set):
@@ -827,7 +831,7 @@ def _reselect_pair(
             continue
         seen.add(names)
         plain = _plain_route(pair[0], pair[1], stub)
-        if plain is None or not _clear(plain, bodies):
+        if plain is None or not _clear(plain, bodies, captions):
             continue
         length = sum(
             abs(q[0] - p[0]) + abs(q[1] - p[1]) for p, q in zip(plain, plain[1:], strict=False)
@@ -836,7 +840,19 @@ def _reselect_pair(
         if best is None or key < best[0]:  # 同点は先の候補
             best = (key, pair)
     if best is None:
-        return (source, target, route)
+        # 素直な形がどれも当たる（キャプション付きの行など）: 同じ側の組は、stub の
+        # 高さより外を回れば通れることがあるので、障害物つきで解く。
+        found: tuple[float, tuple[ConnectorEnd, ConnectorEnd], list[Point]] | None = None
+        for pair in _other_pairs(src_set, tgt_set):
+            if pair[0].direction != pair[1].direction:
+                continue  # 同じ側の組だけ（最大 2 組）
+            pair_route, pair_score = solve(pair, obstacles)
+            if pair_score[1] == 0 and pair_score[3] == 2:
+                if found is None or pair_score[5] < found[0]:  # 同点は先の候補
+                    found = (pair_score[5], pair, pair_route)
+        if found is None:
+            return (source, target, route)
+        return (*found[1], found[2])
     other_route, other_score = solve(best[1], obstacles)
     if other_score[1] > 0 or _choice_rank(other_score) >= _choice_rank(score):
         return (source, target, route)
@@ -844,7 +860,7 @@ def _reselect_pair(
 
 
 def _bodies(obstacles: list[Box], p1: Point, p2: Point) -> list[Box]:
-    """余白を引いた障害物の本体（端点を含むもの＝枠は除く。経路の採点と同じ扱い）。"""
+    """経路の採点と同じ太らせ方の障害物の本体（端点を含むもの＝枠は除く）。"""
     bodies: list[Box] = []
     for box in obstacles:
         body = bx.inflate(box, -DEFAULT_PADDING)
@@ -852,65 +868,37 @@ def _bodies(obstacles: list[Box], p1: Point, p2: Point) -> list[Box]:
             continue
         if bx.point_in_box(p1, body) or bx.point_in_box(p2, body):
             continue
-        bodies.append(body)
+        bodies.append(bx.inflate(body, BODY_GRAZE))
     return bodies
 
 
-def _clear(points: list[Point], bodies: list[Box]) -> bool:
-    """軸平行の経路 `points` が、どの本体の内側も通らないか。"""
+def _clear(points: list[Point], bodies: list[Box], captions: list[Box]) -> bool:
+    """軸平行の経路 `points` が、どの本体の内側も通らないか。
+
+    `captions`（接した text の本体）は、最初と最後の区間を除いて調べる。
+    """
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
     left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
-    for body in bodies:
+    for i, body in enumerate([*bodies, *captions]):
         if body[0] >= right or body[0] + body[2] <= left:
             continue
         if body[1] >= bottom or body[1] + body[3] <= top:
             continue
-        for p, q in zip(points, points[1:], strict=False):
+        inner = points[1:-1] if i >= len(bodies) else points
+        for p, q in zip(inner, inner[1:], strict=False):
             if bx.segment_intersects_box(p, q, body):
                 return False
     return True
 
 
 def _plain_route(source: ConnectorEnd, target: ConnectorEnd, stub: float) -> list[Point] | None:
-    """この組の「障害物なしの素直な形」。回転していない箱の辺どうしで、形が作れるときだけ返す。
-
-    - 直角の組: 1 回折れる L 字（両端の区間が stub 以上）。
-    - 同じ側の組: 両方の辺から stub だけ外へ出た高さでつなぐコの字。
-    - 向かい合う組: 1 本の直線、または中点で折れる形。
-    """
+    """この組の「障害物なしの素直な形」（`plain_shape`）。回転していない箱の辺どうしだけ。"""
     if not (_axis_aligned(source) and _axis_aligned(target)):
         return None
     d1, d2 = source.direction, target.direction
     assert d1 is not None and d2 is not None
-    (x1, y1), (x2, y2) = source.point, target.point
-    dot = d1[0] * d2[0] + d1[1] * d2[1]
-    horizontal = d1[0] != 0.0
-    if dot == 0.0:
-        corner = (x2, y1) if horizontal else (x1, y2)
-        first = (corner[0] - x1) * d1[0] + (corner[1] - y1) * d1[1]
-        last = (corner[0] - x2) * d2[0] + (corner[1] - y2) * d2[1]
-        if first < stub or last < stub:
-            return None
-        return [source.point, corner, target.point]
-    if dot > 0.0:
-        if horizontal:
-            x = (max(x1, x2) + stub) if d1[0] > 0.0 else (min(x1, x2) - stub)
-            return [source.point, (x, y1), (x, y2), target.point]
-        y = (max(y1, y2) + stub) if d1[1] > 0.0 else (min(y1, y2) - stub)
-        return [source.point, (x1, y), (x2, y), target.point]
-    ahead = (x2 - x1) * d1[0] + (y2 - y1) * d1[1]
-    if ahead <= 0.0:
-        return None
-    if horizontal:
-        if abs(y1 - y2) < EPS:
-            return [source.point, target.point]
-        mid = (x1 + x2) / 2.0
-        return [source.point, (mid, y1), (mid, y2), target.point]
-    if abs(x1 - x2) < EPS:
-        return [source.point, target.point]
-    mid = (y1 + y2) / 2.0
-    return [source.point, (x1, mid), (x2, mid), target.point]
+    return plain_shape(source.point, d1, target.point, d2, stub)
 
 
 def _connector_stub(conn: Any) -> float:

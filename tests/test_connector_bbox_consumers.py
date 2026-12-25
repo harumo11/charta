@@ -223,3 +223,93 @@ def test_attached_suggestions_converge_beside_an_obstacle(api: Any) -> None:
                 assert _findings(api, conn.id) == [], y
         api.delete_objects(ids=[conn.id])
     assert attached > 0
+
+
+# --------------------------------------------------------------------------
+# 1 回の呼び出しでは、コネクタ 1 本の経路を 1 回だけ解く
+# --------------------------------------------------------------------------
+
+
+def _fan(api: Any) -> list[Any]:
+    """接続先を持つラベル付きコネクタが、nearest と辺指定の両方を含む図。"""
+    a = _rect(api, 100.0, 100.0, 120.0, 60.0)
+    b = _rect(api, 500.0, 300.0, 120.0, 60.0)
+    c = _rect(api, 100.0, 500.0, 120.0, 60.0)
+    _rect(api, 300.0, 190.0, 80.0, 60.0)
+    api.connect_objects(
+        items=[
+            {"source_id": a, "target_id": b, "label": "yes"},
+            {"source_id": c, "target_id": b, "label": "no"},
+            {"source_id": a, "target_id": c, "source_anchor": "left", "target_anchor": "left"},
+        ]
+    )
+    return [o for o in api._document.objects if o.type == "connector"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda api: api.get_scene(),
+        lambda api: api.get_scene(detail="full", intersecting=[0.0, 0.0, 900.0, 700.0]),
+        lambda api: api.critique(),
+    ],
+    ids=["summary", "full_intersecting", "critique"],
+)
+def test_each_route_is_solved_once_per_call(
+    api: Any, monkeypatch: pytest.MonkeyPatch, call: Any
+) -> None:
+    from app.graphics import routing
+
+    connectors = _fan(api)
+    diagnose.invalidate_cache()
+    solved: list[int] = []
+
+    def wrap(original: Any) -> Any:
+        def counting(conn: Any, *args: Any, **kwargs: Any) -> Any:
+            solved.append(conn.id)
+            return original(conn, *args, **kwargs)
+
+        return counting
+
+    # モデルからの解決はこの 2 つを通る（画面側の item が持つ参照は数えない）。
+    for name in ("connector_route", "connector_ends"):
+        monkeypatch.setattr(routing, name, wrap(getattr(routing, name)))
+    assert call(api)["ok"] is True
+    assert sorted(solved) == sorted(c.id for c in connectors)
+
+
+def test_shared_route_gives_the_same_geometry_as_the_model(api: Any) -> None:
+    """持ち回る経路から作る矩形・端点・ラベルの箱は、個別に解いた値と同じ。"""
+    from app.export.line_label import (
+        RouteMemo,
+        memo_bounding_box,
+        memo_connector_endpoints,
+        memo_route_bounding_box,
+    )
+    from app.graphics.routing import resolved_bounding_box
+
+    document = api._document
+    routes: RouteMemo = {}
+    fan = _fan(api)
+    a, b = fan[0].source_id, fan[0].target_id
+    turned = _rect(api, 650.0, 100.0, 100.0, 50.0, rotation=30.0)
+    line = api.create_objects(items=[{"type": "line", "p1": [300.0, 600.0], "p2": [700.0, 620.0]}])
+    api.connect_objects(
+        items=[
+            {"source_id": a, "target_id": b, "routing": "straight"},
+            {"source_id": turned, "target_point": [800.0, 500.0]},
+            {"source_id": a, "target_id": line["created"][0]["id"]},
+            {"source_point": [50.0, 650.0], "target_id": turned, "target_anchor": "left"},
+        ]
+    )
+    connectors = [o for o in document.objects if o.type == "connector"]
+    assert len(connectors) == len(fan) + 4
+    for conn in connectors:
+        assert memo_bounding_box(document, conn, routes) == resolved_bounding_box(document, conn)
+        assert memo_connector_endpoints(document, conn, routes) == connector_endpoints_from_model(
+            document, conn
+        )
+        assert memo_route_bounding_box(document, conn, routes) == connector_route_bounding_box(
+            document, conn
+        )
+        assert model_label_box(document, conn, routes) == model_label_box(document, conn)

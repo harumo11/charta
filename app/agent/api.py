@@ -48,14 +48,21 @@ from app.commands.commands import (
     SetPropertyCommand,
     SetStylesCommand,
 )
-from app.export.line_label import has_label, model_label_box, visual_bounding_box
+from app.export.line_label import (
+    RouteMemo,
+    has_label,
+    memo_bounding_box,
+    memo_connector_endpoints,
+    memo_route_bounding_box,
+    model_label_box,
+    visual_bounding_box,
+)
 from app.export.pdf_exporter import export_pdf
 from app.export.png_exporter import export_png
 from app.export.svg_exporter import document_to_svg, export_svg
 from app.graphics import diagnostics
 from app.graphics.routing import (
     connector_endpoints_from_model,
-    connector_route_bounding_box,
     line_endpoints_from_model,
     resolved_bounding_box,
 )
@@ -421,10 +428,10 @@ class AgentAPI:
             result["methods"] = agent_methods.describe_methods(method_signatures())["methods"]
         return {"ok": True, **result}
 
-    def _object_summary(self, obj: BaseObject, detail: str) -> dict[str, Any]:
+    def _object_summary(self, obj: BaseObject, detail: str, routes: RouteMemo) -> dict[str, Any]:
         document = self._document
         # コネクタは source_point/target_point が遅れうるのでアンカーから解き直す。
-        box = resolved_bounding_box(document, obj)
+        box = memo_bounding_box(document, obj, routes)
         entry: dict[str, Any] = {
             "id": obj.id,
             "type": obj.type,
@@ -457,7 +464,7 @@ class AgentAPI:
             elif obj.GEOMETRY == "connector" and (
                 obj.source_id is not None or obj.target_id is not None
             ):
-                sp, tp = connector_endpoints_from_model(document, obj)
+                sp, tp = memo_connector_endpoints(document, obj, routes)
                 full["source_point"] = list(sp)
                 full["target_point"] = list(tp)
             entry["properties"] = full
@@ -503,6 +510,8 @@ class AgentAPI:
 
         document = self._document
         objects = list(document.objects)
+        # この呼び出しの中だけで使う。コネクタ 1 本の経路は 1 回だけ解く。
+        routes: RouteMemo = {}
         if ids is not None:
             wanted = set(ids)
             objects = [o for o in objects if o.id in wanted]
@@ -521,21 +530,26 @@ class AgentAPI:
                     # コネクタは端点の矩形の外へ回り込むので、経路全体で判定する。
                     QRectF(
                         *(
-                            connector_route_bounding_box(document, o)
+                            memo_route_bounding_box(document, o, routes)
                             if o.GEOMETRY == "connector"
                             else resolved_bounding_box(document, o)
                         )
                     )
                 )
-                or ((box := model_label_box(document, o)) and region.intersects(QRectF(*box)))
+                or (
+                    (box := model_label_box(document, o, routes))
+                    and region.intersects(QRectF(*box))
+                )
             ]
 
-        entries = [self._object_summary(o, detail) for o in objects]
+        # 診断を先に走らせる（解いた経路を下の一覧がそのまま使う）。
+        warnings = diagnose.collect(document, routes=routes)
+        entries = [self._object_summary(o, detail, routes) for o in objects]
         payload: dict[str, Any] = {
             "artboard": schema.artboard_info(document),
             "selection": [o.id for o in self._scene.selected_objects()],
             "objects": entries,
-            "warnings": render.offscreen_warnings(document),
+            "warnings": warnings,
         }
         if format == "outline":
             payload["outline"] = _format_outline(document, entries)

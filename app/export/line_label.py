@@ -17,6 +17,7 @@ from PySide6.QtGui import QFont
 from app.export.text_outline import normalize_text
 from app.graphics.polyline import Point, label_anchor
 from app.graphics.routing import (
+    connector_endpoints_from_model,
     connector_route_bounding_box,
     line_endpoints_from_model,
     model_connector_route,
@@ -55,19 +56,64 @@ def label_font(obj: Any) -> QFont:
     )
 
 
-def label_path(document: Any, obj: Any) -> list[Point]:
+#: 1 回の呼び出し（get_scene / critique など）の中だけで使う「コネクタ id -> 解いた経路」。
+#: モデルが変わると古くなるので、呼び出しをまたいで持ち回らない。
+RouteMemo = dict[int, list[Point]]
+
+
+def memo_route(document: Any, conn: Any, routes: RouteMemo | None) -> list[Point]:
+    """`model_connector_route` の結果。`routes` を渡すと 1 本につき 1 回だけ解く。"""
+    if routes is None:
+        return model_connector_route(document, conn)
+    points = routes.get(conn.id)
+    if points is None:
+        points = routes[conn.id] = model_connector_route(document, conn)
+    return points
+
+
+def memo_connector_endpoints(
+    document: Any, conn: Any, routes: RouteMemo | None
+) -> tuple[Point, Point]:
+    """コネクタの実効端点（経路の両端）。"""
+    if routes is None:
+        return connector_endpoints_from_model(document, conn)
+    points = memo_route(document, conn, routes)
+    return (points[0], points[-1])
+
+
+def memo_bounding_box(document: Any, obj: Any, routes: RouteMemo | None) -> Box:
+    """`resolved_bounding_box` と同じ値（コネクタは `routes` の経路の両端から作る）。"""
+    if routes is None or getattr(obj, "GEOMETRY", "box") != "connector":
+        return resolved_bounding_box(document, obj)
+    return _points_box(memo_connector_endpoints(document, obj, routes))
+
+
+def memo_route_bounding_box(document: Any, conn: Any, routes: RouteMemo | None) -> Box:
+    """`connector_route_bounding_box` と同じ値（経路の全点の外接矩形）。"""
+    if routes is None:
+        return connector_route_bounding_box(document, conn)
+    return _points_box(memo_route(document, conn, routes))
+
+
+def _points_box(points: Sequence[Point]) -> Box:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def label_path(document: Any, obj: Any, routes: RouteMemo | None = None) -> list[Point]:
     """line / arrow / connector の、モデルから解いたラベル用の経路（短縮・角丸の前）。"""
     if obj.type == "connector":
-        return model_connector_route(document, obj)
+        return memo_route(document, obj, routes)
     p1, p2 = line_endpoints_from_model(document, obj)
     return [p1, p2]
 
 
-def model_label_box(document: Any, obj: Any) -> Box | None:
+def model_label_box(document: Any, obj: Any, routes: RouteMemo | None = None) -> Box | None:
     """モデルから求めたラベルの箱 `(x, y, w, h)`。ラベルが無ければ None。"""
     if not has_label(obj):
         return None
-    tobj = label_text_object(obj, label_path(document, obj))
+    tobj = label_text_object(obj, label_path(document, obj, routes))
     return None if tobj is None else (tobj.x, tobj.y, tobj.width, tobj.height)
 
 
@@ -78,11 +124,12 @@ def visual_bounding_box(document: Any, obj: Any) -> Box:
     （回り込む経路は端点の矩形の外へ出る）。切り出し・ハイライトなど「写っているものを漏らさない」用途向け。整列・配置には
     幾何だけの `resolved_bounding_box` を使うこと。
     """
+    routes: RouteMemo = {}
     if getattr(obj, "GEOMETRY", "box") == "connector":
-        x, y, w, h = connector_route_bounding_box(document, obj)
+        x, y, w, h = memo_route_bounding_box(document, obj, routes)
     else:
         x, y, w, h = resolved_bounding_box(document, obj)
-    label = model_label_box(document, obj)
+    label = model_label_box(document, obj, routes)
     if label is None:
         return (x, y, w, h)
     lx, ly, lw, lh = label

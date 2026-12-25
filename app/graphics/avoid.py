@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,14 +48,16 @@ MAX_DIRECTED_COORDS = 24
 MAX_GAP_COORDS = 24
 #: 短い終端 1 つにつき総長へ足す長さ(px)。
 SHORT_END_PENALTY = 2.0 * ROUTE_STUB_MIN
+#: 本体の判定を太らせる幅(px)。辺の真上・この幅の内側を通る線は「本体を通る」と数える。
+BODY_GRAZE = 2.0
 #: 選んだ経路が採点外の障害物を通るときに、対象へ加えて選び直す回数の上限。
 MAX_RESELECT = 2
 #: 近道で一度にまとめて採点する候補の数。
 _CHUNK = 32
 
 #: `directed_route` の採点: (向きの違反数, 本体の交差数, 本体の貫通長, 折れ数,
-#: 矢じりが収まらない終端の数, 余白の貫通長, 総長 + 短い終端の加点)。小さいほど良い。
-RouteScore = tuple[int, int, float, int, int, float, float]
+#: 矢じりが収まらない終端の数, 総長 + 短い終端の加点 + 余白の貫通長)。小さいほど良い。
+RouteScore = tuple[int, int, float, int, int, float]
 
 
 @dataclass(frozen=True)
@@ -68,13 +71,25 @@ class RouteEnd:
     outline: tuple[Point, ...] | None = None
 
 
+class Obstacles(list[Box]):
+    """障害物（余白つきの箱）の並びと、接続先に接した text（`attached`）。
+
+    `attached`（余白つきの箱）は並び本体に入らない。向きのある経路だけが、最初と
+    最後の区間を除いて本体として数える（`directed_route`）。
+    """
+
+    def __init__(self, boxes: Iterable[Box] = (), attached: Iterable[Box] = ()) -> None:
+        super().__init__(boxes)
+        self.attached: list[Box] = list(attached)
+
+
 def collect_obstacles(
     document: Any,
     conn: Any,
     *,
     live_boxes: dict[int, tuple[Box, float]] | None = None,
     padding: float = DEFAULT_PADDING,
-) -> list[Box]:
+) -> Obstacles:
     """`conn` が避けるべきパディング済み軸並行 box を document 順で返す。
 
     除外するもの（それぞれ理由がある）:
@@ -84,11 +99,13 @@ def collect_obstacles(
     - 箱型でない型（line / arrow / 他のコネクタ）
       — 斜めの線の外接矩形は広大で、2px の線が画面の 1/4 を塞いでしまう。
     - 不可視・面積 0。
-    - **接続先の箱に接している text**（箱から `padding` 以内。箱に重ねたラベルと、
-      すぐ上・下のキャプション）— その箱の一部として扱う。障害物に残すと、辺の中点の
-      真ん前をふさぐので、線が箱の縁とキャプションの 2〜3px のすき間を這い、矢じりが
-      収まらなくなる（よけるより、まっすぐ引いてキャプションを動かすほうが図として
-      まとも）。ほかの箱のキャプションは障害物のまま。
+
+    **接した text**（箱に重ねたラベルと、すぐ上・下のキャプション）は並びに入れず、
+    戻り値の `attached` に入れる。条件は、背景が無く、余白つきの箱がちょうど片方の
+    接続先の箱（箱型）に重なり、幅と高さがそれぞれその箱の幅・高さ + `2 * padding`
+    以下。辺の中点の真ん前をよけると線が縁を這って矢じりが収まらないので、出る・入る
+    区間だけは横切ってよい。見出し・背景つき・2 つの接続先に挟まれた text は普通の
+    障害物。
 
     `live_boxes` は「id -> (box, rotation)」。キャンバス側はドラッグ中の
     ライブ位置を渡し、エクスポータは渡さない（モデル値が使われる）。
@@ -107,7 +124,7 @@ def collect_obstacles(
     skip = {conn.id, conn.source_id, conn.target_id}
     # 接続先の箱（箱型のものだけ）。接している text を障害物から外すのに使う。
     own: list[Box] = []
-    for end_id in (conn.source_id, conn.target_id):
+    for end_id in dict.fromkeys((conn.source_id, conn.target_id)):
         end_obj = document.object_by_id(end_id) if end_id is not None else None
         if end_obj is None or geometry_kind(end_obj.type) != "box":
             continue
@@ -115,7 +132,7 @@ def collect_obstacles(
         if end_box is not None:
             own.append(end_box)
 
-    obstacles: list[Box] = []
+    obstacles = Obstacles()
     for obj in document.objects:
         if obj.id in skip or not obj.visible:
             continue
@@ -125,8 +142,13 @@ def collect_obstacles(
         if box is None:
             continue
         padded = bx.inflate(box, padding)
-        if obj.type == "text" and any(bx.boxes_overlap(padded, end_box) for end_box in own):
-            continue
+        if obj.type == "text" and obj.background is None:
+            touching = [end_box for end_box in own if bx.boxes_overlap(padded, end_box)]
+            if len(touching) == 1 and all(
+                box[k] <= touching[0][k] + 2.0 * padding + bx.EPS for k in (2, 3)
+            ):
+                obstacles.attached.append(padded)
+                continue
         obstacles.append(padded)
     return obstacles
 
@@ -418,16 +440,45 @@ def _polygon_depths(p: np.ndarray, q: np.ndarray, edges: np.ndarray) -> np.ndarr
     return np.where(~outside & (depth > bx.EPS), depth, 0.0)
 
 
+def _attached_bodies(obstacles: list[Box], own: list[Box], padding: float) -> list[Box]:
+    """接した text の本体（本体と同じ太らせ方）。自分の箱に完全に含まれるものは除く。"""
+    bodies: list[Box] = []
+    for box in getattr(obstacles, "attached", []):
+        body = _shrunk(box, padding - BODY_GRAZE)
+        if not any(
+            body[0] >= o[0] - bx.EPS
+            and body[1] >= o[1] - bx.EPS
+            and body[0] + body[2] <= o[0] + o[2] + bx.EPS
+            and body[1] + body[3] <= o[1] + o[3] + bx.EPS
+            for o in own
+        ):
+            bodies.append(body)
+    return bodies
+
+
 def _path_hits(
-    paths: list[list[Point]], bodies: np.ndarray, padded: np.ndarray, polygons: list[np.ndarray]
+    paths: list[list[Point]],
+    bodies: np.ndarray,
+    padded: np.ndarray,
+    polygons: list[np.ndarray],
+    attached: np.ndarray,
 ) -> list[tuple[int, float, float]]:
-    """経路ごとの (本体の交差数, 本体の貫通長, 余白の貫通長)。"""
+    """経路ごとの (本体の交差数, 本体の貫通長, 余白の貫通長)。
+
+    `attached`（接した text の本体）は、各経路の最初と最後の区間では数えない。
+    """
     p = np.array([point for path in paths for point in path[:-1]], dtype=float)
     q = np.array([point for path in paths for point in path[1:]], dtype=float)
     firsts = np.cumsum([0] + [len(path) - 1 for path in paths[:-1]])
     depths = _box_depths(p, q, bodies)
     count = (depths > 0.0).sum(axis=1)
     total = depths.sum(axis=1)
+    if len(attached):
+        crossing = _box_depths(p, q, attached)
+        crossing[firsts] = 0.0
+        crossing[np.append(firsts[1:], len(p)) - 1] = 0.0
+        count = count + (crossing > 0.0).sum(axis=1)
+        total = total + crossing.sum(axis=1)
     for edges in polygons:
         own = _polygon_depths(p, q, edges)
         count = count + (own > 0.0)
@@ -471,10 +522,11 @@ def _directed_coords(
     gaps: set[tuple[float, float]],
     axis: int,
     padding: float,
+    attached: list[Box],
 ) -> list[float]:
     """向きのある経路の折れ点の候補座標。
 
-    端点と中点・自分の箱の外側の線は常に残し、障害物の外側の線と狭いすき間の
+    端点と中点・自分の箱と接した text の外側の線は常に残し、障害物の外側の線と狭いすき間の
     中央線は、それぞれ中点に近い順に上限で打ち切る。中央線を入れるすき間の中に
     落ちる外側の線は使わない（片側の図形へ寄った線は、余白の貫通長では中央の線より
     良く採点されてしまうため）。
@@ -504,7 +556,7 @@ def _directed_coords(
         outer.add(box[axis] + box[axis + 2] + clear)
     near = sorted(filter(usable, outer), key=nearness)[:MAX_DIRECTED_COORDS]
     coords = {a, b, mid, *near, *kept}
-    for box in own:
+    for box in [*own, *attached]:  # 自分の箱と接した text の外側は打ち切らない
         coords.update(filter(usable, (box[axis] - clear, box[axis] + box[axis + 2] + clear)))
     return sorted(coords, key=nearness)
 
@@ -516,14 +568,15 @@ def _shapes(
     own: list[Box],
     gaps: tuple[set[tuple[float, float]], set[tuple[float, float]]],
     padding: float,
+    attached: list[Box],
 ) -> list[list[Point]]:
     """a→b の候補（素の肘 2 → L 字 2 → HVH → VHV）。"""
     ax, ay = a
     bx_, by = b
     shapes: list[list[Point]] = [*_plain_elbows(a, b), [a, (bx_, ay), b], [a, (ax, by), b]]
-    for x in _directed_coords((ax, bx_), bodies, own, gaps[0], 0, padding):
+    for x in _directed_coords((ax, bx_), bodies, own, gaps[0], 0, padding, attached):
         shapes.append([a, (x, ay), (x, by), b])
-    for y in _directed_coords((ay, by), bodies, own, gaps[1], 1, padding):
+    for y in _directed_coords((ay, by), bodies, own, gaps[1], 1, padding, attached):
         shapes.append([a, (ax, y), (bx_, y), b])
     return shapes
 
@@ -553,6 +606,110 @@ def _corner_shapes(
     return shapes
 
 
+def plain_shape(p1: Point, d1: Point, p2: Point, d2: Point, stub: float) -> list[Point] | None:
+    """向きのある 2 端を結ぶ「障害物なしの素直な形」。作れなければ None。
+
+    - 直角の組: 1 回折れる L 字（両端の区間が stub 以上）。
+    - 同じ側の組: 両方の辺から stub だけ外へ出た高さでつなぐコの字。
+    - 向かい合う組: 1 本の直線、または中点で折れる形。
+    """
+    (x1, y1), (x2, y2) = p1, p2
+    dot = d1[0] * d2[0] + d1[1] * d2[1]
+    horizontal = d1[0] != 0.0
+    if dot == 0.0:
+        corner = (x2, y1) if horizontal else (x1, y2)
+        first = (corner[0] - x1) * d1[0] + (corner[1] - y1) * d1[1]
+        last = (corner[0] - x2) * d2[0] + (corner[1] - y2) * d2[1]
+        if first < stub or last < stub:
+            return None
+        return [p1, corner, p2]
+    if dot > 0.0:
+        if horizontal:
+            x = (max(x1, x2) + stub) if d1[0] > 0.0 else (min(x1, x2) - stub)
+            return [p1, (x, y1), (x, y2), p2]
+        y = (max(y1, y2) + stub) if d1[1] > 0.0 else (min(y1, y2) - stub)
+        return [p1, (x1, y), (x2, y), p2]
+    if (x2 - x1) * d1[0] + (y2 - y1) * d1[1] <= 0.0:
+        return None
+    if horizontal:
+        if abs(y1 - y2) < bx.EPS:
+            return [p1, p2]
+        mid = (x1 + x2) / 2.0
+        return [p1, (mid, y1), (mid, y2), p2]
+    if abs(x1 - x2) < bx.EPS:
+        return [p1, p2]
+    mid = (y1 + y2) / 2.0
+    return [p1, (x1, mid), (x2, mid), p2]
+
+
+def _unrotated(end: RouteEnd) -> bool:
+    """自分の形を持ち、それが回転していない（`outline` が無いか AABB の 4 隅）か。"""
+    if end.box is None:
+        return False
+    if end.outline is None:
+        return True
+    corners = bx.corners(end.box)
+    return all(
+        any(abs(px - cx) < 1e-9 and abs(py - cy) < 1e-9 for cx, cy in corners)
+        for px, py in end.outline
+    )
+
+
+def _plain_shortcut(
+    p1: Point,
+    p2: Point,
+    start: RouteEnd,
+    end: RouteEnd,
+    padded: list[Box],
+    attached: list[Box],
+    stub: float,
+    heads: tuple[float, float],
+    padding: float,
+) -> tuple[list[Point], RouteScore] | None:
+    """素直な形が何にも当たらないときの経路と採点。候補を列挙しても同じになる場合だけ返す。
+
+    どの図形（余白つき）にも当たらず stub も縮まないので、素直な形の採点は下限
+    (違反 0, 交差 0, 必要な折れ数, 収まらない終端 0, 最短の総長) になる。
+    """
+    d1, d2 = start.direction, end.direction
+    if d1 is None or d2 is None or not (_unrotated(start) and _unrotated(end)):
+        return None
+    # コの字は、stub が長いと内側を通る線（短い終端の加点より節約が大きい）が勝ちうる。
+    # 両端の矢じりがその線を「収まらない終端」にする場合だけは素直な形でよい。
+    spare = stub - SHORT_END_PENALTY / 2.0
+    if d1 == d2 and spare > 0.0 and min(heads) <= spare:
+        return None
+    shape = plain_shape(p1, d1, p2, d2, stub)
+    if shape is None:
+        return None
+    path = _tidy(shape)
+    first = abs(path[1][0] - path[0][0]) + abs(path[1][1] - path[0][1])
+    last = abs(path[-2][0] - path[-1][0]) + abs(path[-2][1] - path[-1][1])
+    if min(first, last) < stub - bx.EPS or _violations(path, d1, d2):
+        return None
+    points = np.array(path, dtype=float)
+    p, q = points[:-1], points[1:]
+    assert start.box is not None and end.box is not None
+    own = [bx.normalized(start.box), bx.normalized(end.box)]
+    around = _bounds(padded)
+    if _box_depths(p, q, around).any() or _box_depths(p, q, _bounds(own)).any():
+        return None
+    if attached and _box_depths(p[1:-1], q[1:-1], _bounds(attached)).any():
+        return None
+    # stub が縮まない: 各端から 2 * stub の線分が、どの本体・相手の箱にも当たらない。
+    real = around + np.array([padding, padding, -padding, -padding])
+    origins = np.array([p1, p2], dtype=float)
+    tips = origins + 2.0 * stub * np.array([d1, d2], dtype=float)
+    if _box_depths(origins, tips, real).any():
+        return None
+    if (
+        _box_depths(origins[:1], tips[:1], _bounds(own[1:])).any()
+        or _box_depths(origins[1:], tips[1:], _bounds(own[:1])).any()
+    ):
+        return None
+    return path, (0, 0, 0.0, len(path) - 2, 0, round(_length(path), 3))
+
+
 def directed_route(
     p1: Point,
     p2: Point,
@@ -568,7 +725,8 @@ def directed_route(
     """端の向きを守る直角折れ線と、その採点を返す（例外を投げない）。
 
     `obstacles` は `padding` だけ膨らませた箱（`collect_obstacles` の戻り値）。
-    縮めた「本体」を貫かないことを優先し、余白は通る長さを少なくするだけにする。
+    縮めた「本体」（余白を `padding - BODY_GRAZE` だけ引いた箱）を貫かないことを優先し、
+    余白を通る長さは総長への加点にする。
     `heads` は始端・終端の矢じりの長さ（矢じりが無ければ 0）。
     `shortcut=False` は全候補を省略せず採点する（近道の検証用）。
     """
@@ -580,7 +738,14 @@ def directed_route(
         if polygon is not None
     ]
     padded = [bx.normalized(box) for box in obstacles]
+    attached = _attached_bodies(obstacles, own, padding)
+    if shortcut:
+        quick = _plain_shortcut(p1, p2, start, end, padded, attached, stub, heads, padding)
+        if quick is not None:
+            return quick
     bodies = [_shrunk(box, padding) for box in padded]
+    # 当たり判定だけは本体を太らせる（候補の線・stub・対象の選び方は実際の本体で決める）。
+    thick = [_shrunk(box, padding - BODY_GRAZE) for box in padded]
     survivors = _surviving(p1, p2, bodies, own)
 
     # 図形や相手の箱が近いときは、そこまでの半分に stub を縮める。
@@ -618,6 +783,7 @@ def directed_route(
 
     needs = (need1, need2)
     head_needs = (min(heads[0], need1), min(heads[1], need2))
+    tried: list[list[Point]] = []
     for attempt in range(MAX_RESELECT + 1):
         route, score = _best_route(
             (p1, p2, s, e),
@@ -625,25 +791,69 @@ def directed_route(
             needs,
             head_needs,
             [bodies[i] for i in relevant],
+            [thick[i] for i in relevant],
             [padded[i] for i in relevant],
             own,
             polygons,
+            attached,
             padding,
             shortcut,
         )
-        if attempt == MAX_RESELECT:
-            break
+        tried.append(route)
         chosen = set(relevant)
         unseen = [i for i in survivors if i not in chosen]
         if not unseen:
             break
         points = np.array(route, dtype=float)
-        depths = _box_depths(points[:-1], points[1:], _bounds([bodies[i] for i in unseen]))
+        depths = _box_depths(points[:-1], points[1:], _bounds([thick[i] for i in unseen]))
         missed = [i for i, hit in zip(unseen, depths.any(axis=0), strict=True) if hit]
         if not missed:
             break
-        relevant = relevant + missed
+        if attempt < MAX_RESELECT:
+            relevant = relevant + missed
+            continue
+        # 上限に達しても本体を通る: それまでの経路を全障害物で採点し直して最良を返す。
+        free = [_free_score(path, (d1, d2), needs, head_needs) for path in tried]
+        hits = _path_hits(
+            tried,
+            _bounds([thick[i] for i in survivors if thick[i][2] > 0.0 and thick[i][3] > 0.0]),
+            _bounds([padded[i] for i in survivors]),
+            polygons,
+            _bounds(attached),
+        )
+        scores = [_with_hits(f, *hit) for f, hit in zip(free, hits, strict=True)]
+        best = min(range(len(tried)), key=lambda i: scores[i])  # 同点は先の試行
+        return tried[best], scores[best]
     return route, score
+
+
+def _free_score(
+    path: list[Point],
+    directions: tuple[Point | None, Point | None],
+    needs: tuple[float, float],
+    head_needs: tuple[float, float],
+) -> RouteScore:
+    """障害物を見ずに決まる分の採点（どの図形にも当たらないときの値）。"""
+    d1, d2 = directions
+    first = abs(path[1][0] - path[0][0]) + abs(path[1][1] - path[0][1])
+    last = abs(path[-2][0] - path[-1][0]) + abs(path[-2][1] - path[-1][1])
+    cramped = (first < head_needs[0] - bx.EPS) + (last < head_needs[1] - bx.EPS)
+    short = (d1 is not None and first < needs[0] - bx.EPS) + (
+        d2 is not None and last < needs[1] - bx.EPS
+    )
+    return (
+        _violations(path, d1, d2),
+        0,
+        0.0,
+        len(path) - 2,
+        cramped,
+        round(_length(path) + SHORT_END_PENALTY * short, 3),
+    )
+
+
+def _with_hits(free: RouteScore, count: int, depth: float, margin: float) -> RouteScore:
+    """本体の交差と貫通、余白の貫通長（総長への加点）を足した採点。"""
+    return (free[0], count, depth, free[3], free[4], round(free[5] + margin, 3))
 
 
 def _best_route(
@@ -652,9 +862,11 @@ def _best_route(
     needs: tuple[float, float],
     head_needs: tuple[float, float],
     bodies: list[Box],
+    thick: list[Box],
     padded: list[Box],
     own: list[Box],
     polygons: list[np.ndarray],
+    attached: list[Box],
     padding: float,
     shortcut: bool,
 ) -> tuple[list[Point], RouteScore]:
@@ -664,8 +876,10 @@ def _best_route(
     solid = [box for box in bodies if box[2] > 0.0 and box[3] > 0.0]
     limit = 2.0 * (padding + 1.0)
     gaps = (_narrow_gaps(solid, own, 0, limit), _narrow_gaps(solid, own, 1, limit))
-    candidates = _shapes(p1, p2, bodies, own, gaps, padding)
-    candidates += [[p1, *shape, p2] for shape in _shapes(s, e, bodies, own, gaps, padding)]
+    candidates = _shapes(p1, p2, bodies, own, gaps, padding, attached)
+    candidates += [
+        [p1, *shape, p2] for shape in _shapes(s, e, bodies, own, gaps, padding, attached)
+    ]
     candidates += [[p1, *shape, p2] for shape in _corner_shapes(s, e, solid, own, padding)]
 
     # 障害物を見ずに決まる項目。(下限の採点, 列挙順, 経路)
@@ -677,25 +891,11 @@ def _best_route(
         if key in seen:
             continue
         seen.add(key)
-        first = abs(path[1][0] - path[0][0]) + abs(path[1][1] - path[0][1])
-        last = abs(path[-2][0] - path[-1][0]) + abs(path[-2][1] - path[-1][1])
-        cramped = (first < head_needs[0] - bx.EPS) + (last < head_needs[1] - bx.EPS)
-        short = (d1 is not None and first < needs[0] - bx.EPS) + (
-            d2 is not None and last < needs[1] - bx.EPS
-        )
-        lower: RouteScore = (
-            _violations(path, d1, d2),
-            0,
-            0.0,
-            len(path) - 2,
-            cramped,
-            0.0,
-            round(_length(path) + SHORT_END_PENALTY * short, 3),
-        )
-        ranked.append((lower, index, path))
+        ranked.append((_free_score(path, directions, needs, head_needs), index, path))
 
-    body_array = _bounds(solid)
+    body_array = _bounds([box for box in thick if box[2] > 0.0 and box[3] > 0.0])
     padded_array = _bounds(padded)
+    attached_array = _bounds(attached)
     if shortcut:
         ranked.sort(key=lambda item: item[:2])
     size = _CHUNK if shortcut else len(ranked)
@@ -705,9 +905,11 @@ def _best_route(
         # 下限が暫定の最良以上なら、以降の候補はどれも勝てない。
         if shortcut and best is not None and chunk[0][:2] >= best[:2]:
             break
-        hits = _path_hits([path for _, _, path in chunk], body_array, padded_array, polygons)
+        hits = _path_hits(
+            [path for _, _, path in chunk], body_array, padded_array, polygons, attached_array
+        )
         for (lower, index, path), (count, depth, margin) in zip(chunk, hits, strict=True):
-            score: RouteScore = (lower[0], count, depth, lower[3], lower[4], margin, lower[6])
+            score = _with_hits(lower, count, depth, margin)
             if best is None or (score, index) < best[:2]:
                 best = (score, index, path)
     assert best is not None  # 候補は空にならない
