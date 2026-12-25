@@ -500,7 +500,7 @@ def _suggest_label_fix(
         note = f"出力実寸で {diagnostics.MIN_EFFECTIVE_PT}pt になる label_font_size にします"
         # 大きくした箱が線を隠すか図形を欠くなら、同じ呼び出しで移し先も直す。
         planner.enlarge(obj, font_size / obj.label_font_size if obj.label_font_size > 0 else 1.0)
-        placement = None if planner.fits_in_place(obj) else planner.place(obj)
+        placement = planner.enlarged_placement(obj)
         if placement is not None:
             _tier, position, offset = placement
             item["label_position"] = position
@@ -713,33 +713,53 @@ class _LabelPlanner:
         free = _unclashed(one, np.array([0]), labels, self._segments[keep], self._half[keep])
         return len(free) == 0
 
-    def fits_in_place(self, obj: diagnostics.ObjectSnapshot) -> bool:
-        """いまの位置のまま、アートボードに収まり、線を隠さず、図形を欠かず、
-        大きくしたことで他の線やラベルに新しく掛からないか。"""
-        if obj.label_box is None:
-            return True
+    def _box_in_place(self, obj: diagnostics.ObjectSnapshot) -> diagnostics.Box:
+        """いまの中心のまま、（大きくした後の）寸法にした箱。"""
+        assert obj.label_box is not None
         x, y, w, h = obj.label_box
         new_w, new_h = self._size(obj)
-        box = (x + (w - new_w) / 2.0, y + (h - new_h) / 2.0, new_w, new_h)
+        return (x + (w - new_w) / 2.0, y + (h - new_h) / 2.0, new_w, new_h)
+
+    def fits_in_place(self, obj: diagnostics.ObjectSnapshot) -> bool:
+        """いまの位置のまま、アートボードに収まり、線を隠さず、図形を欠かないか。"""
+        if obj.label_box is None:
+            return True
+        box = self._box_in_place(obj)
         artboard = self.snapshot.artboard
         tol = diagnostics.CLIP_TOLERANCE_PX
-        fits = (
+        return (
             box[0] >= -tol
             and box[1] >= -tol
-            and box[0] + new_w <= artboard.width_px + tol
-            and box[1] + new_h <= artboard.height_px + tol
+            and box[0] + box[2] <= artboard.width_px + tol
+            and box[1] + box[3] <= artboard.height_px + tol
             and not diagnostics.label_hides_line(obj, box)
             and not (
                 diagnostics.label_opaque(obj)
                 and any(diagnostics.box_cuts(box, o) for oid, o in self._shapes if oid != obj.id)
             )
-            # 元から掛かっているものは、ここでは直さない（移動の所見の役目）。
-            and not (self._clashes(obj, box) and not self._clashes(obj, obj.label_box))
         )
-        if fits:
-            # 後のラベルの探索から、大きくした後の箱が見えるようにする。
-            self._placed[obj.id] = box
-        return fits
+
+    def enlarged_placement(
+        self, obj: diagnostics.ObjectSnapshot
+    ) -> tuple[int, float, tuple[float, float]] | None:
+        """文字を大きくするラベルの移し先。その場でよければ None。
+
+        その場の箱が (a)(b)(c) を満たさなければ `place` の結果をそのまま使う。満たしても
+        他の線・他のラベルに掛かるなら、どれにも掛からない位置（段 0）があるときだけ移す
+        （大きくした背景が隣の線や文字を消し、次の critique が何も言わない、を作らない）。
+        """
+        if obj.label_box is None:
+            return None
+        if not self.fits_in_place(obj):
+            return self.place(obj)
+        box = self._box_in_place(obj)
+        if self._clashes(obj, box):
+            placement = self.place(obj)
+            if placement is not None and placement[0] == 0:
+                return placement
+        # 後のラベルの探索から、大きくした後の箱が見えるようにする。
+        self._placed[obj.id] = box
+        return None
 
     def move(
         self, obj: diagnostics.ObjectSnapshot, *, require_clear: bool

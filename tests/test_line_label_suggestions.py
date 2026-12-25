@@ -173,16 +173,20 @@ def test_enlarging_the_font_also_moves_the_label_when_needed() -> None:
     assert [f for f in findings if f.get("part") == "label"] == []
 
 
-def test_enlarging_the_font_in_place_does_not_cover_a_neighbouring_line() -> None:
-    """文字をその場で大きくした箱が、隣の線に新しく掛かるなら位置も直す（再レビュー B-2）。"""
+@pytest.mark.parametrize("y", [441.0, 443.0])
+def test_enlarging_the_font_in_place_does_not_cover_a_neighbouring_line(y: float) -> None:
+    """文字をその場で大きくした箱が隣の線に掛かるなら、位置も直す（再レビュー B-2）。
+
+    y=443 は、いまの箱が線の縁に 0.15px だけ触れている配置（「元から掛かっている」と
+    みなして素通しすると、大きくした背景が線を消す）。
+    """
     doc = Document()
     arrow = _add(
         doc, "arrow", p1=[300.0, 500.0], p2=[900.0, 500.0], label="inhibits", label_offset=[0, -40]
     )
-    other = _add(doc, "line", p1=[500.0, 441.0], p2=[700.0, 441.0])
-    path = [(500.0, 441.0), (700.0, 441.0)]
+    _add(doc, "line", p1=[500.0, y], p2=[700.0, y])
+    path = [(500.0, y), (700.0, y)]
     assert _inside_length(path, model_label_box(doc, arrow)) == 0.0
     _apply(arrow, _calls(doc, ("small_text",))[arrow.id])
     assert arrow.label_font_size > 18
     assert _inside_length(path, model_label_box(doc, arrow)) <= 1.0
-    assert other.p1 == [500.0, 441.0]

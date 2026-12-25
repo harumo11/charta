@@ -31,7 +31,13 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsTextItem
 
-from app.export.text_outline import _VALIGN_FACTOR, WRAP_MODE, text_top_trim, valign_offset
+from app.export.text_outline import (
+    _VALIGN_FACTOR,
+    WRAP_MODE,
+    normalize_text,
+    text_top_trim,
+    valign_offset,
+)
 from app.scene.items.text_item import ALIGN_MAP, font_for, refit_text_height
 
 if TYPE_CHECKING:
@@ -78,10 +84,11 @@ class TextEditorItem(QGraphicsTextItem):
         self.setDefaultTextColor(QColor(obj.color) if obj.color else QColor(0, 0, 0))
 
         document.contentsChanged.connect(self._sync_layout)
-        # 既存テキスト中のタブも共有エンジンの正規化（タブ=スペース1個）に合わせる。
-        # QTextDocument は既定タブ幅(80px)で展開するため、そのまま載せると編集中だけ
-        # 行送りが変わって見える。確定時はこの正規化済みテキストが書き戻る。
-        self.setPlainText(obj.text.replace("\t", " "))
+        # 既存テキストを共有エンジンと同じ正規化（タブ=スペース1個、改行の異体を \n に、
+        # 制御文字を除く）に通す。QTextDocument は既定タブ幅(80px)で展開し、制御文字を
+        # 代替字形で描くため、そのまま載せると編集中だけ見た目が変わる。確定時はこの
+        # 正規化済みテキストが書き戻る。
+        self.setPlainText(normalize_text(obj.text))
         self._apply_leading_compensation()
 
         cursor = self.textCursor()

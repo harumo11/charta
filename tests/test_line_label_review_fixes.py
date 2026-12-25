@@ -413,3 +413,22 @@ def test_control_characters_are_dropped_on_screen_as_well_as_in_svg(qapp):
     font = QFont("Noto Sans CJK JP")
     font.setPixelSize(20)
     assert measure_text("d\x01e", font, 1000.0) == measure_text("de", font, 1000.0)
+
+
+def test_the_inline_editor_shows_the_same_normalized_text(qapp):
+    """編集中だけ制御文字が代替字形で出て折り返しが変わる、を防ぐ。"""
+    from app.model.document import Document
+    from app.model.objects import new_object
+    from app.scene.canvas_scene import CanvasScene
+
+    doc = Document()
+    obj = new_object("text", doc.new_id(), x=10, y=10, width=200, height=60, text="a\x01b\x0bc\td")
+    doc.objects.append(obj)
+    scene = CanvasScene(doc)
+    item = scene.item_for(obj)
+    item.begin_text_edit()
+    try:
+        assert item._editor.current_text() == "ab\nc d"
+    finally:
+        item.cancel_text_edit()
+    assert obj.text == "a\x01b\x0bc\td"  # キャンセルではモデルを変えない
