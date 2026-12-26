@@ -212,6 +212,11 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         scene = self.scene()
         if scene is None or self._document is None:
             return {}
+        shared: list[dict[int, tuple[Box, float]]] | None = getattr(
+            scene, "shared_obstacle_boxes", None
+        )
+        if shared:
+            return shared[0]
         boxes: dict[int, tuple[Box, float]] = {}
         for obj in self._document.objects:
             item = getattr(scene, "item_for", None)
@@ -224,6 +229,8 @@ class ConnectorItem(LineLabelMixin, BaseItem):
             live_geometry = getattr(item, "live_geometry", None)
             geom = live_geometry() if callable(live_geometry) else {}
             boxes[obj.id] = (box, float(geom.get("rotation", 0.0)))
+        if shared is not None:
+            shared.append(boxes)
         return boxes
 
     def refresh_route(self) -> None:

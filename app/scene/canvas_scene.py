@@ -129,6 +129,11 @@ class CanvasScene(QGraphicsScene):
         self._items: dict[int, BaseItem] = {}
         # True の間は `add_item_for` が接続の張り直しをしない（`_populate_items`）。
         self._populating: bool = False
+        # `_reroute_connectors` の間だけ list。最初のコネクタが集めた障害物の箱を入れ、
+        # 残りのコネクタが使い回す（`ConnectorItem._live_obstacle_boxes`）。
+        self.shared_obstacle_boxes: list[dict[int, Any]] | None = None
+        # 選択中の item を除去したことの通知が予約済みか（`_remove_selected_item`）。
+        self._selection_notify_pending: bool = False
         self._background_visible: bool = True
 
         # グリッド（ビュー状態。非シリアライズ、既定 off）。
@@ -377,10 +382,15 @@ class CanvasScene(QGraphicsScene):
     def _reroute_connectors(self) -> None:
         """予約されていた経路再計算を実行する（モデルには一切書かない）。"""
         self._reroute_pending = False
-        for item in list(self._items.values()):
-            refresh = getattr(item, "refresh_route", None)
-            if callable(refresh) and getattr(item.obj, "routing", None) == "orthogonal":
-                refresh()
+        # 引き直しの間は図形が動かないので、全コネクタが障害物の箱を 1 回だけ集めて共有する。
+        self.shared_obstacle_boxes = []
+        try:
+            for item in list(self._items.values()):
+                refresh = getattr(item, "refresh_route", None)
+                if callable(refresh) and getattr(item.obj, "routing", None) == "orthogonal":
+                    refresh()
+        finally:
+            self.shared_obstacle_boxes = None
 
     def on_order_changed(self) -> None:
         """`document.move_to_index` の通知。全 item の z 値を並び順に合わせ直す。"""
@@ -1076,8 +1086,36 @@ class CanvasScene(QGraphicsScene):
             if callable(destroy_bindings):
                 destroy_bindings()
             item._hide_handles()  # ハンドルは最前面レイヤーのトップレベル item（孤児化を防ぐ）
-            self.removeItem(item)
+            if item.isSelected():
+                self._remove_selected_item(item)
+            else:
+                self.removeItem(item)
         self._rebind_dependents(obj.id)
+
+    def _remove_selected_item(self, item: BaseItem) -> None:
+        """選択中の item を除去する。`selectionChanged` は N 個の除去でも少ない回数にする。
+
+        1 個ごとに出すと、パネルが選択数ぶん作り直される。選択がまだ残る間の通知は
+        次のイベントループにまとめる（scene 自身の「入っているグループ」は同期で合わせる）。
+        選択が空になる除去はその場で出す。undo を通らない削除では `indexChanged` が
+        来ないので、遅らせるとパネルが消えた対象の欄を持ち続け、直後のフォーカス移動で
+        入力途中の値がその対象へ書かれる。
+        """
+        blocked = self.blockSignals(True)
+        try:
+            self.removeItem(item)
+        finally:
+            self.blockSignals(blocked)
+        self._exit_entered_group_if_unselected()
+        if not self.selectedItems():
+            self.selectionChanged.emit()
+        elif not self._selection_notify_pending:
+            self._selection_notify_pending = True
+            QTimer.singleShot(0, self, self._notify_selection_changed)
+
+    def _notify_selection_changed(self) -> None:
+        self._selection_notify_pending = False
+        self.selectionChanged.emit()
 
     def item_for(self, obj: BaseObject) -> BaseItem | None:
         """obj に対応する item を返す（未登録なら None）。"""

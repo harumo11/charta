@@ -363,11 +363,8 @@ class EditController:
         self._undo_stack.endMacro()
 
         if select:
-            self._scene.clearSelection()
-            for obj in new_objs:
-                item = self._scene.item_for(obj)
-                if item is not None:
-                    item.setSelected(True)
+            # 1 個ずつ `setSelected` すると、パネルが選択数ぶん作り直される。
+            self._scene.select_exactly(new_objs)
         return new_objs
 
     # ------------------------------------------------------------------

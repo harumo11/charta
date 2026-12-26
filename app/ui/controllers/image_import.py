@@ -305,12 +305,9 @@ class ImageImportController:
             # ★ ループ（push を含む）の外＝すべての push が終わった後で呼ぶこと。
             # autofit でアートボードが変わった場合、_on_imported が新しい sceneRect を
             # 見る必要があるため、push より前に動かしてはならない。
-            self._scene.clearSelection()
+            self._scene.select_exactly(imported)
             rect = _object_rect(imported[0])
             for obj in imported:
-                item = self._scene.item_for(obj)
-                if item is not None:
-                    item.setSelected(True)
                 rect = rect.united(_object_rect(obj))
             self._on_imported(rect)
 

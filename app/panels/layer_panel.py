@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
@@ -38,6 +39,33 @@ _TOGGLE_BUTTON_SIZE = 22
 _TOGGLE_ICON_SIZE = 14
 
 
+def _longest_increasing(values: list[int]) -> set[int]:
+    """最長増加部分列に入る値の集合を返す（`values` は重複なし、O(n log n)）。"""
+    tails: list[int] = []  # tails[k] = 長さ k+1 の増加列の末尾の最小値
+    prev: dict[int, int | None] = {}
+    for v in values:
+        k = bisect_left(tails, v)
+        prev[v] = tails[k - 1] if k else None
+        tails[k : k + 1] = [v]
+    keep: set[int] = set()
+    cur = tails[-1] if tails else None
+    while cur is not None:
+        keep.add(cur)
+        cur = prev[cur]
+    return keep
+
+
+def _runs(values: list[int]) -> list[tuple[int, int]]:
+    """昇順の整数列を、連続する範囲 `(先頭, 個数)` に分ける。"""
+    runs: list[tuple[int, int]] = []
+    for v in values:
+        if runs and runs[-1][0] + runs[-1][1] == v:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((v, 1))
+    return runs
+
+
 class LayerPanel(QWidget):
     """オブジェクト一覧・可視/ロック切替・選択同期を行う最小レイヤーパネル。"""
 
@@ -45,8 +73,10 @@ class LayerPanel(QWidget):
         super().__init__(parent)
         self.scene = scene
         self._updating = False
-        # 現在表示中の行構造の署名（z降順の obj.id タプル）。追加/削除/z順変更で
-        # 構造が変わったときだけ検出して再構築するための in-place 更新ガード。
+        # 表示中の行の並びの署名（z降順の `id(obj)`）。並びが変わったときだけ行を差し替える。
+        # `obj.id` ではなくインスタンスで比べるのは、行が `obj` を握っているため
+        # （別の文書が同じ id の並びを持つと、行の目/錠が前の文書を書き換える）。
+        # 行が `obj` を生かしているので、`id()` は使い回されない。
         self._current_signature: tuple[int, ...] = ()
 
         self._list = QListWidget()
@@ -78,29 +108,47 @@ class LayerPanel(QWidget):
         `self._list.clear()` によるウィジェット破棄（トグル中のボタン自身を
         破棄し use-after-free でクラッシュする — 実際に発生していたバグ）を
         避け、各行を in-place 更新するだけにする。オブジェクトの
-        追加/削除/z順変更で構造が変わったときだけ、従来どおり再構築する。
+        追加/削除/z順変更では、変わった行だけを差し替える（`_apply_row_diff`）。
         """
         if not shiboken6.isValid(self) or not shiboken6.isValid(self.scene):
             return
         objects = list(reversed(self.scene.document.objects))
-        signature = tuple(obj.id for obj in objects)
-        if signature == self._current_signature:
-            self._refresh_rows_in_place(objects)
-        else:
-            self._rebuild_rows(objects)
+        signature = tuple(id(obj) for obj in objects)
+        if signature != self._current_signature:
+            self._apply_row_diff(objects)
             self._current_signature = signature
+        self._refresh_rows_in_place(objects)
         self._sync_selection_from_scene()
 
-    def _rebuild_rows(self, objects: list[BaseObject]) -> None:
-        """リストを clear して `objects`（z 降順・既に並べ替え済み）から再構築する。"""
+    def _apply_row_diff(self, objects: list[BaseObject]) -> None:
+        """今の行から `objects`（z 降順）へ、変わった行だけを外して挿し直す。
+
+        全行を作り直すと、図形 1 個の追加・削除・z 順変更に、図形の数だけの行ウィジェットの
+        生成がかかる。並びが変わらない行（最長増加部分列）は残す。行は `obj` を直接
+        握っているので、id が同じでも別のオブジェクトなら残さない。
+        """
+        target = {id(obj): i for i, obj in enumerate(objects)}
+        rows = [
+            target.get(id(getattr(self._list.itemWidget(self._list.item(i)), "_obj", None)), -1)
+            for i in range(self._list.count())
+        ]
+        keep = _longest_increasing([i for i in rows if i >= 0])
         self._list.blockSignals(True)
         try:
-            self._list.clear()
-            for obj in objects:
-                item = QListWidgetItem()
+            # 行の出し入れは連続する範囲ごとに 1 回にする。1 行ごとに行うと、そのたびに
+            # Qt が残りの全ウィジェットを配置し直し、件数の 2 乗になる。同じ理由で、
+            # ウィジェットは行を全部入れてから載せる。
+            gone = [row for row, i in enumerate(rows) if i not in keep]
+            for start, count in reversed(_runs(gone)):
+                self._list.model().removeRows(start, count)
+            missing = [i for i in range(len(objects)) if i not in keep]
+            for start, count in _runs(missing):
+                self._list.insertItems(start, [""] * count)
+            added = [(self._list.item(i), objects[i]) for i in missing]
+            for item, obj in added:
                 item.setData(_ID_ROLE, obj.id)
-                self._list.addItem(item)
                 self._set_row_selectable(item, obj)
+            for item, obj in added:
                 row_widget = self._make_row_widget(obj)
                 self._list.setItemWidget(item, row_widget)
                 item.setSizeHint(row_widget.sizeHint())
@@ -247,6 +295,7 @@ class LayerPanel(QWidget):
 
         # in-place 更新（_update_row_widget）が signal 再接続なしに参照できるよう、
         # 行ウィジェット自身に子ウィジェットを属性として保持する。
+        widget._obj = obj  # type: ignore[attr-defined]
         widget._name_label = name_label  # type: ignore[attr-defined]
         widget._visible_cb = visible_cb  # type: ignore[attr-defined]
         widget._locked_cb = locked_cb  # type: ignore[attr-defined]
