@@ -301,6 +301,11 @@ class _HandleItem(QGraphicsItem):
             painter.drawRect(self.boundingRect())
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        # 左以外は受け流す（グラブ中のハンドルには右/中の press も届き、進行中の
+        # ドラッグを確定・作り直してしまう）。
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.accept()
+            return
         # 進行中のハンドルドラッグを scene に登録する。左 release を取りこぼしたとき
         # （モーダルメニューがグラブを奪う等）に `CanvasView` の自己修復が
         # `CanvasScene.cancel_handle_drag` 経由でライブ表示をモデルへ戻すため（R4-ABORT-2）。
@@ -315,6 +320,9 @@ class _HandleItem(QGraphicsItem):
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.accept()
+            return
         scene = self.scene()
         if scene is not None and getattr(scene, "active_handle_owner", None) is self.owner:
             scene.active_handle_owner = None

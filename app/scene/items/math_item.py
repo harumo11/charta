@@ -13,6 +13,7 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING, Any
 
+import shiboken6
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QFontInfo, QPen
 from PySide6.QtSvg import QSvgRenderer
@@ -275,6 +276,10 @@ class MathItem(BoxItem):
             return
         self.edit_latex()
         event.accept()
+        # release はダイアログが受け取るので、押下で掴んだままのグラブをここで外す。
+        if shiboken6.isValid(self) and self.scene() is not None:
+            if self.scene().mouseGrabberItem() is self:
+                self.ungrabMouse()
 
     def edit_latex(self) -> None:
         """LaTeX 編集ダイアログ（QDialog + QPlainTextEdit）を開き、OK で確定する。

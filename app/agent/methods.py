@@ -179,7 +179,15 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "（move_objects / update_objects / order_objects のいずれか）。"
             "収束する直し方が無い所見には付かない",
             "overlap は、線のラベルが図形・他の線・他のラベルに掛かるものも出す"
-            "（part='label'。線・ラベルが相手なら other_part が付く）",
+            "（part='label'）。相手が図形なら other_part は無い。other_part='line' は他の線で、"
+            "relation='struck' は文字の上を線が通る、'covers' はラベルが線を隠す。"
+            "other_part='label' は他のラベルで、1 組 1 件、id は奥の方",
+            "ラベル同士の所見の案は、奥のラベルに置き場が無いと手前（other_id）のラベルを動かす",
+            "ラベルの所見に corrected_call が無いのは、自分の線の近くに何にも掛からない"
+            "位置（small_text なら大きくした文字の置き場）が無いとき。相手の線のアンカーや"
+            "経路を変える・相手のラベルを動かす・label を短くする・図形の間隔を広げる、の"
+            "どれかで直す",
+            "密な図では所見が多くなるので ids / checks で絞る",
             # 定数から組み立てる（2026-09-25 追加）: 診断コードが増えても
             # ここが手直し漏れで陳腐化しない（`app.graphics.diagnostics` は
             # Qt 非依存で `app.agent.api` を import しないので、この向きの

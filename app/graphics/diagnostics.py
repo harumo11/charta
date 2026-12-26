@@ -81,6 +81,8 @@ LABEL_MIN_VISIBLE_PX = 16.0
 LABEL_OVERLAP_TOLERANCE_PX = 1.0
 #: ラベルの下に入る線が、持ち主の経路からこの px 以内なら「同じ経路」とみなす。
 LABEL_SAME_PATH_PX = 1.0
+#: `segments_inside` の長さがこれを超えれば掛かっているとみなす（丸め誤差を除くだけ）。
+_CROSS_EPSILON_PX = 1e-6
 #: 上の距離を測るために線分を刻む間隔(px)。
 _PATH_SAMPLE_PX = 0.5
 
@@ -130,6 +132,10 @@ class ObjectSnapshot:
     background: str | None = None
     #: image がアルファチャンネルを持つか（持つなら背後を隠しきらない）。
     has_alpha: bool = False
+    #: image がマスクで対象外を切り抜いているか。
+    cut_out: bool = False
+    #: rect の角丸半径(px)。
+    corner_radius: float = 0.0
     #: text / math の内容とサイズ。
     text: str = ""
     font_size: float = 0.0
@@ -185,6 +191,19 @@ class ObjectSnapshot:
             return self.background is not None
         # math はほぼグリフの隙間なので、覆い隠すとはみなさない。
         return False
+
+    @property
+    def hiding_box(self) -> Box | None:
+        """下の線を確実に隠す矩形。回転していない不透明な rect / image / 背景つき text だけ。"""
+        if self.type not in ("rect", "image", "text") or self.rotation != 0.0 or self.cut_out:
+            return None
+        if not self.opaque:
+            return None
+        x, y, w, h = self.box
+        # 角丸の内側に必ず収まる矩形まで縮める。
+        radius = max(min(self.corner_radius, w / 2.0, h / 2.0), 0.0)
+        inset = radius * (1.0 - math.sqrt(0.5))
+        return (x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset)
 
 
 @dataclass(frozen=True)
@@ -328,14 +347,20 @@ def boxes_overlap(boxes: np.ndarray, others: np.ndarray) -> tuple[np.ndarray, np
 def segments_inside(
     boxes: np.ndarray, segments: np.ndarray, half: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """各線分が各箱（線幅の半分だけ広げる）の中を通る長さと、その区間の t0 / t1（各 N,S）。"""
+    """各線分が各箱の中を通る長さと、その区間の t0 / t1（各 N,S）。
+
+    箱は `half - LABEL_OVERLAP_TOLERANCE_PX` だけ広げる（負なら縮める）。長さが 0 より
+    大きければ、線幅 `2 * half` のインクが箱へ縦横どちらも許容量を超えて入っている
+    （`boxes_overlap` と同じ意味）。箱そのもので測るときは `half` に許容量を渡す。
+    """
+    grow = half - LABEL_OVERLAP_TOLERANCE_PX
     t0: Any = 0.0
     t1: Any = 1.0
     missed: Any = False
     # 長さ 2 の軸を持つ配列にまとめると数倍遅いので、x と y を順に処理する。
     for axis in (0, 1):
-        low = boxes[:, axis, None] - half
-        high = boxes[:, axis + 2, None] + half
+        low = boxes[:, axis, None] - grow
+        high = boxes[:, axis + 2, None] + grow
         start = segments[:, axis]
         delta = segments[:, axis + 2] - start
         flat = delta == 0.0
@@ -344,7 +369,7 @@ def segments_inside(
         b = (high - start) / divisor
         t0 = np.maximum(t0, np.where(flat, -np.inf, np.minimum(a, b)))
         t1 = np.minimum(t1, np.where(flat, np.inf, np.maximum(a, b)))
-        missed = missed | (flat & ((start < low) | (start > high)))
+        missed = missed | (flat & ((start <= low) | (start >= high)))
     length = np.hypot(segments[:, 2] - segments[:, 0], segments[:, 3] - segments[:, 1])
     inside = np.where(missed, 0.0, np.clip(t1 - t0, 0.0, None) * length)
     return inside, t0, t1
@@ -353,7 +378,52 @@ def segments_inside(
 def segments_cross(boxes: np.ndarray, segments: np.ndarray, half: np.ndarray) -> np.ndarray:
     """各箱に、線分のどれかが掛かるか（N,）。"""
     inside = segments_inside(boxes, segments, half)[0]
-    return np.any(inside > LABEL_OVERLAP_TOLERANCE_PX, axis=1)
+    return np.any(inside > _CROSS_EPSILON_PX, axis=1)
+
+
+def shapes_a_label_may_sit_in(
+    owner: ObjectSnapshot, shapes: list[ObjectSnapshot], corners: np.ndarray
+) -> np.ndarray:
+    """`owner` のラベルを内側へ丸ごと移してよい図形（M,）。`corners` は図形の外接矩形 (M,4)。
+
+    自分の線がその内側（1px 縮めた矩形）を通っている図形（枠・画像・背景パネル）だけ。
+    線より手前の不透明な図形（ラベルが下に隠れる）と文字（読めなくなる）は除く。
+    """
+    path = owner.label_points
+    segments = np.array(
+        [(*a, *b) for a, b in zip(path, path[1:], strict=False)], dtype=float
+    ).reshape(-1, 4)
+    crossed = segments_cross(corners, segments, np.zeros(len(segments)))
+    allowed = np.array(
+        [
+            shape.type not in _TEXTUAL_TYPES
+            and not (shape.opaque and shape.z_index > owner.z_index)
+            for shape in shapes
+        ],
+        dtype=bool,
+    )
+    return crossed & allowed
+
+
+def distance_to_path(boxes: np.ndarray, path: tuple[tuple[float, float], ...]) -> np.ndarray:
+    """各箱 (N,4: x0,y0,x1,y1) の縁から折れ線 `path` までの距離（交われば 0）。"""
+    points = np.array(path, dtype=float)
+    segments = np.hstack([points[:-1], points[1:]])
+    touching = np.full(len(segments), LABEL_OVERLAP_TOLERANCE_PX)  # 箱そのもので測る
+    crossed = np.any(segments_inside(boxes, segments, touching)[0] > 0.0, axis=1)
+    # 交わらない線分と箱の最短距離は、線分の端と箱、箱の角と線分のどちらかにある。
+    low, high = boxes[:, None, :2], boxes[:, None, 2:]
+    gap = np.maximum(np.maximum(low - points[None], points[None] - high), 0.0)
+    nearest = np.hypot(gap[..., 0], gap[..., 1]).min(axis=1)
+    start = points[:-1]
+    delta = points[1:] - start
+    norm = np.maximum((delta**2).sum(axis=1), 1e-12)
+    for i, j in ((0, 1), (2, 1), (0, 3), (2, 3)):
+        relative = boxes[:, None, [i, j]] - start[None]
+        t = np.clip((relative * delta[None]).sum(axis=2) / norm, 0.0, 1.0)
+        off = relative - t[..., None] * delta[None]
+        nearest = np.minimum(nearest, np.hypot(off[..., 0], off[..., 1]).min(axis=1))
+    return np.where(crossed, 0.0, nearest)
 
 
 def label_hides_line(obj: ObjectSnapshot, box: Box) -> bool:
@@ -615,14 +685,57 @@ def _length_off_path(
     return off
 
 
+def _hidden_in_box(
+    objects: tuple[ObjectSnapshot, ...],
+    line: ObjectSnapshot,
+    box: Box,
+    segments: np.ndarray,
+    t0: np.ndarray,
+    t1: np.ndarray,
+) -> bool:
+    """`box` の中にある `line` のインクが、線より手前の 1 つの図形に完全に覆われているか。
+
+    `segments` の区間 [t0, t1] は、線幅の半分だけ広げた箱の中の部分。
+    """
+    covers = [o.hiding_box for o in objects if o.z_index > line.z_index]
+    covers = [c for c in covers if c is not None]
+    if not covers:
+        return False
+    delta = segments[:, 2:] - segments[:, :2]
+    length = np.maximum(np.hypot(delta[:, 0], delta[:, 1]), 1e-12)
+    normal = np.stack([-delta[:, 1], delta[:, 0]], axis=1) / length[:, None]
+    side = np.abs(normal) * (line.line_width / 2.0)
+    ends = np.stack(
+        [segments[:, :2] + t0[:, None] * delta, segments[:, :2] + t1[:, None] * delta], axis=1
+    )
+    x, y, w, h = box
+    low = np.maximum(ends.min(axis=1) - side, (x, y))
+    high = np.minimum(ends.max(axis=1) + side, (x + w, y + h))
+    # 箱に入っていない区間（縁に触れるだけ）は数えない。
+    seen = np.all(high > low, axis=1)
+    if not np.any(seen):
+        return False
+    low, high = low[seen].min(axis=0), high[seen].max(axis=0)
+    tol = LABEL_OVERLAP_TOLERANCE_PX
+    return any(
+        cx - tol <= low[0]
+        and cy - tol <= low[1]
+        and cx + cw + tol >= high[0]
+        and cy + ch + tol >= high[1]
+        for cx, cy, cw, ch in covers
+    )
+
+
 def check_label_crossing(snapshot: DocumentSnapshot) -> list[dict]:
     """線のラベルに他の線・他のラベルが掛かっている（`overlap`、`part="label"`）。
 
     所見は `other_part` を持つ。`"line"` は線 × ラベルで、`relation` は
     `"struck"`（文字の上を線が通る）か `"covers"`（ラベルが線を隠す）。`"label"` は
-    ラベル同士で、1 組につき 1 件（`id` は奥の方）。ラベルの下の線が持ち主の
-    経路と重なっている（往復の線）なら、見た目は普通のラベルと同じなので
-    `covers` は出さない。同じグループでも免除しない。
+    ラベル同士で、1 組につき 1 件（`id` は奥の方）。箱の中の線が持ち主の経路と
+    重なっている（往復の線）なら、見た目は普通のラベルと同じなので出さない
+    （不透明なラベルより手前の線だけは、文字を横切って見えるので出す）。
+    箱の中の線が手前の図形に隠れて見えないときも出さない。同じグループでも
+    免除しない。
     """
     labeled = labeled_objects(snapshot.objects)
     if not labeled:
@@ -631,22 +744,33 @@ def check_label_crossing(snapshot: DocumentSnapshot) -> list[dict]:
     boxes = box_corners([o.label_box for o in labeled])
     segments, half, owners = line_segments(snapshot.objects)
     by_id = {o.id: o for o in snapshot.objects}
-    inside, t0, t1 = segments_inside(boxes, segments, half)
+    inside = segments_inside(boxes, segments, half)[0]
+    # 「同じ経路か」「隠れているか」は、許容量で縮めていない箱の中の区間で測る
+    # （縮めた箱の中だけを見ると、2px 離れた並走線まで同じ経路になる）。
+    wide, t0, t1 = segments_inside(boxes, segments, half + LABEL_OVERLAP_TOLERANCE_PX)
     for i, obj in enumerate(labeled):
-        hit = (inside[i] > LABEL_OVERLAP_TOLERANCE_PX) & (owners != obj.id)
+        hit = (inside[i] > _CROSS_EPSILON_PX) & (owners != obj.id)
         for line_id in dict.fromkeys(owners[hit].tolist()):
             line = by_id[line_id]
             name = f"オブジェクト {obj.id} ({obj.type}) のラベル"
             other = f"{line.id} ({line.type}) の線"
-            if line.z_index > obj.z_index or not label_opaque(obj):
-                relation, message = "struck", f"{name}の上を {other}が通っています"
-            else:
-                mine = (owners == line_id) & (inside[i] > 0.0)
+            opaque = label_opaque(obj)
+            in_front = line.z_index > obj.z_index
+            mine = (owners == line_id) & (wide[i] > 0.0)
+            if not (opaque and in_front):
                 off = _length_off_path(
-                    obj.label_points, segments[mine], t0[i][mine], t1[i][mine], inside[i][mine]
+                    obj.label_points, segments[mine], t0[i][mine], t1[i][mine], wide[i][mine]
                 )
                 if off <= LABEL_OVERLAP_TOLERANCE_PX:
                     continue
+            assert obj.label_box is not None
+            if _hidden_in_box(
+                snapshot.objects, line, obj.label_box, segments[mine], t0[i][mine], t1[i][mine]
+            ):
+                continue
+            if in_front or not opaque:
+                relation, message = "struck", f"{name}の上を {other}が通っています"
+            else:
                 relation, message = "covers", f"{name}が {other}を隠しています"
             findings.append(
                 _finding(

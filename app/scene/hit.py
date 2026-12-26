@@ -79,23 +79,41 @@ def topmost_item_at(
     一致する。view が無い（ヘッドレス単体テストで scene 単体を作る等）場合
     だけ、従来どおり厳密な点で `scene.items(...)` を使う。
     """
+    for item in _items_at(scene, scene_pos, event):
+        if _accepts_button(item, button):
+            return item
+    return None
+
+
+def press_target_item_at(
+    scene: QGraphicsScene, scene_pos: QPointF, event: Any = None
+) -> QGraphicsItem | None:
+    """左 press が実際に渡る item を返す（ロック済みオブジェクトは飛ばす）。
+
+    ロック済みの item は選択も移動もできないので press を無視し、Qt はそれを下の item へ
+    流す。ドラッグ・ダブルクリックの対象を決める側はこちらを使う（右クリックメニューは
+    ロックを解除するためにロック済みを拾うので `topmost_item_at`）。ロック済みしか
+    無ければ None。
+    """
+    for item in _items_at(scene, scene_pos, event):
+        if getattr(getattr(item, "obj", None), "locked", False):
+            continue
+        if _accepts_button(item, Qt.MouseButton.LeftButton):
+            return item
+    return None
+
+
+def _items_at(scene: QGraphicsScene, scene_pos: QPointF, event: Any) -> list[QGraphicsItem]:
+    """`topmost_item_at` と同じクエリで、手前から順の item を返す。"""
     views = scene.views()
     if not views:
-        items = scene.items(
+        return scene.items(
             scene_pos,
             Qt.ItemSelectionMode.IntersectsItemShape,
             Qt.SortOrder.DescendingOrder,
             QTransform(),
         )
-        for item in items:
-            if _accepts_button(item, button):
-                return item
-        return None
     view = views[0]
     pos_getter = getattr(event, "pos", None)
     pt = pos_getter() if callable(pos_getter) else view.mapFromScene(scene_pos)
-    items = view.items(pt)
-    for item in items:
-        if _accepts_button(item, button):
-            return item
-    return None
+    return view.items(pt)

@@ -80,6 +80,25 @@ def _objects_bound_to(document: Document, exclude_ids: frozenset[int]) -> frozen
     return frozenset(bound)
 
 
+#: ドラッグ中にモデル側で変わったら、そのドラッグを破棄するキー。接着 id
+#: （`p1_id` / `source_id` など）は入れない（ハンドル自身のアンカー操作が書き換える）。
+DRAG_GEOMETRY_KEYS = frozenset(
+    {
+        "x",
+        "y",
+        "width",
+        "height",
+        "rotation",
+        "p1",
+        "p2",
+        "source_point",
+        "target_point",
+        "label_position",
+        "label_offset",
+    }
+)
+
+
 class CanvasScene(QGraphicsScene):
     """Document を描画・編集する QGraphicsScene。"""
 
@@ -238,6 +257,7 @@ class CanvasScene(QGraphicsScene):
 
     def on_object_changed(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
         """`document.set_values` の通知。対応 item をモデル値に同期する。"""
+        self._cancel_stale_handle_drag(obj, keys)
         self.sync_item(obj)
         if ("locked" in keys or "visible" in keys) and (obj.locked or not obj.visible):
             self._cancel_modes_for(obj)
@@ -625,6 +645,17 @@ class CanvasScene(QGraphicsScene):
         self.snap_bypassed = bypassed
         if bypassed and self.snap_guides:
             self.set_snap_guides([])
+
+    def _cancel_stale_handle_drag(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
+        """ハンドルドラッグ中の対象の幾何がモデル側で変わったら（Ctrl+Z 等）破棄する。
+
+        続けると、押下時に撮った古い旧幾何のまま確定して undo が直前の状態へ戻らない。
+        """
+        owner = self.active_handle_owner
+        if owner is None or not DRAG_GEOMETRY_KEYS.intersection(keys):
+            return
+        if getattr(getattr(owner, "parent_item", None), "obj", None) is obj:
+            self.cancel_handle_drag()
 
     def cancel_handle_drag(self) -> None:
         """進行中のハンドルドラッグ（リサイズ・端点）をモデル変更なしで破棄する。

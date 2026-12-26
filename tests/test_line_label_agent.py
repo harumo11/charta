@@ -424,6 +424,10 @@ def random_label_document(seed: int) -> Document:
 _GEOMETRY_CHECKS = ("offscreen", "clipped", "overlap", "occluded")
 
 
+def _finding_key(finding: dict[str, Any]) -> tuple[Any, ...]:
+    return (finding["code"], finding.get("other_id"), finding.get("other_part"))
+
+
 def apply_label_fix_once(doc: Document) -> str:
     """ "clean" / "no_call" / "converged" / "failed"。"""
 
@@ -440,6 +444,8 @@ def apply_label_fix_once(doc: Document) -> str:
     calls = [f["corrected_call"] for f in findings if "corrected_call" in f]
     if not calls:
         return "no_call"
+    # 案の無い所見（自分の線の近くに直せる位置が無い）は、送った後に残っていてよい。
+    unfixed = {_finding_key(f) for f in findings if "corrected_call" not in f}
     item = calls[0]["arguments"]["items"][0]
     connector = doc.objects[-1]
     connector.label_position = item["label_position"]
@@ -448,7 +454,7 @@ def apply_label_fix_once(doc: Document) -> str:
     for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
         target.x, target.y = target.x + dx, target.y + dy
         # アートボードの端の接続先を外へ動かした分は、線のはみ出しになりラベルと無関係。
-        remaining = found()
+        remaining = [f for f in found() if _finding_key(f) not in unfixed]
         target.x, target.y = target.x - dx, target.y - dy
         if remaining:
             return "failed"

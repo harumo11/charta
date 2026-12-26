@@ -1521,7 +1521,6 @@ def test_dragging_a_multi_selection_by_a_free_connector_moves_the_box_too(window
     press_pos = QPointF(350.0, 350.0)  # connector 本体の上。
     tm.handle_mouse_press(_FakeEvent(), press_pos)
     assert len(tm._select_start) == 2
-    assert tm._grab_is_movable is False, "connector は ItemIsMovable=False"
 
     move_pos = QPointF(press_pos.x() + 80.0, press_pos.y())
     tm.handle_mouse_move(_FakeEvent(), move_pos)

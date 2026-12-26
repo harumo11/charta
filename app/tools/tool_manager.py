@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainterPath, QPen, QTransform, QUndoCommand
 from PySide6.QtWidgets import (
+    QApplication,
     QGraphicsItem,
     QGraphicsLineItem,
     QGraphicsPathItem,
@@ -48,7 +49,8 @@ from app.scene.anchor_snap import (
     logical_box_for_item,
     scene_threshold,
 )
-from app.scene.hit import topmost_item_at
+from app.scene.canvas_scene import DRAG_GEOMETRY_KEYS
+from app.scene.hit import press_target_item_at
 from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.snapping import (
     ALIGN_SNAP_SCREEN_PX,
@@ -236,20 +238,6 @@ class ToolManager(QObject):
         # release まで戻さない（ドラッグ中にカーソルが press 位置付近へ戻っても
         # ちらつかせないため）。
         self._select_dragging: bool = False
-        # 押下中にカーソルが少しでも動いたか。閾値未満でも Qt は item を動かすので、
-        # release 後に経路の引き直しが要るかはこちらで判定する。
-        self._select_moved: bool = False
-        # select ツール: press で掴んだ item が `ItemIsMovable` を持つか
-        # （round2 finding #1）。line/arrow/connector は `ItemIsMovable=False`
-        # のため、これらを掴んで複数選択/グループをドラッグしても Qt の既定
-        # `mouseMoveEvent` は「掴んだ item が movable」の場合しか選択中の item を
-        # 一括で動かさない——掴んだ item 自身が非 movable だと、box系メンバーが
-        # movable であっても Qt は何も動かさない。`_select_move` はこのフラグを
-        # 見て、非 movable な item を掴んでいるときだけ box系メンバーへ
-        # 明示的に `setPos` する（Qt が代わりに動かしてくれない分を埋める）。
-        # 既定 True（「box を掴んだ」＝ Qt が普段どおり動かす）にしておき、
-        # press で実際の掴み対象に応じて上書きする。
-        self._grab_is_movable: bool = True
         # rect/ellipse ツール: 作成ドラッグ中の吸着対象プール（吸着契約 §G-6）。
         # `_draw_press` で 1 回だけ集め、`_draw_move`/`_draw_release` の毎イベントでは
         # 使い回す（押下時に索引を1回だけ作る性能規約、§G-8）。
@@ -292,8 +280,7 @@ class ToolManager(QObject):
         # ガードが右クリック1回目の合成イベントを常に捨ててしまう（項目5契約）。
         self._left_press_active: bool = False
         # 選択ドラッグを「対象がロック/非表示/削除になった」ため途中で破棄した後、
-        # 左ボタンが離れるまで True。この間の move は消費する（Qt 既定のドラッグが
-        # 残りの選択アイテムを動かし、モデルと画面がずれるのを防ぐ）。
+        # 左ボタンが離れるまで True。この間の move は消費する。
         self._select_discarded: bool = False
         # 破棄したドラッグの対象 id。release 時にもう一度モデルへ同期する（下記）。
         self._select_discarded_ids: tuple[int, ...] = ()
@@ -350,7 +337,7 @@ class ToolManager(QObject):
         self._discard_uneditable_select_drag()
 
     def on_object_changed(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
-        if "locked" in keys or "visible" in keys:
+        if "locked" in keys or "visible" in keys or DRAG_GEOMETRY_KEYS.intersection(keys):
             self._discard_uneditable_select_drag()
         if _STYLE_KEYS.intersection(keys):
             self._remember_style(obj)
@@ -468,11 +455,15 @@ class ToolManager(QObject):
             return
         discarded_ids = self._discard_press_for_tool_switch()
         self._change_tool(name)
-        if discarded_ids is not None:
+        if discarded_ids is not None and self._left_button_down():
             # ボタンはまだ押されている: release まで move を消費し、busy ゲートも閉じたままにする。
             self._left_press_active = True
             self._select_discarded = True
             self._select_discarded_ids = discarded_ids
+
+    @staticmethod
+    def _left_button_down() -> bool:
+        return bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
 
     def _in_edit_mode(self) -> bool:
         for name in (
@@ -524,7 +515,6 @@ class ToolManager(QObject):
         self._ctrl_add_pending = None
         self._move_session = None
         self._select_dragging = False
-        self._grab_is_movable = True
         end_session = getattr(self.scene, "end_move_session", None)
         if callable(end_session):
             end_session()
@@ -621,8 +611,13 @@ class ToolManager(QObject):
         ハンドルのドラッグは `ToolManager` を経由せず item のイベントで進むので、
         ここでは追えない。呼び出し側は `QApplication.mouseButtons()` も併せて見ること。
         """
+        pressed = self._left_press_active
+        # 破棄したドラッグは release を待つだけなので、離れていれば（release の取りこぼし）
+        # 終わったとみなす。
+        if pressed and self._select_discarded and not self._left_button_down():
+            pressed = False
         return (
-            self._left_press_active
+            pressed
             or self._select_press_pos is not None
             or self._draw_start is not None
             or self._freehand_points is not None
@@ -736,29 +731,14 @@ class ToolManager(QObject):
     # 選択）を掴んだ場合はアームしない。
     # ------------------------------------------------------------------
     def _topmost_item_at(self, scene_pos: QPointF, event: Any = None) -> QGraphicsItem | None:
-        """`scene_pos` にある最上位の item を Qt の press ピックと同じ規則で返す。
+        """左 press が実際に渡る item を返す（`app.scene.hit.press_target_item_at`）。
 
-        実体は `app.scene.hit.topmost_item_at`（task2, 2026-09-25）: 右クリック
-        メニュー（`MainWindow._topmost_object_at`）と 1 実装を共有する——以前は
-        ここだけがデバイスpx矩形クエリ（round2 finding #3）へ移行しており、
-        右クリックメニューは厳密な 1 点クエリのままだったため、図形の縁ぎりぎり
-        では「左クリックは掴めるのに右クリックメニューは別のオブジェクトに効く」
-        （またはその逆）という食い違いが起きていた。
-
-        `button` は `event.button()` が使えるならそれを、無ければ
-        `Qt.MouseButton.LeftButton` を渡す（レビュー3巡目 finding #1）:
-        呼び出し元 `_select_press` は既にこの手前で右クリック等を弾いている
-        （`event.button() != LeftButton` なら早期 return）ため、ここに来る
-        時点の press は常に左クリックだとみなせる。テストの疑似イベントで
-        `button()` を持たない呼び方も従来どおり動くよう、無ければ Left を
-        既定にする。
+        ロック済みを飛ばすのは、Qt が press をその下の item へ流すため。arm する対象が
+        ずれると、掴めたように見えるのにモデルが動かない。
         """
-        button_getter = getattr(event, "button", None)
-        button = button_getter() if callable(button_getter) else Qt.MouseButton.LeftButton
-        return topmost_item_at(self.scene, scene_pos, event, button=button)
+        return press_target_item_at(self.scene, scene_pos, event)
 
     def _select_press(self, event: Any, scene_pos: QPointF) -> bool:
-        self._select_moved = False
         self._select_press_pos = None
         self._select_start = {}
         self._group_entry_candidate = None
@@ -771,17 +751,11 @@ class ToolManager(QObject):
             return False
         hit = self._topmost_item_at(scene_pos, event)
         obj = getattr(hit, "obj", None)
-        if obj is None or getattr(obj, "locked", False):
+        if obj is None:
             # 空白部（ラバーバンド選択の開始）またはハンドル操作: 移動をアームしない。
             return False
         if self._is_label_press(hit, obj, event, scene_pos):
             return self._press_on_label(hit, obj, event, scene_pos)
-        # round2 finding #1: 掴んだ item 自身が movable かどうかを記録する。
-        # line/arrow/connector は `ItemIsMovable=False` のため、これを掴んで
-        # 複数選択/グループをドラッグしても Qt は他の box系メンバーを動かして
-        # くれない（`_select_move` がこのフラグを見て代わりに動かす）。
-        self._grab_is_movable = bool(hit.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
-
         document = self.scene.document
         entered_group_id: int | None = None
         entered_getter = getattr(self.scene, "entered_group_id", None)
@@ -938,23 +912,8 @@ class ToolManager(QObject):
     def _promote_ctrl_add_pending(self) -> None:
         """Ctrl+press で掴んだ未選択の item を、最初の move で実際に選択し直す（finding #7）。
 
-        Qt の `QGraphicsItem::mouseMoveEvent` は最初の move イベントで
-        `movingItemsInitialPositions` のスナップショットを「現在選択されている
-        item 全部 + 押された item」から取り、その**後**に押された item を選択する。
-        `CanvasView.mouseMoveEvent` は `tool_manager.handle_mouse_move`（＝この
-        メソッドを含む select move 処理）を `super().mouseMoveEvent()`（Qt 自身の
-        処理、上記スナップショット）より**前**に呼ぶ。したがって、ここで
-        Qt より先に実際に選択してしまえば、Qt 自身がスナップショットを取る
-        時点で既に「選択されている item」に含まれ、以後の Qt のドラッグと
-        `ToolManager` の移動対象・移動セッションが同じ集合を動かすようになる。
-
-        これをしないと 2 通りの desync が起きる:
-        (1) 元から選択されていた他の item は画面上では Qt に動かされるが、
-            `_select_start`/`_select_release` の対象に入っていないためモデルへ
-            コミットされない。
-        (2) 掴んだ item がグループの一員なら `_expand_group_selection` が
-            兄弟も選択に加えるが、Qt のスナップショットには乗っていないため
-            (0, 0) + delta へ瞬間移動し、それがそのままモデルへコミットされる。
+        ここで実際に選択してから移動対象・移動セッションを作り直すので、掴んだ item と
+        元から選択されていたもの（グループなら兄弟も）が一緒に動いて確定する。
 
         素の Ctrl+click（move が一度も来ない）ではこのメソッドは一度も呼ばれない
         ため、Qt 自身の release（移動していない Ctrl+click は選択をトグルする）が
@@ -1004,9 +963,8 @@ class ToolManager(QObject):
 
         非表示メンバー（要望10 追加決定 Option A）は union box（吸着の基準・
         吸着対象）には寄与しない——不可視なので、見えている図形どうしを揃える
-        吸着の根拠にはならない。ただし `box_starts` には残す: `_select_move` の
-        「掴んだ item が非movable」経路は非表示の box系メンバーへも明示 `setPos`
-        するため（`_grab_is_movable` 分岐）、`box_starts` に無いと
+        吸着の根拠にはならない。ただし `box_starts` には残す: `_select_move` は
+        非表示の box系メンバーへも `setPos` するため、`box_starts` に無いと
         `session_snapped_position` が None を返し、その非表示メンバーだけ
         `BaseItem._maybe_snap_position` の単独判定に落ちて他メンバーと違う delta
         で独立にスナップしてしまう（剛体移動が崩れる）。
@@ -1046,29 +1004,23 @@ class ToolManager(QObject):
         }
 
     def _select_move(self, event: Any, scene_pos: QPointF) -> bool:
-        """line/arrow/connector をドラッグ中にライブ追従させる(§6.2、コネクタUX契約 §3)。
+        """選択の本体ドラッグをライブ表示へ反映する(§6.2、コネクタUX契約 §3)。
 
-        box系(x/y geom)は ItemIsMovable=True で Qt 自身がライブ移動するため
-        何もしない。line/arrow(p1/p2 geom)は ItemIsMovable=False のため、
-        ここで press からのマウス移動量を live 表示にだけ反映する（モデルは
-        書かない。確定は `_select_release` が行う）。connector 本体ドラッグも
-        同様に、固定端点のみを平行移動する live オフセットを `set_live_body_offset`
-        で反映する（接続端は図形追従を維持したまま）。box を Qt がドラッグでき
-        るよう、また単独 line/connector press 時に Qt がラバーバンド選択を開始
-        しないよう、常に `False`（非消費）を返す。
+        本体を動かすのはここだけ（`BaseItem.mouseMoveEvent` は Qt の既定ドラッグを
+        しない）。box系(x/y geom)は `setPos`、line/arrow(p1/p2 geom)は
+        `set_live_points`、connector は固定端点のみの `set_live_body_offset` で反映する
+        （接続端は図形追従を維持）。モデルは書かない（確定は `_select_release`）。
+        ラバーバンドやハンドルの move は Qt に届く必要があるので、常に `False`
+        （非消費）を返す。
 
         先頭で `_promote_ctrl_add_pending()`（finding #7）を呼ぶ: Ctrl+press で
-        未選択の item を掴んでいた場合、Qt 自身がこの move イベントを処理する
-        （`CanvasView.mouseMoveEvent` の `super().mouseMoveEvent()`）より前に
-        実際へ選択し、移動対象・移動セッションを作り直す。
+        未選択の item を掴んでいた場合、ここで実際に選択し、移動対象・移動セッションを
+        作り直す。
 
         press からの移動量が `_DRAG_START_SCREEN_PX` 未満の間は「まだクリック」
         として扱い、吸着判定・ライブ追従のいずれも行わない（finding #5）。
-        セッションがあれば delta を `(0.0, 0.0)` に固定して公開する――box系
-        メンバーは `BaseItem._maybe_snap_position` がこれを見て開始位置に留まる
-        （Qt 自身の生ドラッグを追認しない）。line/connector は `set_live_points`/
-        `set_live_body_offset` を一度も呼ばなければ press 時点のモデル座標の
-        ままなので、ここでは何もしないだけでよい。閾値を一度でも超えたら
+        セッションがあれば delta を `(0.0, 0.0)` に固定して公開する。何も `setPos` /
+        `set_live_*` しないので、item は press 時点の位置のまま。閾値を一度でも超えたら
         `_select_dragging` を latch し、以後は release まで通常のドラッグとして
         扱う（閾値付近でのちらつき防止）。
         """
@@ -1087,8 +1039,6 @@ class ToolManager(QObject):
             return False
         dx = scene_pos.x() - self._select_press_pos.x()
         dy = scene_pos.y() - self._select_press_pos.y()
-        if dx or dy:
-            self._select_moved = True
         if not self._select_dragging:
             threshold = scene_threshold(self.scene, _DRAG_START_SCREEN_PX)
             if math.hypot(dx, dy) < threshold:
@@ -1135,42 +1085,26 @@ class ToolManager(QObject):
                 if callable(update_delta):
                     update_delta((dx, dy))
                 self._clear_snap_guides()
-        document = self.scene.document
-        # 掴んだ item が movable でもセッション（吸着判定済みの delta）があれば同じ再固定を
-        # 行う（要望2）: Alt の押下/解放だけでマウスが動かないとき、Qt の既定
-        # `mouseMoveEvent` は「現在位置 + 0」の `setPos` になり、同値の `setPos` は
-        # `itemChange` を呼ばないため、delta が変わっても item が前の位置に残る。
-        # セッション経由の位置はここと `_maybe_snap_position` で同じ値になる（冪等）。
-        if not self._grab_is_movable or session is not None:
-            # round2 finding #1: 掴んだ item（line/arrow/connector）が
-            # `ItemIsMovable=False` だと、Qt の既定 `mouseMoveEvent` は
-            # box系メンバーを一切動かさない（掴んだ item 自身が movable の
-            # ときだけ選択中の item をまとめて動かす実装のため）。ここで
-            # box系メンバーへ明示的に `setPos` して埋める。`setPos` は
-            # `itemChange(ItemPositionChange)` 経由で `BaseItem.
-            # _maybe_snap_position` を通るため、セッションがあれば
-            # `session_snapped_position` が union box 吸着後の同じ delta を
-            # 返し（box を直接掴んだときと同一の経路・同一の結果）、セッションが
-            # 無ければ（吸着 OFF）None が返って proposed（= raw delta）が
-            # そのまま使われる。ライブプレビューになるので release まで
-            # 待たずに他メンバーと一緒に動いて見える。
-            for oid, geom in self._select_start.items():
-                if "x" not in geom:
-                    continue
-                target_obj = document.object_by_id(oid)
-                if target_obj is None:
-                    continue
-                target_item = self.scene.item_for(target_obj)
-                if target_item is None:
-                    continue
-                # crop/テキスト編集中などで一時的に movable を外されたメンバー
-                # は Qt 自身も動かさないので、ここでも動かさない（Qt の挙動に
-                # 合わせる。round2 finding #1 FIX 手順 2）。
-                if not (target_item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable):
-                    continue
-                target_item.setPos(geom["x"] + snap_dx, geom["y"] + snap_dy)
+        # `object_by_id` は線形探索なので、毎 move の対象ごとには呼ばない。
+        by_id = {o.id: o for o in self.scene.document.objects}
+        # box系(x/y)の移動はここの `setPos` だけが行う（`BaseItem.mouseMoveEvent` は
+        # Qt の既定ドラッグをしない）。`setPos` は `BaseItem._maybe_snap_position` を
+        # 通るので、セッションがあれば union box 吸着後の同じ delta になる。
         for oid, geom in self._select_start.items():
-            obj = document.object_by_id(oid)
+            if "x" not in geom:
+                continue
+            target_obj = by_id.get(oid)
+            if target_obj is None:
+                continue
+            target_item = self.scene.item_for(target_obj)
+            if target_item is None:
+                continue
+            # crop/テキスト編集中などで一時的に movable を外されたメンバーは動かさない。
+            if not (target_item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable):
+                continue
+            target_item.setPos(geom["x"] + snap_dx, geom["y"] + snap_dy)
+        for oid, geom in self._select_start.items():
+            obj = by_id.get(oid)
             if obj is None:
                 continue
             item = self.scene.item_for(obj)
@@ -1216,15 +1150,23 @@ class ToolManager(QObject):
         return False
 
     def _discard_uneditable_select_drag(self) -> None:
-        """ドラッグ対象が途中でロック/非表示/削除になったら、ドラッグ全体を破棄する。
+        """ドラッグ対象が途中でロック/非表示/削除になるか、押下時の幾何から変わったら、
+        ドラッグ全体を破棄する。
 
-        モデル変更・undo push はしない（Ctrl+Z でロックに戻した場合に redo 履歴を
+        幾何が変わったまま続けると（ドラッグ中の Ctrl+Z など）、押下時の古い値を旧幾何にした
+        undo が積まれる。モデル変更・undo push はしない（Ctrl+Z でロックに戻した場合に redo 履歴を
         消さないため）。選択が外れただけでは破棄しない。
         """
         document = self.scene.document
-        for oid in self._select_start:
+        for oid, start in self._select_start.items():
             obj = document.object_by_id(oid)
             if obj is None or obj.locked or (oid in self._select_visible_ids and not obj.visible):
+                break
+            if any(
+                (list(getattr(obj, key)) if isinstance(value, list) else getattr(obj, key)) != value
+                for key, value in start.items()
+                if key != "_connector"
+            ):
                 break
         else:
             return
@@ -1251,6 +1193,8 @@ class ToolManager(QObject):
 
     def _reset_qt_move_table(self) -> None:
         """Qt が持つ「ドラッグ開始時の item 位置」の表を空にする。
+
+        `BaseItem` は Qt の既定ドラッグをしないのでこの表は作られないはずで、保険。
 
         掴んだ item がドラッグ中に非表示/削除になると Qt はグラブを外し、release が
         item に届かないため表が残る。残ったままだと次のドラッグのライブ表示が
@@ -1282,7 +1226,6 @@ class ToolManager(QObject):
         self._ctrl_add_pending = None
         self._move_session = None
         self._select_dragging = False
-        self._grab_is_movable = True
         self._clear_snap_guides()
         end_session = getattr(self.scene, "end_move_session", None)
         if callable(end_session):
@@ -1342,7 +1285,6 @@ class ToolManager(QObject):
         # 上書きする。ここでリセットしないと、次に box を直接掴んで動かす前に
         # このメソッドを介さない経路（テストで直接呼ぶ等）が残っている場合に
         # 古い値が残る）。
-        self._grab_is_movable = True
         # 吸着契約 §G-4: line/arrow(自由端)・connector(固定端点) の確定は、
         # プレビューと同じ `_select_move` が最後に計算した delta を再利用する
         # （生の dx/dy を使うとプレビューは吸着していたのに確定した線だけ
@@ -1381,7 +1323,7 @@ class ToolManager(QObject):
             return False
         # 動かしたがコマンドを積まずに終わることがある。動かないクリックでは呼ばない
         # （引き直しは図形・コネクタが多い図で重い）。
-        if is_drag or self._select_moved:
+        if is_drag:
             self._reroute_after_unchanged_drag()
         document = self.scene.document
         undo_stack = self.scene.undo_stack
@@ -1489,16 +1431,12 @@ class ToolManager(QObject):
                         clear_live_points()
                 continue
             else:
-                # rect/ellipse は ItemIsMovable=True で Qt がドラッグ中に item.pos()
-                # を実際に動かすため、生マウス delta ではなく実移動量を使う。
+                # rect/ellipse。`_select_move` を通らない呼び方（`item.setPos()` を
+                # 直接呼ぶ）では item の実位置を使う。
                 item = self.scene.item_for(obj)
                 if not is_drag:
-                    # finding #5: 閾値未満の「クリック」では確定しない。吸着 ON
-                    # ならセッションが delta=(0,0) を公開しているため item.pos()
-                    # は既に old_geom と一致しているはずだが、吸着 OFF では
-                    # セッションによる位置の巻き戻しが働かず Qt の生ドラッグが
-                    # そのまま反映されている（既存の view/model 乖離バグ、
-                    # finding #5 の「side issue」）。ここで明示的に元へ戻す。
+                    # finding #5: 閾値未満の「クリック」では確定しない。item が
+                    # モデルとずれていれば戻す。
                     if item is not None:
                         sync_from_model = getattr(item, "sync_from_model", None)
                         if callable(sync_from_model):
@@ -1508,12 +1446,7 @@ class ToolManager(QObject):
                     # round2 finding #1 step3: 実ドラッグが `_select_move` を
                     # 通った（＝ `_select_dragging` が latch された）なら、
                     # プレビューと同じ確定 delta（move_dx/move_dy。セッション
-                    # ありなら吸着後、無しなら raw）から求める。掴んだ item が
-                    # 非 movable（line/arrow/connector）で box系メンバーを
-                    # `_select_move` 側で `setPos` した場合も、直接 box を
-                    # 掴んだ場合も同じ式になる（round1 #31 step3 の意図。
-                    # `item.pos()` に頼ると、box を直接掴んでいない経路で
-                    # Qt 自身が動かしていない可能性に依存してしまう）。
+                    # ありなら吸着後、無しなら raw）から求める。
                     new_x, new_y = old_geom["x"] + move_dx, old_geom["y"] + move_dy
                 elif item is not None:
                     new_x, new_y = item.pos().x(), item.pos().y()
@@ -1730,7 +1663,7 @@ class ToolManager(QObject):
             scene_pos = self._snap_draw_corner(scene_pos)
         self._cancel_preview()
         if start is None:
-            return True
+            return False
         dx = scene_pos.x() - start.x()
         dy = scene_pos.y() - start.y()
         if math.hypot(dx, dy) < _MOVE_EPS:
@@ -1890,7 +1823,9 @@ class ToolManager(QObject):
         path = self._freehand_path
         self._cancel_freehand()
         if points is None or path is None:
-            return True
+            # 下書きが無い release は消費しない（以下の作図ツールも同じ）: 図形の
+            # ダブルクリックで編集を開いたときの release が Qt に届き、グラブが外れる。
+            return False
         last = points[-1]
         if math.hypot(scene_pos.x() - last.x(), scene_pos.y() - last.y()) >= _FREEHAND_MIN_DIST:
             points.append(scene_pos)
@@ -1942,7 +1877,7 @@ class ToolManager(QObject):
         start = self._text_start
         self._text_start = None
         if start is None:
-            return True
+            return False
 
         from app.scene.items.text_item import default_text_size
 
@@ -1983,7 +1918,7 @@ class ToolManager(QObject):
         start = self._math_start
         self._math_start = None
         if start is None:
-            return True
+            return False
 
         width, height = self._math_default_size()
         obj = MathObject(
@@ -2103,7 +2038,7 @@ class ToolManager(QObject):
         self._cancel_preview()
         self._connector_source_obj = None
         if start is None:
-            return True
+            return False
 
         tgt_obj = self._pick_connectable(scene_pos) if magnet_active(self.scene) else None
         if src_obj is not None and tgt_obj is not None and src_obj.id == tgt_obj.id:

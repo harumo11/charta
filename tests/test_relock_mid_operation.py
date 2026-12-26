@@ -153,8 +153,10 @@ def _drag(w, start, delta=(30, 30)):
 
 @pytest.mark.parametrize("blocker", ["lock", "hide"])
 @pytest.mark.parametrize("kind", ["rect", "line", "connector", "multi", "group"])
-def test_body_drag_is_discarded_on_undo(win, kind, blocker):
+def test_body_drag_is_discarded_on_undo(win, kind, blocker, monkeypatch):
     w = win
+    # `_send` の疑似押下は `QApplication.mouseButtons()` に現れないので、押下中と伝える。
+    monkeypatch.setattr(w.tool_manager, "_left_button_down", lambda: True)
     target, objs, grab = _make(w, kind, blocker)
     for o in objs:
         w.scene.item_for(o).setSelected(True)

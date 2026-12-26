@@ -30,7 +30,7 @@ from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsView, QWidge
 from app.commands.commands import SetArtboardCommand
 from app.model.document import ARTBOARD_PX_MAX, artboard_with_pixel_size
 from app.scene.canvas_scene import CanvasScene
-from app.scene.hit import topmost_item_at
+from app.scene.hit import press_target_item_at
 
 # 純データ（tokens）にのみ依存する。`app.ui.theme`（QApplication 依存の `apply_theme` を
 # 含むパッケージ）を経由すると app/scene → app/ui への逆依存が不要に重くなるため。
@@ -93,7 +93,12 @@ class CanvasView(QGraphicsView):
         self._zoom: float = 1.0
         self._space_panning = False
         self._middle_panning = False
-        self._pre_pan_drag_mode = QGraphicsView.DragMode.RubberBandDrag
+        # パンを始めたボタン。None でない間の press/move/release はシーンへ配らない。
+        self._pan_button: Qt.MouseButton | None = None
+        # 別ボタンのジェスチャ中に押されたため、release まで捨てるボタン。
+        # `_swallowed` はビューの入口、`_pan_ignored` はパンの分岐が捨てたもの。
+        self._swallowed = Qt.MouseButton.NoButton
+        self._pan_ignored = Qt.MouseButton.NoButton
 
         # 紙の右下グリップ（項目10）のドラッグ状態。`_grip_drag_origin_px` が
         # None でない間だけ「ドラッグ中」（Esc/click-without-move の判定に使う）。
@@ -288,6 +293,10 @@ class CanvasView(QGraphicsView):
         （アイコン描画）もこれで揃えて抑止する。押しても反応せず、hover しても
         カーソルが変わらないのに絵だけ出ている、というアフォーダンスの嘘を防ぐため。
         """
+        return self._in_edit_mode()
+
+    def _in_edit_mode(self) -> bool:
+        """crop / SAM3 マスク / ノード編集 / テキスト編集のいずれかの最中か。"""
         return (
             self._active_crop_item() is not None
             or self._active_mask_session() is not None
@@ -458,7 +467,12 @@ class CanvasView(QGraphicsView):
 
     def cancel_grip_drag(self) -> None:
         """グリップのドラッグ中ならモデル変更なしで中止する（ドラッグ中のツール切替用）。"""
+        if self._grip_drag_origin_px is None:
+            return
         self._cancel_grip_drag()
+        # 次の mouseMove まで斜めリサイズのカーソルが残らないように、ここで戻す。
+        self._grip_hover = False
+        self.unsetCursor()
 
     def end_qt_press(self) -> None:
         """左ボタンを押したまま、Qt 側のドラッグ状態だけを終わらせる（ツール切替の破棄用）。
@@ -755,13 +769,66 @@ class CanvasView(QGraphicsView):
         return self._space_panning or self._middle_panning
 
     def _begin_temp_pan(self) -> None:
-        if self.dragMode() == QGraphicsView.DragMode.ScrollHandDrag:
-            return
-        self._pre_pan_drag_mode = self.dragMode()
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
 
     def _end_temp_pan(self) -> None:
-        self.setDragMode(self._pre_pan_drag_mode)
+        """一時パンのドラッグモードを戻す。パンのボタンを押している間は戻さない。"""
+        if self._pan_button is not None:
+            return
+        # NoDrag を経由して Qt 内部のハンドスクロール中フラグも落とす（残ると以後の
+        # ホバーで画面が流れる）。戻し先は保存値ではなく現在のツールから決める
+        # （パン中にツールが切り替わり得る）。
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self._update_drag_mode()
+
+    def _hand_scroll(
+        self,
+        event: QMouseEvent,
+        event_type: QEvent.Type,
+        button: Qt.MouseButton,
+        buttons: Qt.MouseButton,
+    ) -> None:
+        """Qt にハンドスクロールだけをさせる。シーン（item）へは何も配らない。"""
+        handler = {
+            QEvent.Type.MouseButtonPress: QGraphicsView.mousePressEvent,
+            QEvent.Type.MouseMove: QGraphicsView.mouseMoveEvent,
+            QEvent.Type.MouseButtonRelease: QGraphicsView.mouseReleaseEvent,
+        }[event_type]
+        self.setInteractive(False)
+        try:
+            handler(self, self._converted(event, event_type, button, buttons))
+        finally:
+            self.setInteractive(True)
+        event.accept()
+
+    def _finish_pan(self, event: QMouseEvent) -> None:
+        self._hand_scroll(
+            event,
+            QEvent.Type.MouseButtonRelease,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+        )
+        self._pan_button = None
+        self._middle_panning = False
+        if not self._space_panning:
+            self._end_temp_pan()
+
+    @staticmethod
+    def _converted(
+        event: QMouseEvent,
+        event_type: QEvent.Type,
+        button: Qt.MouseButton | None = None,
+        buttons: Qt.MouseButton | None = None,
+    ) -> QMouseEvent:
+        """`event` の型・ボタンを差し替えた複製を作る。"""
+        return QMouseEvent(
+            event_type,
+            event.position(),
+            event.globalPosition(),
+            event.button() if button is None else button,
+            event.buttons() if buttons is None else buttons,
+            event.modifiers(),
+        )
 
     # -- Alt による吸着の一時無効化（要望2） ----------------------------------
 
@@ -786,7 +853,9 @@ class CanvasView(QGraphicsView):
         通す。ToolManager・Qt の本体ドラッグ・ハンドルドラッグが同じ経路で再評価される
         ので、Alt の入口が 1 つで済む。release はこの時点の見た目をそのまま確定する。
         """
-        if self._last_mouse_pos is None:
+        # パン中はプレビューが無い。ボタン無しの合成 move はパンの release の
+        # 取りこぼしと読まれてパンが終わってしまう。
+        if self._last_mouse_pos is None or self._pan_button is not None:
             return
         pos = self._last_mouse_pos
         if self._left_down:
@@ -840,6 +909,12 @@ class CanvasView(QGraphicsView):
         if self._left_down and self._moved_since_press:
             others = QGuiApplication.keyboardModifiers() & ~Qt.KeyboardModifier.AltModifier
             self._reevaluate_drag_for_alt(others)
+        # Space の keyRelease も届かないので、パン状態を降ろす（ボタンを押している
+        # パンは `_end_temp_pan` が release まで続ける）。
+        if self._space_panning:
+            self._space_panning = False
+            if not self._middle_panning:
+                self._end_temp_pan()
         super().focusOutEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -873,7 +948,8 @@ class CanvasView(QGraphicsView):
         if self._handle_group_entry_key(event):
             return
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            if not self._space_panning:
+            # 左ドラッグの途中ではパンに切り替えない。
+            if not self._space_panning and not self._left_down:
                 self._space_panning = True
                 self._begin_temp_pan()
             event.accept()
@@ -1218,6 +1294,7 @@ class CanvasView(QGraphicsView):
             or self._active_node_edit_item() is not None
             or self._active_text_edit_item() is not None
             or self._grip_drag_origin_px is not None
+            or self._pan_button is not None  # パンは `is_interacting()` に現れない
         ):
             event.ignore()
             return
@@ -1283,28 +1360,50 @@ class CanvasView(QGraphicsView):
 
     # -- マウス: tool_manager への委譲 ---------------------------------------
 
+    # ボタンは 1 つずつ扱う: 先に押したボタンのジェスチャが終わるまで、別のボタンの
+    # press/release はどこにも配らず、move/release の `buttons` からも外す。
+    # その内側で、中ボタンと Space+左はパンとして分岐する。
+
+    def _swallow_second_button(self, event: QMouseEvent) -> bool:
+        """別ボタンのジェスチャの途中に来た press なら捨てて True。"""
+        held = event.buttons() & ~event.button()
+        self._swallowed &= held  # 実際に押されていないものは忘れる（release の取りこぼし）
+        if not held & ~self._swallowed:
+            return False
+        self._swallowed |= event.button()
+        event.accept()
+        return True
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._swallow_second_button(event):
+            return
+        pan = self._pan_button
+        if pan is not None:
+            if event.button() != pan and event.buttons() & pan:
+                self._pan_ignored |= event.button()
+                event.accept()
+                return
+            self._finish_pan(event)  # release の取りこぼし
+        middle = event.button() == Qt.MouseButton.MiddleButton
+        if middle or (event.button() == Qt.MouseButton.LeftButton and self._space_panning):
+            if middle and (self._left_down or event.buttons() & ~Qt.MouseButton.MiddleButton):
+                self._pan_ignored |= event.button()  # 左/右のドラッグ中はパンを始めない
+                event.accept()
+                return
+            self._last_mouse_pos = event.position()
+            if middle:
+                self._middle_panning = True
+            self._pan_button = event.button()
+            self._begin_temp_pan()
+            left = Qt.MouseButton.LeftButton
+            self._hand_scroll(event, QEvent.Type.MouseButtonPress, left, left)
+            return
         self._sync_snap_bypass(event.modifiers())
         self._last_mouse_pos = event.position()
         if event.button() == Qt.MouseButton.LeftButton:
             self._left_down = True
             self._press_pos = event.position()
             self._moved_since_press = False
-        if event.button() == Qt.MouseButton.MiddleButton:
-            self._middle_panning = True
-            self._begin_temp_pan()
-            fake = QMouseEvent(
-                QEvent.Type.MouseButtonPress,
-                event.position(),
-                event.globalPosition(),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
-                event.modifiers(),
-            )
-            super().mousePressEvent(fake)
-            event.accept()
-            return
-
         if self._commit_text_edit_on_outside_press(event):
             return
 
@@ -1334,21 +1433,60 @@ class CanvasView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        """ダブルクリックを tool_manager へ委譲する（curve ツールの下書き確定用）。
+        """編集を開くダブルクリック以外は、2 回目の press も普通の press として扱う。
 
-        素通しして `QGraphicsView` の既定処理まで落ちると、curve ツール選択中でも
-        直下のアイテムへダブルクリックが配送され得る（`ImageItem.begin_crop` 等の
-        誤爆を招く）ため、`tool_manager` が消費すればここで終える。
+        `QGraphicsView` の既定処理へ素通しすると、`ToolManager` が arm していないのに
+        Qt が item を掴んで動かし始め、画面とモデルが食い違う。
         """
-        if self.tool_manager is not None:
-            scene_pos = self.mapToScene(event.pos())
-            if self.tool_manager.handle_mouse_double_click(event, scene_pos):
+        if self._swallow_second_button(event):
+            return
+        tm = self.tool_manager
+        # 中ボタンと Space+左はパン（`ToolManager` より先に分岐する）。
+        panning = self.is_panning or event.button() == Qt.MouseButton.MiddleButton
+        if not panning and tm is not None:
+            if tm.handle_mouse_double_click(event, self.mapToScene(event.pos())):
                 event.accept()
                 return
-        if self._double_click_on_label(event):
+        if not panning and not self._in_edit_mode() and self._double_click_on_label(event):
             event.accept()
             return
-        super().mouseDoubleClickEvent(event)
+        if self._double_click_opens_editor(event):
+            super().mouseDoubleClickEvent(event)
+            return
+        self.mousePressEvent(self._converted(event, QEvent.Type.MouseButtonPress))
+        event.accept()
+
+    def _double_click_opens_editor(self, event: QMouseEvent) -> bool:
+        """このダブルクリックを item に配る（編集を開く・本文の単語選択）なら True。"""
+        if event.button() != Qt.MouseButton.LeftButton or self.is_panning:
+            return False
+        scene = self.scene()
+        if scene is None:
+            return False
+        hit = press_target_item_at(scene, self.mapToScene(event.pos()), event)
+        if hit is None:
+            return False
+        text_item = self._active_text_edit_item()
+        if text_item is not None:
+            return _belongs_to(hit, text_item)
+        if self._in_edit_mode():
+            return False
+        if getattr(hit, "role", None) is not None:  # ハンドル
+            return False
+        obj = getattr(hit, "obj", None)
+        if obj is None:
+            return False
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier and obj.type in (
+            "line",
+            "arrow",
+            "connector",
+        ):
+            return False
+        return any(
+            "mouseDoubleClickEvent" in cls.__dict__
+            for cls in type(hit).__mro__
+            if cls.__module__.startswith("app.")
+        )
 
     def _double_click_on_label(self, event: QMouseEvent) -> bool:
         """線のラベルの掴み用 item の上の左ダブルクリックなら、ラベル欄への移動を要求する。
@@ -1375,18 +1513,8 @@ class CanvasView(QGraphicsView):
         scene = self.scene()
         if scene is None:
             return None
-        top = topmost_item_at(
-            scene, self.mapToScene(event.pos()), event, button=Qt.MouseButton.LeftButton
-        )
-        if getattr(getattr(top, "obj", None), "locked", False):
-            # ロック済みの図形は press を無視して下へ流す（ドラッグは下のラベルに届く）。
-            # カーソルとダブルクリックも同じ相手にそろえる。
-            for item in self.items(event.pos()):
-                if getattr(getattr(item, "obj", None), "locked", False):
-                    continue
-                if item.acceptedMouseButtons() & Qt.MouseButton.LeftButton:
-                    top = item
-                    break
+        # カーソルとダブルクリックは、ドラッグが届く相手にそろえる。
+        top = press_target_item_at(scene, self.mapToScene(event.pos()), event)
         return top if getattr(top, "role", None) == "label" else None
 
     def note_label_hover(self, grab: QGraphicsItem | None) -> None:
@@ -1413,6 +1541,24 @@ class CanvasView(QGraphicsView):
         self.note_label_hover(self._label_grab_at(event))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        swallowed = self._swallowed
+        if swallowed != Qt.MouseButton.NoButton and event.buttons() & swallowed:
+            buttons = event.buttons() & ~swallowed
+            self._route_mouse_move(self._converted(event, QEvent.Type.MouseMove, buttons=buttons))
+            event.accept()
+            return
+        self._route_mouse_move(event)
+
+    def _route_mouse_move(self, event: QMouseEvent) -> None:
+        pan = self._pan_button
+        if pan is not None:
+            if event.buttons() & pan:
+                self._last_mouse_pos = event.position()
+                self.cursor_moved.emit(self.mapToScene(event.pos()))
+                left = Qt.MouseButton.LeftButton
+                self._hand_scroll(event, QEvent.Type.MouseMove, Qt.MouseButton.NoButton, left)
+                return
+            self._finish_pan(event)  # release の取りこぼし
         self._sync_snap_bypass(event.modifiers())
         self._last_mouse_pos = event.position()
         if (
@@ -1440,19 +1586,6 @@ class CanvasView(QGraphicsView):
             self._moved_since_press = True
         # ステータスバーの座標表示用（軽量な QLabel 更新のみが受け手のためスロットリングしない）。
         self.cursor_moved.emit(self.mapToScene(event.pos()))
-
-        if self._middle_panning:
-            fake = QMouseEvent(
-                QEvent.Type.MouseMove,
-                event.position(),
-                event.globalPosition(),
-                Qt.MouseButton.NoButton,
-                Qt.MouseButton.LeftButton,
-                event.modifiers(),
-            )
-            super().mouseMoveEvent(fake)
-            event.accept()
-            return
 
         if self._grip_drag_origin_px is not None:
             if event.buttons() & Qt.MouseButton.LeftButton:
@@ -1494,6 +1627,29 @@ class CanvasView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        swallowed = self._swallowed
+        if swallowed & event.button():
+            self._swallowed &= ~event.button()
+            event.accept()
+            return
+        if event.buttons() & swallowed:
+            # 残っているボタンは見せない（Qt のグラブが外れるように）。
+            buttons = event.buttons() & ~swallowed
+            self._route_mouse_release(
+                self._converted(event, QEvent.Type.MouseButtonRelease, buttons=buttons)
+            )
+            event.accept()
+            return
+        self._route_mouse_release(event)
+
+    def _route_mouse_release(self, event: QMouseEvent) -> None:
+        if self._pan_button is not None and event.button() == self._pan_button:
+            self._finish_pan(event)
+            return
+        if self._pan_ignored & event.button():
+            self._pan_ignored &= ~event.button()
+            event.accept()
+            return
         # release は「最後に画面に見えていたプレビュー」と同じ吸着状態で確定する
         # （§9.1: プレビューと確定は同じ結果）。release イベント自身の修飾キーでは
         # 切り替えない——Alt の押下/解放は key イベントで既にプレビューへ反映済み。
@@ -1506,22 +1662,6 @@ class CanvasView(QGraphicsView):
             self._sync_snap_bypass(event.modifiers())
 
     def _dispatch_mouse_release(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.MiddleButton and self._middle_panning:
-            fake = QMouseEvent(
-                QEvent.Type.MouseButtonRelease,
-                event.position(),
-                event.globalPosition(),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.NoButton,
-                event.modifiers(),
-            )
-            super().mouseReleaseEvent(fake)
-            self._middle_panning = False
-            if not self._space_panning:
-                self._end_temp_pan()
-            event.accept()
-            return
-
         if self._grip_drag_origin_px is not None and event.button() == Qt.MouseButton.LeftButton:
             self._commit_grip_drag()
             # release 位置がまだグリップ上なら hover/カーソルを保ったままにする

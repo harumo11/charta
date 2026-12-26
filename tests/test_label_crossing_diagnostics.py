@@ -9,6 +9,7 @@ import pytest
 from app.agent import diagnose
 from app.agent.api import AgentAPI
 from app.export.line_label import model_label_box
+from app.graphics import diagnostics
 from app.model.document import Artboard, Document
 from app.model.objects import new_object
 from app.ui.main_window import MainWindow
@@ -249,6 +250,8 @@ def test_a_see_through_label_is_not_moved_onto_a_shape() -> None:
     # 図形が無いときの移し先の右半分に、はみ出す形で図形を置く。
     rx, ry, rw, rh = x + w / 2.0, y - 20.0, w, h + 40.0
     _add(doc, "rect", x=rx, y=ry, width=rw, height=rh)
+    # 図形は最背面に置く（手前だと線が隠れ、所見そのものが出ない）。
+    doc.objects.insert(0, doc.objects.pop())
     bx, by, bw, bh = suggested_box(doc, label)
     assert min(bx + bw, rx + rw) - max(bx, rx) <= 1.0 or min(by + bh, ry + rh) - max(by, ry) <= 1.0
 
@@ -272,8 +275,8 @@ def test_no_suggestion_when_every_position_is_crossed(background: str | None) ->
     assert all("corrected_call" not in f for f in crossing)
 
 
-def test_no_fallback_to_the_current_size_while_the_text_is_being_enlarged() -> None:
-    """いまの寸法でだけ空く隙間へ移すと、同時に送る文字の拡大で段 0 でなくなる。"""
+def test_a_text_that_cannot_be_enlarged_is_still_moved_at_its_current_size() -> None:
+    """大きくした文字の置き場が無ければ small_text は案なしで、重なりはいまの寸法で直す。"""
     doc = Document(artboard=Artboard(width_px=600, height_px=300))
     doc.artboard.physical.width_mm = 50.0  # 18px の文字は 6pt に満たない
     label = _add(doc, "line", p1=[0, 150], p2=[600, 150], label="abcdefgh", label_font_size=18)
@@ -283,20 +286,24 @@ def test_no_fallback_to_the_current_size_while_the_text_is_being_enlarged() -> N
     while x < 600.0:
         _add(doc, "line", p1=[x, 0], p2=[x, 300])
         x += pitch
-    # 掛かるものの無い別のラベル。探索の持ち分は未探索のラベル数で割るので、1 本だけだと
-    # 2 回目の探索ができず、落とし戻しの有無が結果に出ない。
-    for k in range(3):
-        left = 300.0 - 3 * pitch + (k + 1) * pitch + 4.0
-        _add(doc, "line", p1=[left, 40], p2=[left + 30, 40], label="i", label_font_size=18)
 
-    def calls(checks: tuple[str, ...]) -> list[bool]:
-        diagnose.invalidate_cache()
-        findings, snapshot = diagnose.collect_detailed(doc, checks)
-        enriched = diagnose.with_suggestions(findings, snapshot)
-        return ["corrected_call" in f for f in enriched if "other_part" in f]
+    diagnose.invalidate_cache()
+    findings, snapshot = diagnose.collect_detailed(doc, ("overlap", "small_text"))
+    enriched = diagnose.with_suggestions(findings, snapshot)
+    small = [f for f in enriched if f["code"] == "small_text"]
+    crossing = [f for f in enriched if "other_part" in f]
+    assert small and all("corrected_call" not in f for f in small)
+    assert crossing and all("corrected_call" in f for f in crossing)
+    _apply_first(label, crossing)
+    assert _findings(doc) == []
 
-    assert calls(("overlap",)) and all(calls(("overlap",)))
-    assert calls(("overlap", "small_text")) and not any(calls(("overlap", "small_text")))
+
+def _apply_first(label: Any, findings: list[dict[str, Any]]) -> None:
+    item = findings[0]["corrected_call"]["arguments"]["items"][0]
+    assert item["id"] == label.id
+    for key, value in item.items():
+        if key != "id":
+            setattr(label, key, value)
 
 
 def test_a_labelled_line_of_zero_width_still_reports_its_label() -> None:
@@ -339,3 +346,248 @@ def test_two_labels_moved_by_one_critique_do_not_take_the_same_place(window: Any
     for call in calls:
         api.update_objects(**call["arguments"])
     assert api.critique(checks=["overlap"])["findings"] == []
+
+
+# -- 縁をかすめる線 ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("side", ["top", "bottom", "left", "right"])
+@pytest.mark.parametrize("depth, expected", [(0.0, 0), (0.9, 0), (1.0, 0), (1.2, 1)])
+def test_a_parallel_line_must_reach_into_the_label(side: str, depth: float, expected: int) -> None:
+    """箱の縁に沿う線は、縁に沿った長さではなく、入った深さで判定する。"""
+    doc = Document()
+    a = _labeled(doc)
+    x, y, w, h = model_label_box(doc, a)
+    b = _add(doc, "line", p1=[0, 0], p2=[1, 1], stroke_width=3)
+    reach = b.stroke_width / 2.0 - depth  # 箱の縁から線の中心まで
+    at = {"top": y - reach, "bottom": y + h + reach, "left": x - reach, "right": x + w + reach}
+    if side in ("top", "bottom"):
+        b.p1, b.p2 = [0, at[side]], [1200, at[side]]
+    else:
+        b.p1, b.p2 = [at[side], 0], [at[side], 1000]
+    assert len(_findings(doc)) == expected
+
+
+# -- 見た目が変わらない線は出さない ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({}, []),
+        ({"fill": None, "stroke": "#000000"}, ["covers"]),
+        ({"type": "ellipse"}, ["covers"]),
+        ({"rotation": 10}, ["covers"]),
+        ({"opacity": 0.5}, ["covers"]),
+        ({"width": 70}, ["covers"]),  # 箱の中の線を覆いきらない
+    ],
+)
+def test_a_line_hidden_under_a_shape_is_not_reported(
+    extra: dict[str, Any], expected: list[str]
+) -> None:
+    doc = Document()
+    _vertical(doc)
+    values = {"x": 400.0, "y": 400.0, "width": 300.0, "height": 200.0, **extra}
+    _add(doc, values.pop("type", "rect"), **values)
+    _labeled(doc)
+    assert [f["relation"] for f in _findings(doc)] == expected
+
+
+def test_a_shape_under_the_line_does_not_hide_it() -> None:
+    doc = Document()
+    _add(doc, "rect", x=400, y=400, width=300, height=200)
+    _vertical(doc)
+    _labeled(doc)
+    assert [f["relation"] for f in _findings(doc)] == ["covers"]
+
+
+def test_a_shape_over_the_label_hides_the_line_that_strikes_it() -> None:
+    doc = Document()
+    _labeled(doc)
+    _vertical(doc)
+    _add(doc, "rect", x=400, y=400, width=300, height=200)
+    assert _findings(doc) == []
+
+
+def test_a_cut_out_image_and_round_corners_do_not_count_as_hiding() -> None:
+    values: dict[str, Any] = {
+        "id": 1,
+        "name": "",
+        "box": (0.0, 0.0, 100.0, 100.0),
+        "rotation": 0.0,
+        "opacity": 1.0,
+        "visible": True,
+        "z_index": 1,
+        "fill": "#FFFFFF",
+    }
+    snap = diagnostics.ObjectSnapshot
+    assert snap(type="image", **values).hiding_box == (0.0, 0.0, 100.0, 100.0)
+    assert snap(type="image", cut_out=True, **values).hiding_box is None
+    x, y, w, h = snap(type="rect", corner_radius=20.0, **values).hiding_box
+    assert x == y > 5.0 and w == h < 90.0
+
+
+@pytest.mark.parametrize("extra", [{"label_background": None}, {"opacity": 0.5}])
+def test_a_line_in_front_on_the_same_route_is_silent_for_a_see_through_label(
+    extra: dict[str, Any],
+) -> None:
+    doc = Document()
+    _labeled(doc, **extra)
+    _add(doc, "arrow", p1=[900, 500], p2=[200, 500])
+    assert _findings(doc) == []
+
+
+@pytest.mark.parametrize("extra", [{"visible": False}, {"opacity": 0.0}])
+def test_the_label_of_a_line_that_is_not_drawn_is_ignored(extra: dict[str, Any]) -> None:
+    doc = Document()
+    _labeled(doc, **extra)
+    _vertical(doc)
+    assert _findings(doc) == []
+
+
+def test_a_line_slightly_off_the_own_route_is_covered() -> None:
+    doc = Document()
+    _add(doc, "line", p1=[200, 501.7], p2=[900, 501.7])
+    _labeled(doc)
+    assert [f["relation"] for f in _findings(doc)] == ["covers"]
+
+
+def test_a_line_that_leaves_the_own_route_inside_the_label_is_covered() -> None:
+    """途中まで同じ経路でも、箱の中で 10px ほど離れれば隠していると言う。"""
+    doc = Document()
+    b = _add(
+        doc,
+        "connector",
+        source_point=[200, 500],
+        target_point=[980, 700],  # 中点 x = 590（箱の中）で下へ折れる
+        routing="orthogonal",
+    )
+    a = _labeled(doc)
+    height = model_label_box(doc, a)[3]
+    a.label_offset = [0.0, 10.0 - height / 2.0]  # 箱の下端は線の 10px 下
+    assert [(f["other_id"], f["relation"]) for f in _findings(doc)] == [(b.id, "covers")]
+
+
+def test_the_same_route_is_measured_with_the_whole_box() -> None:
+    """同じ経路かどうかは、許容量で縮めていない箱の中の全区間で決める。"""
+    doc = Document()
+    a = _labeled(doc)
+    height = model_label_box(doc, a)[3]
+    a.label_offset = [0.0, height / 2.0 - 1.1]  # 箱の上端は線の 1.1px 上
+    a.label_position = 0.5
+    line = _add(
+        doc,
+        "connector",
+        source_point=[200, 500],
+        target_point=[800, 498],  # x = 500 で 2px 上へずれ、箱の上の縁に沿って走る
+        routing="orthogonal",
+    )
+    doc.objects.reverse()
+    assert [(f["other_id"], f["relation"]) for f in _findings(doc)] == [(line.id, "covers")]
+
+
+def test_enlarging_a_see_through_label_avoids_a_neighbouring_line() -> None:
+    doc = Document()
+    doc.artboard.physical.width_mm = 100.0  # 18px の文字は 6pt に満たない
+    a = _labeled(doc, label_font_size=18, label_background=None)
+    _x, y, _w, h = model_label_box(doc, a)
+    _add(doc, "line", p1=[200, y - 4.0], p2=[900, y - 4.0])
+    diagnose.invalidate_cache()
+    findings, snapshot = diagnose.collect_detailed(doc, ("overlap", "small_text"))
+    assert [f["code"] for f in findings] == ["small_text"]
+    item = diagnose.with_suggestions(findings, snapshot)[0]["corrected_call"]["arguments"]["items"]
+    for key, value in item[0].items():
+        if key != "id":
+            setattr(a, key, value)
+    assert model_label_box(doc, a)[3] > h
+    assert _findings(doc) == []
+
+
+# -- 移し先 -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "kind, expected",
+    [("panel", True), ("front", False), ("text", False), ("beside", False)],
+)
+def test_where_a_label_may_be_moved_inside_a_shape(kind: str, expected: bool) -> None:
+    """内側へ移してよいのは、自分の線が通る、手前でも文字でもない図形だけ。
+
+    自分の線の近くを丸ごと 1 つの図形で覆い、移し先が出るかを見る。
+    """
+    doc = Document()
+    area = {"x": 0.0, "y": 0.0, "width": 1200.0, "height": 1000.0}
+    if kind == "panel":
+        _add(doc, "rect", **area)
+    elif kind == "text":
+        _add(doc, "text", text="paragraph", **area)
+    elif kind == "beside":
+        _add(doc, "rect", x=0.0, y=0.0, width=1200.0, height=496.0)
+        _add(doc, "rect", x=0.0, y=504.0, width=1200.0, height=496.0)
+    label = _labeled(doc)
+    if kind == "front":
+        _add(doc, "rect", **area)
+    _vertical(doc)
+    calls = [f for f in _suggestions(doc) if "corrected_call" in f]
+    assert bool(calls) is expected
+    if kind == "beside":
+        return
+    if expected:
+        _apply_first(label, calls)
+        assert _findings(doc) == []
+
+
+@pytest.mark.parametrize("reach, expected", [(160, False), (8, True)])
+def test_a_label_is_not_moved_far_from_its_line(reach: int, expected: bool) -> None:
+    """線の近くが別の線で埋まっていたら、遠く（図形の脇）が空いていても案を出さない。"""
+    doc = Document()
+    _labeled(doc)
+    _vertical(doc)
+    for offset in range(8, reach, 14):
+        _add(doc, "line", p1=[0, 500 - offset], p2=[1920, 500 - offset])
+        _add(doc, "line", p1=[0, 500 + offset], p2=[1920, 500 + offset])
+    _add(doc, "rect", x=300, y=720, width=500, height=60)  # この脇にも移し先の候補ができる
+    crossing = _suggestions(doc)
+    assert crossing
+    assert any("corrected_call" in f for f in crossing) is expected
+
+
+def test_the_front_label_is_moved_when_the_back_one_has_no_room() -> None:
+    doc = Document()
+    back = _labeled(doc, y=200.0, label="a long long long label")
+    for offset in range(14, 160, 14):
+        _add(doc, "line", p1=[0, 200 - offset], p2=[1920, 200 - offset])
+        _add(doc, "line", p1=[0, 200 + offset], p2=[1920, 200 + offset])
+    front = _labeled(doc, y=800.0, label="b", label_offset=[0, -600])
+    finding = next(f for f in _suggestions(doc) if f["other_part"] == "label")
+    assert (finding["id"], finding["other_id"]) == (back.id, front.id)
+    call = finding["corrected_call"]
+    assert call["arguments"]["items"][0]["id"] == front.id
+    assert str(front.id) in call["note"]
+    _apply_first(front, [finding])
+    assert not [f for f in _findings(doc) if f["other_part"] == "label"]
+
+
+@pytest.mark.parametrize("y", [10.0, 500.0])
+def test_a_fallback_position_keeps_off_a_label_already_moved(
+    monkeypatch: pytest.MonkeyPatch, y: float
+) -> None:
+    """何にも掛からない位置が無いときの移し先も、先に決めた移し先には重ねない。"""
+    monkeypatch.setattr(diagnose._LabelPlanner, "_search_unobstructed", lambda *a: None)
+    doc = Document()
+    rect = {"x": 500.0, "y": y - 10.0, "width": 100.0, "height": 40.0}
+    lines = [_labeled(doc, y=y), _labeled(doc, y=y + 1.0)]
+    _add(doc, "rect", **rect)
+    doc.objects.insert(0, doc.objects.pop())
+    diagnose.invalidate_cache()
+    findings, snapshot = diagnose.collect_detailed(doc, ("overlap", "clipped"))
+    for finding in diagnose.with_suggestions(findings, snapshot):
+        if "corrected_call" not in finding:
+            continue
+        item = finding["corrected_call"]["arguments"]["items"][0]
+        line = next(o for o in lines if o.id == item["id"])
+        line.label_position, line.label_offset = item["label_position"], item["label_offset"]
+    first, second = (model_label_box(doc, o) for o in lines)
+    assert min(first[0] + first[2], second[0] + second[2]) - max(first[0], second[0]) <= 1.0 or (
+        min(first[1] + first[3], second[1] + second[3]) - max(first[1], second[1]) <= 1.0
+    )

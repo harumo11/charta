@@ -665,6 +665,8 @@ class MainWindow(QMainWindow):
             action.setChecked(name == "select")
             action.setShortcut(QKeySequence(key))
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            # 押しっぱなしの自動リピートが作図中・ドラッグ中の操作を破棄しないように。
+            action.setAutoRepeat(False)
             action.setToolTip(f"{label} ({key})")
             action.triggered.connect(lambda _checked=False, n=name: self.tool_manager.set_tool(n))
             group.addAction(action)

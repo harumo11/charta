@@ -437,8 +437,9 @@ def render_canvas(
     occluded（遮蔽）/ text_overflow（文字あふれ）/ low_contrast（低コントラスト）/
     small_text（出力実寸で小さすぎる文字）/ invisible（塗りも線も無く不可視な
     rect/ellipse/curve）。
-    **診断だけが目的なら `critique` のほうが安い**（PNG を書き出さず、各所見に
-    `corrected_call` が付く）。ここの `warnings` は PNG を見るついでに拾う位置づけ。"""
+    **診断だけが目的なら `critique` のほうが安い**（PNG を書き出さず、直し方がある
+    所見には `corrected_call` が付く）。ここの `warnings` には `corrected_call` は
+    付かない（PNG を見るついでに拾う位置づけ）。"""
     return _call(
         "render",
         source=source,
@@ -475,6 +476,15 @@ def critique(
     他の線・他のラベルに掛かるものも含む。所見には `corrected_call`
     （`move_objects` / `update_objects` / `order_objects` のいずれか、
     そのまま送れる形）が付く（収束する直し方が無い所見には付かない）。
+
+    ラベルの重なり（`code='overlap'`, `part='label'`）は、相手が図形なら
+    `other_part` が無い。`other_part='line'` は他の線で、`relation='struck'` は
+    文字の上を線が通る、`'covers'` はラベルが線を隠す。`other_part='label'` は
+    他のラベル（1 組 1 件、`id` は奥の方。案は手前の `other_id` を動かすことがある）。
+    ラベルの所見に `corrected_call` が無いのは、自分の線の近くに何にも掛からない
+    位置（small_text なら大きくした文字の置き場）が無いとき。相手の線のアンカーや
+    経路を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
+    どれかで直す。密な図では `ids` / `checks` で絞る。
     **描いた直後にこれを 1 回呼ぶ方が `render_canvas` で目視するより安く、
     判定もぶれない。**
 

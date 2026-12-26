@@ -13,6 +13,7 @@ from PySide6.QtCore import QPointF, QRectF, Signal
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
+    QGraphicsSceneMouseEvent,
     QStyleOptionGraphicsItem,
     QWidget,
 )
@@ -160,6 +161,18 @@ class BaseItem(StableBoundsMixin, QGraphicsObject):
         self._sync_handle_layer()
 
     # ------------------------------------------------------------------
+    # マウス
+    # ------------------------------------------------------------------
+    def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        """Qt の既定ドラッグ（`ItemIsMovable`）を使わない。
+
+        本体の移動は `ToolManager._select_move` が対象を `setPos` して行う。既定ドラッグは
+        ToolManager が把握していない item（ドラッグ中の Ctrl+D でできた複製など）も
+        動かし、画面とモデルが食い違う。
+        """
+        event.accept()
+
+    # ------------------------------------------------------------------
     # itemChange
     # ------------------------------------------------------------------
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
@@ -198,7 +211,7 @@ class BaseItem(StableBoundsMixin, QGraphicsObject):
         """所有者の移動・回転・変形・表示切替・シーン入りにハンドルを追従させる。
 
         ハンドルは所有者の子ではなく最前面レイヤーのトップレベル item なので、Qt の
-        子の自動追従が効かない。本体ドラッグ（`ItemIsMovable`）中も、ここが毎 move で
+        子の自動追従が効かない。本体ドラッグ中も、ここが毎 move で
         ハンドルを所有者へ張り付かせる。サブクラスは所有者の子オーバーレイ
         （crop 矩形・曲線ノード）のハンドルも追従させるため override する。
         """
@@ -215,8 +228,8 @@ class BaseItem(StableBoundsMixin, QGraphicsObject):
 
         `_syncing` 中（モデル→ビュー同期による setPos）や scene 未接続時は
         素通りする（None を返し、呼び出し元は元の value をそのまま使う）。
-        line/connector は `ItemIsMovable` を持たないため、この経路は
-        矩形系ドラッグ移動時のみ実質的に働く。
+        line/connector は `pos()` を動かさないため、この経路は
+        矩形系のドラッグ移動（`ToolManager` の `setPos`）でのみ働く。
 
         `_resizing` 中（ハンドルの begin_drag〜end_drag 間、`set_live_rect` が
         原点を動かすリサイズで `setPos` を呼ぶ経路）も素通りする。ここで
@@ -251,10 +264,8 @@ class BaseItem(StableBoundsMixin, QGraphicsObject):
             if snapped_session is not None:
                 return QPointF(snapped_session[0], snapped_session[1])
         # Alt バイパス中（`snap_bypassed`）は単独アイテムの吸着判定をしない（要望2）。
-        # セッション経由の位置は上で返す: `ToolManager._select_move` が Alt 中は生の delta
-        # を公開するので、Qt の増分移動（現在位置 + 差分）に任せると、Alt を押す/離す前の
-        # 吸着後の位置からの増分になって生の位置とずれる。セッションが無いときだけ None
-        # （提案位置のまま）。
+        # セッション経由の位置は上で返す（`ToolManager._select_move` が Alt 中は生の delta
+        # を公開する）。セッションが無いときだけ None（提案位置のまま）。
         if not guides_active(scene):
             return None
         if self.isSelected() and len(scene.selectedItems()) > 1:

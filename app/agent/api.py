@@ -681,6 +681,16 @@ class AgentAPI:
         他の線・他のラベルに掛かるものも含む。所見には `corrected_call`
         （`move_objects` / `update_objects` / `order_objects` のいずれか、
         そのまま送れる形）が付く（収束する直し方が無い所見には付かない）。
+
+        ラベルの重なり（`code='overlap'`, `part='label'`）は、相手が図形なら
+        `other_part` が無い。`other_part='line'` は他の線で、`relation='struck'` は
+        文字の上を線が通る、`'covers'` はラベルが線を隠す。`other_part='label'` は
+        他のラベル（1 組 1 件、`id` は奥の方。案は手前の `other_id` を動かすことがある）。
+        ラベルの所見に `corrected_call` が無いのは、自分の線の近くに何にも掛からない
+        位置（small_text なら大きくした文字の置き場）が無いとき。相手の線のアンカーや
+        経路を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
+        どれかで直す。密な図では `ids` / `checks` で絞る。
+
         `checks` に渡せる名前は offscreen / clipped /
         degenerate / overlap / occluded / text_overflow / low_contrast /
         small_text / invisible（`app.graphics.diagnostics.CHECK_NAMES` と同じ）。
