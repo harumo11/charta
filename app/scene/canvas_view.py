@@ -501,6 +501,17 @@ class CanvasView(QGraphicsView):
                 Qt.KeyboardModifier.NoModifier,
             )
         )
+        self._drop_item_cursor()
+
+    def _drop_item_cursor(self) -> None:
+        """作図ツールで viewport に残る item のカーソルを戻す（パン中の手は残す）。
+
+        `end_qt_press` とズームは Qt に move を配らせ、Qt はその位置の item のカーソルを
+        viewport に付ける。作図ツールは以後の move を消費するので Qt が戻せない。
+        """
+        tm = self.tool_manager
+        if tm is not None and tm.current_tool() != "select" and not self.is_panning:
+            self.viewport().unsetCursor()
 
     def _update_grip_cursor(self, pos: QPoint) -> None:
         """グリップ上でカーソルを SizeFDiag に切り替える（外れたら既定へ戻す）。"""
@@ -700,6 +711,7 @@ class CanvasView(QGraphicsView):
             return
         self._zoom = new_zoom
         self.scale(actual_factor, actual_factor)
+        self._drop_item_cursor()
         self._refresh_selected_handles()
         self.zoom_changed.emit(self._zoom)
 

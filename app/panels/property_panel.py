@@ -1803,7 +1803,7 @@ class PropertyPanel(QWidget):
             def on_changed(
                 value: float, spin: QDoubleSpinBox = spin, axis_index: int = axis_index
             ) -> None:
-                if self._rebuilding:
+                if self._rebuilding or not self._targets_alive(objs):
                     return
                 old_origin = group_origin()
                 delta = value - old_origin[axis_index]
@@ -1837,6 +1837,15 @@ class PropertyPanel(QWidget):
             row = self._add_row(GROUP_GEOMETRY, label_widget, spin)
             self._register_key(key, row, spin, label_widget, GROUP_GEOMETRY)
             self._updaters.append(update_widget)
+
+    def _targets_alive(self, objs: list[BaseObject]) -> bool:
+        """フォーム構築時に閉じ込めた `objs` が、全部まだ document にあるか。
+
+        選択が残る除去ではフォームの作り直しが次のイベントループになるので、その間の
+        確定（フォーカス移動など）は丸ごと捨てる。
+        """
+        alive = {id(o) for o in self.scene.document.objects}
+        return all(id(o) in alive for o in objs)
 
     def _make_multi_widget(self, objs: list[BaseObject], spec: PropSpec) -> QWidget:
         if spec.kind == "number":
@@ -1894,6 +1903,8 @@ class PropertyPanel(QWidget):
             # （`continue` で飛ばさず）new==old のエントリとして含める——
             # 混在選択から始まった最初のティックでメンバー集合が変わると、
             # 以後のティックとマージできなくなる。
+            if not self._targets_alive(objs):
+                return
             entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
             for o in objs:
                 value = values_for(o)
@@ -1979,6 +1990,8 @@ class PropertyPanel(QWidget):
             sync_widget()
 
             def commit(values_for: Callable[[float], float], axis: int = axis) -> None:
+                if not self._targets_alive(objs):
+                    return
                 entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
                 for o in objs:
                     old_value = list(getattr(o, spec.key))
@@ -2053,6 +2066,8 @@ class PropertyPanel(QWidget):
             # `_make_multi_number_widget` と同じ理由・同じ規則
             # （レビュー3巡目 finding #8。`kind=="int"` を使う PropSpec は現状
             # 無いため実質未到達だが、number 側と対称に保つ）。
+            if not self._targets_alive(objs):
+                return
             entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
             for o in objs:
                 new_values: dict[str, Any] = {spec.key: values_for(o)}
@@ -2114,6 +2129,8 @@ class PropertyPanel(QWidget):
         sync_widget()
 
         def on_chosen(new_value: str | None, button: ColorSwatchButton = button) -> None:
+            if not self._targets_alive(objs):
+                return
             cmds: list[Any] = []
             for o in objs:
                 old_value = getattr(o, spec.key)
@@ -2151,7 +2168,7 @@ class PropertyPanel(QWidget):
         sync_widget()
 
         def on_changed(index: int, combo: QComboBox = combo) -> None:
-            if self._rebuilding or index < 0:
+            if self._rebuilding or index < 0 or not self._targets_alive(objs):
                 return
             new_value = combo.currentText()
             cmds: list[Any] = []
@@ -2190,7 +2207,7 @@ class PropertyPanel(QWidget):
         sync_widget()
 
         def on_state_changed(_state: int, checkbox: QCheckBox = checkbox) -> None:
-            if self._rebuilding:
+            if self._rebuilding or not self._targets_alive(objs):
                 return
             if checkbox.checkState() == Qt.CheckState.PartiallyChecked:
                 return  # プログラム的な混在表示セット（本来 blockSignals 済みだが念のため）。
@@ -2240,7 +2257,7 @@ class PropertyPanel(QWidget):
             button.setIcon(icons.icon_checkable(spec.icon or ""))
 
             def on_toggled(checked: bool, spec: PropSpec = spec) -> None:
-                if self._rebuilding:
+                if self._rebuilding or not self._targets_alive(objs):
                     return
                 cmds: list[Any] = []
                 for o in objs:
@@ -2298,6 +2315,8 @@ class PropertyPanel(QWidget):
         sync_widget()
 
         def on_chosen(value: str, combo: FontFamilyCombo = combo) -> None:
+            if not self._targets_alive(objs):
+                return
             cmds: list[Any] = []
             for o in objs:
                 old_value = getattr(o, spec.key)

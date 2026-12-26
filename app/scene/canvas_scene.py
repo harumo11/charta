@@ -1100,6 +1100,8 @@ class CanvasScene(QGraphicsScene):
         選択が空になる除去はその場で出す。undo を通らない削除では `indexChanged` が
         来ないので、遅らせるとパネルが消えた対象の欄を持ち続け、直後のフォーカス移動で
         入力途中の値がその対象へ書かれる。
+        選択が残る除去（マクロの途中＝`charta_exec` の中の削除を含む）では、通知が届くまで
+        パネルが古い対象を持つ。パネル側は、対象が消えていたら確定を捨てる。
         """
         blocked = self.blockSignals(True)
         try:

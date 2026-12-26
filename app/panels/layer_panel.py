@@ -133,6 +133,8 @@ class LayerPanel(QWidget):
             for i in range(self._list.count())
         ]
         keep = _longest_increasing([i for i in rows if i >= 0])
+        cur = self._list.currentRow()
+        cur_to = rows[cur] if 0 <= cur < len(rows) else -1
         self._list.blockSignals(True)
         try:
             # 行の出し入れは連続する範囲ごとに 1 回にする。1 行ごとに行うと、そのたびに
@@ -152,6 +154,13 @@ class LayerPanel(QWidget):
                 row_widget = self._make_row_widget(obj)
                 self._list.setItemWidget(item, row_widget)
                 item.setSizeHint(row_widget.sizeHint())
+            if cur_to >= 0 and cur_to not in keep:
+                # 並べ替えで動いた行を Shift 範囲と矢印キーの起点のままにする。
+                # 自動スクロールは止める（スクロール位置を動かさない）。
+                auto = self._list.hasAutoScroll()
+                self._list.setAutoScroll(False)
+                self._list.setCurrentRow(cur_to, QItemSelectionModel.SelectionFlag.NoUpdate)
+                self._list.setAutoScroll(auto)
         finally:
             self._list.blockSignals(False)
 

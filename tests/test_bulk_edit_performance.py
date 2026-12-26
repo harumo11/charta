@@ -10,14 +10,14 @@ from typing import Any
 import pytest
 import shiboken6
 from PIL import Image
-from PySide6.QtCore import QCoreApplication, QEvent, QPointF
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractSpinBox
+from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QDoubleSpinBox
 
 from app.commands.commands import AddObjectCommand
 from app.graphics.routing import model_connector_route
 from app.model.document import Document
-from app.model.objects import ConnectorObject, LineObject, RectObject
+from app.model.objects import ConnectorObject, LineObject, RectObject, TextObject
 from app.panels.layer_panel import LayerPanel
 from app.panels.property_panel import PropertyPanel
 from app.scene.items import connector_item
@@ -331,3 +331,139 @@ def test_one_reroute_collects_obstacle_boxes_once(
         if obj.type == "connector":
             item = window.scene.item_for(obj)
             assert item._points == pytest.approx(model_connector_route(document, obj))
+
+
+# ---------------------------------------------------------------------------
+# レイヤーパネル: 並べ替えた後の範囲選択の起点とスクロール位置
+# ---------------------------------------------------------------------------
+
+
+def _click_row(window: Any, row: int, modifier: Qt.KeyboardModifier) -> None:
+    rows = window.layer_panel._list
+    rect = rows.visualItemRect(rows.item(row))
+    point = QPoint(rect.left() + 60, rect.center().y())
+    assert rows.viewport().rect().contains(point)
+    QTest.mouseClick(rows.viewport(), Qt.MouseButton.LeftButton, modifier, point)
+    _flush()
+
+
+def _selected_rows(window: Any) -> list[int]:
+    rows = window.layer_panel._list
+    return [i for i in range(rows.count()) if rows.item(i).isSelected()]
+
+
+def test_shift_click_after_bring_to_front_ranges_from_the_moved_row(window: Any) -> None:
+    window.resize(1100, 900)
+    _fill(window, 10)
+    _click_row(window, 5, Qt.KeyboardModifier.NoModifier)
+    window._edit.bring_to_front()
+    _flush()
+    assert _selected_rows(window) == [0]
+
+    _click_row(window, 3, Qt.KeyboardModifier.ShiftModifier)
+    assert _selected_rows(window) == [0, 1, 2, 3]
+
+
+def test_reordering_does_not_scroll_the_layer_list(window: Any) -> None:
+    _fill(window, 60)
+    rows = window.layer_panel._list
+    rows.scrollToItem(rows.item(30), rows.ScrollHint.PositionAtCenter)
+    _flush()
+    bar = rows.verticalScrollBar()
+    before = bar.value()
+    assert 0 < before < bar.maximum()
+    _click_row(window, 30, Qt.KeyboardModifier.NoModifier)
+
+    window._edit.bring_to_front()
+    _flush()
+
+    assert rows.currentRow() == 0
+    assert bar.value() == before
+
+
+# ---------------------------------------------------------------------------
+# プロパティパネル: 対象の一部が undo を通さず消えた直後の確定は捨てる
+# ---------------------------------------------------------------------------
+
+
+def _type_without_commit(window: Any, spin: QAbstractSpinBox) -> None:
+    edit = spin.lineEdit()
+    edit.setFocus()
+    edit.selectAll()
+    QTest.keyClicks(edit, "77")
+    assert edit.hasFocus()
+
+
+def _field(window: Any, key: str) -> Any:
+    return window.property_panel.field_widget_for(key)
+
+
+def _other_index(combo: QComboBox) -> int:
+    return (combo.currentIndex() + 1) % combo.count()
+
+
+_STALE_COMMITS: dict[str, tuple[str, str]] = {
+    # 名前: (対象の種類, 欄のキー)
+    "number": ("rect", "stroke_width"),
+    "number_x": ("rect", "x"),
+    "group_xy": ("group", "x"),
+    "point": ("label", "label_offset"),
+    "color": ("rect", "stroke"),
+    "enum": ("rect", "dash"),
+    "bool": ("rect", "locked"),
+    "toggle": ("text", "bold"),
+    "font": ("text", "font_family"),
+}
+
+
+@pytest.mark.parametrize("case", list(_STALE_COMMITS))
+def test_multi_commit_after_partial_removal_outside_undo_is_dropped(window: Any, case: str) -> None:
+    kind, key = _STALE_COMMITS[case]
+    document = window.scene.document
+    if kind == "text":
+        objs = [
+            _push(window, TextObject(id=document.new_id(), x=40, y=40 + 80 * i, text=f"t{i}"))
+            for i in range(3)
+        ]
+    elif kind == "label":
+        objs = [
+            _push(window, LineObject(id=document.new_id(), p1=[40, y], p2=[200, y], label="a"))
+            for y in (40, 120, 200)
+        ]
+    else:
+        group = {"group_id": 1} if kind == "group" else {}
+        objs = [_push(window, _rect(document, i, stroke="#000000", **group)) for i in range(3)]
+    window.activateWindow()
+    _flush()
+    window.scene.select_exactly(objs)
+    _flush()
+    field = _field(window, key)
+
+    spin = None
+    if case in ("number", "number_x", "group_xy"):
+        spin = field
+    elif case == "point":
+        spin = field.findChildren(QDoubleSpinBox)[0]
+    if spin is not None:
+        _type_without_commit(window, spin)
+
+    def state() -> list[dict[str, Any]]:  # z は除去で詰まるので比べない
+        return [{**o.to_dict(), "z": 0} for o in objs[1:]]
+
+    before = state()
+    index = window.undo_stack.index()
+
+    document.remove_object(objs[0])  # undo を通さない
+    if spin is not None:
+        window.view.setFocus()
+    elif case == "color":
+        field.color_chosen.emit("#FF0000")
+    elif case == "enum":
+        field.setCurrentIndex(_other_index(field))
+    elif case == "font":
+        field.family_chosen.emit("DejaVu Serif")
+    else:
+        field.click()
+
+    assert state() == before
+    assert window.undo_stack.index() == index

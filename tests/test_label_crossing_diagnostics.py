@@ -8,7 +8,7 @@ import pytest
 
 from app.agent import diagnose
 from app.agent.api import AgentAPI
-from app.export.line_label import model_label_box
+from app.export.line_label import label_path, model_label_box
 from app.graphics import diagnostics
 from app.model.document import Artboard, Document
 from app.model.objects import new_object
@@ -784,3 +784,116 @@ def test_an_enlarged_label_is_not_moved_farther_than_its_real_size_allows() -> N
         diagnostics.box_corners([(x, y, w, h)]), ((291.0, 66.0), (636.0, 66.0))
     )[0]
     assert gap <= max(64.0, h)
+
+
+def test_a_curve_behind_the_line_does_not_push_the_label_off_it() -> None:
+    """線より奥の塗りつき曲線は文字を隠さないので、移し先は自分の線の上に残る。"""
+    doc = Document(artboard=Artboard(width_px=1000, height_px=700))
+    blob = [[0.05, 0.1], [0.5, 0.0], [0.95, 0.1], [1.0, 0.5]]
+    blob += [[0.9, 0.95], [0.5, 1.0], [0.05, 0.9], [0.0, 0.5]]
+    _add(doc, "curve", x=57, y=57, width=224, height=258, points=blob, closed=True, fill="#DDEEDD")
+    arrows = [
+        _add(doc, "arrow", p1=list(p1), p2=list(p2), label=label, label_font_size=18)
+        for p1, p2, label in (
+            ((204, 458), (723, 131), "ATP"),
+            ((749, 116), (259, 442), "ATP"),
+            ((203, 511), (658, 163), "輸送"),
+            ((230, 465), (695, 109), "拡散"),
+        )
+    ]
+    by_id = {a.id: a for a in arrows}
+    fixes = [f for f in _label_calls(doc, ("overlap",)) if "corrected_call" in f]
+    assert fixes
+    for fix in fixes:
+        moved = by_id[fix["corrected_call"]["arguments"]["items"][0]["id"]]
+        _apply_first(moved, [fix])
+        gap = diagnostics.distance_to_path(
+            diagnostics.box_corners([model_label_box(doc, moved)]),
+            (tuple(moved.p1), tuple(moved.p2)),
+        )[0]
+        assert gap <= 20.0
+
+
+@pytest.mark.parametrize("neighbour", ["lines", "label"])
+def test_a_label_already_crossed_may_be_moved_while_staying_crossed(neighbour: str) -> None:
+    """いま掛かっている線・ラベルは避けないので、はみ出しを直す案は残る。"""
+    doc = Document()
+    label = _labeled_at_top(doc, "あいうえおかきくけこ" if neighbour == "lines" else "あいうえ")
+    if neighbour == "lines":
+        for x in range(400, 680, 20):
+            _add(doc, "line", p1=[x, 0], p2=[x, 400])
+    else:
+        _add(
+            doc,
+            "line",
+            p1=[530, 700],
+            p2=[531, 700],
+            label="\n".join(["あ" * 16] * 12),
+            label_font_size=30,
+            label_offset=[0, -420],
+        )
+    fix = [f for f in _label_calls(doc, ("clipped",)) if f["id"] == label.id]
+    note = fix[0]["corrected_call"]["note"]
+    assert "欠かない" in note and "掛からない" not in note  # 段 1 の案
+
+
+def _labeled_at_top(doc: Document, text: str) -> Any:
+    """紙の上端にはみ出すラベルを持つ、短い水平な線。"""
+    return _add(doc, "line", p1=[500, 10], p2=[560, 10], label=text, label_font_size=18)
+
+
+def test_a_label_that_stays_small_is_moved_by_its_current_size() -> None:
+    """文字の拡大をやめたラベルの、線からの距離はいまの寸法で測る。"""
+    doc = Document(artboard=Artboard(width_px=860, height_px=390))
+    doc.artboard.physical.width_mm = 80.0
+    rect_ids = {}
+    for key, x, y, fill in (
+        ("a", 200, 40, "#EAF2FB"),
+        ("b", 360, 40, "#D9D9D9"),
+        ("c", 680, 260, "#D9D9D9"),
+    ):
+        rect_ids[key] = _add(
+            doc, "rect", x=x, y=y, width=100, height=50, fill=fill, stroke="#1F4E79"
+        ).id
+    plain = {"label": "フィードバック", "label_background": None}
+    first = _add(
+        doc,
+        "connector",
+        source_id=rect_ids["a"],
+        target_id=rect_ids["b"],
+        source_anchor="top",
+        target_anchor="top",
+        stroke_width=1,
+        **plain,
+    )
+    second = _add(
+        doc,
+        "connector",
+        source_id=rect_ids["a"],
+        target_id=rect_ids["b"],
+        source_anchor="nearest",
+        target_anchor="nearest",
+        stroke="#CC0000",
+        label_font_size=14,
+        **plain,
+    )
+    _add(
+        doc,
+        "connector",
+        source_id=rect_ids["b"],
+        target_id=rect_ids["c"],
+        source_anchor="left",
+        target_anchor="right",
+    )
+    by_id = {first.id: first, second.id: second}
+    fixes = _label_calls(doc, ("offscreen", "clipped", "overlap", "occluded", "small_text"))
+    fixes = [f for f in fixes if "corrected_call" in f]
+    assert fixes
+    for fix in fixes:
+        _apply_first(by_id[fix["corrected_call"]["arguments"]["items"][0]["id"]], [fix])
+    for label in by_id.values():
+        box = model_label_box(doc, label)
+        gap = diagnostics.distance_to_path(
+            diagnostics.box_corners([box]), tuple(label_path(doc, label))
+        )[0]
+        assert gap <= max(64.0, box[3])

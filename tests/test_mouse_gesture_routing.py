@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 import shiboken6
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
-from PySide6.QtGui import QFocusEvent, QMouseEvent
+from PySide6.QtGui import QCursor, QFocusEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -1323,6 +1323,65 @@ def test_grab_left_by_a_right_press_is_dropped_by_a_move(env: Env, tool: str) ->
     assert env.scene.mouseGrabberItem() is not None
     env.move_without_buttons(p + QPoint(20, 0))
     assert env.scene.mouseGrabberItem() is None
+
+
+# -- item のカーソルを残さない -------------------------------------------------------
+
+
+def _hover_br_handle(e: Env, tool: str) -> QPoint:
+    """矩形を選択して `tool` にし、右下ハンドルの上へポインタを置く。"""
+    e.select(e.rect)
+    p = e.of(e.item(e.rect)._handles._handles["br"])
+    e.tm.set_tool(tool)
+    e.move(p)
+    QCursor.setPos(e.view.viewport().mapToGlobal(p))
+    return p
+
+
+def _cursor(e: Env) -> Qt.CursorShape:
+    return e.view.viewport().cursor().shape()
+
+
+def test_context_menu_on_a_handle_leaves_no_resize_cursor(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shown: list[bool] = []
+    monkeypatch.setattr(
+        env.w,
+        "_build_canvas_context_menu",
+        lambda **_: shown.append(True) or _InstantMenu(env.view),
+    )
+    p = _hover_br_handle(env, "rect")
+    env.press(p, R)
+    eater = _EatRelease()  # 実機では release はポップアップが受ける
+    env.view.viewport().installEventFilter(eater)
+    env.release(p, R)
+    env.view.viewport().removeEventFilter(eater)
+    assert shown
+    assert _cursor(env) == Qt.CursorShape.ArrowCursor
+    # ズームで Qt が最後の move を再生しても付かない。
+    env.view._apply_zoom_factor(1.25)
+    QApplication.processEvents()
+    assert _cursor(env) == Qt.CursorShape.ArrowCursor
+
+
+def test_end_qt_press_keeps_the_pan_cursor(env: Env) -> None:
+    env.tm.set_tool("rect")
+    env.move(env.at(700, 600))
+    env.key_down(K.Key_Space)
+    assert env.view.is_panning
+    before = _cursor(env)
+    assert before == Qt.CursorShape.OpenHandCursor
+    env.view.end_qt_press()
+    assert _cursor(env) == before
+    env.key_up(K.Key_Space)
+
+
+def test_end_qt_press_keeps_the_handle_cursor_with_the_select_tool(env: Env) -> None:
+    _hover_br_handle(env, "select")
+    assert _cursor(env) == Qt.CursorShape.SizeFDiagCursor
+    env.view.end_qt_press()
+    assert _cursor(env) == Qt.CursorShape.SizeFDiagCursor
 
 
 # -- 同じツールのキー ---------------------------------------------------------------

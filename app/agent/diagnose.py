@@ -743,7 +743,7 @@ class _LabelPlanner:
         #: 大きくした後の寸法の下限。線からの距離はこちらで測る。
         self._min_sizes: dict[int, tuple[float, float]] = {}
         self._placed: dict[int, diagnostics.Box] = {}
-        # 塗りつきの曲線は所見の対象外だが、ラベルの移し先では図形と同じに避ける。
+        # 塗りつきの曲線は所見の対象外だが、線より手前のものはラベルの移し先で図形と同じに避ける。
         obstacles = [
             o for o in snapshot.objects if diagnostics.label_obstacle(o) or _filled_curve(o)
         ]
@@ -834,6 +834,13 @@ class _LabelPlanner:
     ) -> tuple[list[diagnostics.Box], np.ndarray, np.ndarray]:
         """`obj` 以外の図形の外接矩形、その (M,4)、内側へ移してよいか (M,)。"""
         others = [(oid, box) for oid, box in self._shapes if oid != obj.id]
+        # 線より奥の曲線は文字を隠さず、所見の対象でもない。
+        others = [
+            (oid, box)
+            for oid, box in others
+            if self._shape_objects[oid].type != "curve"
+            or self._shape_objects[oid].z_index > obj.z_index
+        ]
         boxes = [box for _oid, box in others]
         corners = diagnostics.box_corners(boxes)
         objects = [self._shape_objects[oid] for oid, _box in others]
@@ -1084,6 +1091,8 @@ def with_suggestions(
 
     ラベルの所見は、自分の線の近く（64px か箱の高さ以内）に、その所見を消せる位置
     （線・ラベルとの重なりと small_text は、何にも掛からない位置）が無ければ案を付けない。
+    手前に塗りのある図形や画像が重なっている範囲へは移さない
+    （そこにあるラベルにも案が付かないことがある）。
     文字を大きくする案は、置き場があるときだけ付ける。
     ラベル同士の重なり（`other_part='label'`）の案は、奥のラベルに置き場が無ければ
     手前（`other_id`）のラベルを動かす。
