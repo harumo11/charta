@@ -103,7 +103,7 @@ def test_an_exhausted_budget_still_gives_suggestions(monkeypatch: pytest.MonkeyP
     assert _calls(doc)
 
 
-def test_every_label_on_a_large_grid_gets_a_suggestion() -> None:
+def test_suggestions_on_a_large_grid_converge_in_one_call() -> None:
     doc = Document(artboard=Artboard(width_px=4000, height_px=3000))
     ids = [
         _add(doc, "rect", x=20 + (i % 20) * 160, y=20 + (i // 20) * 120, width=100, height=60).id
@@ -122,14 +122,25 @@ def test_every_label_on_a_large_grid_gets_a_suggestion() -> None:
             )
     diagnose.invalidate_cache()
     findings, snapshot = diagnose.collect_detailed(doc, None)  # small_text も出る
-    labeled = [f for f in diagnose.with_suggestions(findings, snapshot) if f.get("part") == "label"]
+    enriched = diagnose.with_suggestions(findings, snapshot)
+    labeled = [f for f in enriched if f.get("part") == "label"]
     assert len({f["id"] for f in labeled}) > 200
     # 大きくした文字の置き場がほぼ無い図なので small_text の多くは案なし。位置の所見はほぼ
     # 全部に付く（先に決めた移し先にしか置けないラベルには付かない）。
     position = [f for f in labeled if f["code"] != "small_text"]
     assert sum("corrected_call" not in f for f in position) <= len(position) / 100
-    small = [f for f in labeled if f["code"] == "small_text"]
-    assert sum("corrected_call" in f for f in small) < len(small) / 10
+
+    def key(f: dict[str, Any]) -> tuple[Any, ...]:
+        return (f["code"], f["id"], f.get("part"), f.get("other_id"), f.get("other_part"))
+
+    sent = [f for f in labeled if "corrected_call" in f]
+    for finding in sent:
+        for item in finding["corrected_call"]["arguments"]["items"]:
+            _apply(doc.object_by_id(item["id"]), item)
+    diagnose.invalidate_cache()
+    after = {key(f) for f in diagnose.collect(doc, None) if f.get("part") == "label"}
+    assert not after & {key(f) for f in sent}
+    assert after <= {key(f) for f in labeled}
 
 
 @pytest.mark.parametrize("other_label", ["", "ATP"])

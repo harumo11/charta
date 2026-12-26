@@ -158,8 +158,8 @@ def test_mixed_selection_box_moves_via_qt_line_follows_via_tool_both_commit_on_r
     tm.handle_mouse_press(_FakeEvent(), press_pos)
     assert len(tm._select_start) == 2, "多重選択の両オブジェクトが移動アーム対象になる"
 
-    # box は Qt 自身が ItemIsMovable でドラッグ中に pos を実際に動かす(この経路は
-    # 実際のマウスイベント配送が無いテストでは模擬する。test_interaction.py 同様)。
+    # このテストが書かれた頃、box は Qt 自身が ItemIsMovable で動かしていたので setPos で
+    # 模擬している。いまは `_select_move` が自分で setPos する（下の行は同じ値の上書き）。
     rect_item.setPos(rect.x + dx, rect.y + dy)
     tm.handle_mouse_move(_FakeEvent(), move_pos)
 

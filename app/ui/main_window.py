@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QUndoStack,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QDockWidget,
     QLabel,
@@ -668,7 +669,7 @@ class MainWindow(QMainWindow):
             # 押しっぱなしの自動リピートが作図中・ドラッグ中の操作を破棄しないように。
             action.setAutoRepeat(False)
             action.setToolTip(f"{label} ({key})")
-            action.triggered.connect(lambda _checked=False, n=name: self.tool_manager.set_tool(n))
+            action.triggered.connect(lambda _checked=False, n=name: self._on_tool_action(n))
             group.addAction(action)
             self.addAction(action)
             self._tool_actions[name] = action
@@ -910,6 +911,17 @@ class MainWindow(QMainWindow):
         menu.addAction("全体表示", lambda: self.view.fit_to_artboard())
         return menu
 
+    def _on_tool_action(self, name: str) -> None:
+        """ツールのキー/ボタン。左ボタンを押している間の同じツールの再指定は何もしない。
+
+        `set_tool` は押下中の切替でドラッグと下書きを破棄するので、引いている最中に
+        同じキーを打つ（実 X では自動リピートが打鍵に化けることもある）と消えてしまう。
+        """
+        same = name == self.tool_manager.current_tool()
+        if same and QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            return
+        self.tool_manager.set_tool(name)
+
     def _show_canvas_context_menu(self, scene_pos: QPointF, global_pos: QPoint) -> None:
         """キャンバス右クリックメニューを表示する。
 
@@ -945,6 +957,11 @@ class MainWindow(QMainWindow):
         else:
             menu = self._build_canvas_context_menu()
         menu.exec(global_pos)
+        # 右 release はメニューが受け取るので、押した item に Qt のグラブが残る。
+        # 残すと次の press がその item へ配られる。`ungrabMouse` だと Qt が「最後に掴んだ
+        # item」を覚えたままになり、作図ツールで次のダブルクリックが編集を開かない。
+        if self.scene.mouseGrabberItem() is not None:
+            self.view.end_qt_press()
 
     def _lock_selected(self) -> None:
         """選択中の全オブジェクトをロックする（何個でも 1 undo）。"""

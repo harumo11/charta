@@ -323,8 +323,9 @@ def _assert_rigid_group_snap(
     assert expected_dx != pytest.approx(raw_dx), "テスト条件として実際に吸着が起きること"
 
     move_pos = QPointF(press_pos.x() + raw_dx, press_pos.y() + raw_dy)
-    # `_select_move`(ToolManager) は自ら box の pos を動かさない（box系は Qt 自身の
-    # ItemIsMovable ドラッグに任せる設計）。まず `_select_move` を呼んでセッションの
+    # このテストが書かれた頃、`_select_move`(ToolManager) は自ら box の pos を動かさなかった
+    # （Qt 自身の ItemIsMovable ドラッグ任せ。いまは `_select_move` が setPos する）。
+    # `itemChange` 経由の吸着を単独で確かめるため、まず `_select_move` を呼んでセッションの
     # 確定 delta を用意してから、実際のドラッグが行うのと同じ「生の delta で setPos」
     # を模擬する——`_maybe_snap_position`（itemChange 経由）がセッションを見つけて
     # 吸着後の絶対座標を返すことを確認する（`test_snap_group_m7.py::

@@ -686,11 +686,9 @@ class ToolManager(QObject):
             # 「左ドラッグ中に右クリック」で busy ゲートが開いてしまう。
             self._left_press_active = False
             if self._select_discarded:
-                # 破棄から release までの間に Qt が item を動かし直すことがある（ボタンを
-                # 押したままのホイールズームは最後の MouseMove を再生し、Python の
-                # mouseMoveEvent を通らない）。画面をもう一度モデルへ戻し、Qt の
-                # 移動開始位置表もここで空にする（`_abort_select_drag` の時点で空にした表を
-                # その再生が作り直すため、両方で要る）。
+                # 保険: `BaseItem` は Qt の既定ドラッグをしないので、破棄の後に item が
+                # 動くことは無いはず。画面をもう一度モデルへ戻し、Qt の移動開始位置表も
+                # 空にする。
                 self._resync_discarded_drag()
                 self._reset_qt_move_table()
                 self._reroute_after_unchanged_drag()
@@ -753,6 +751,9 @@ class ToolManager(QObject):
         obj = getattr(hit, "obj", None)
         if obj is None:
             # 空白部（ラバーバンド選択の開始）またはハンドル操作: 移動をアームしない。
+            return False
+        if self._is_edit_target(hit):
+            # 編集中の item はプレビューが動かない。arm すると release で急に飛ぶ。
             return False
         if self._is_label_press(hit, obj, event, scene_pos):
             return self._press_on_label(hit, obj, event, scene_pos)
@@ -837,6 +838,16 @@ class ToolManager(QObject):
             box_starts = self._move_session["box_starts"] if self._move_session else {}
             begin_session(box_starts)
         return False
+
+    def _is_edit_target(self, item: QGraphicsItem) -> bool:
+        """`item` が編集モード（本文/crop/マスク/ノード）の対象そのものか。"""
+        for name in ("active_crop_item", "active_node_edit_item", "active_text_edit_item"):
+            getter = getattr(self.scene, name, None)
+            if callable(getter) and getter() is item:
+                return True
+        getter = getattr(self.scene, "active_mask_session", None)
+        session = getter() if callable(getter) else None
+        return session is not None and session.image_item is item
 
     def _is_label_press(
         self, item: QGraphicsItem, obj: BaseObject, event: Any, scene_pos: QPointF
@@ -1179,7 +1190,7 @@ class ToolManager(QObject):
         self._select_discarded_ids = discarded_ids if still_pressed else ()
 
     def _resync_discarded_drag(self) -> None:
-        """破棄したドラッグの対象の画面を、モデルの値へもう一度戻す（undo なし）。"""
+        """破棄したドラッグの対象の画面を、モデルの値へもう一度戻す（undo なし。保険）。"""
         document = self.scene.document
         for oid in self._select_discarded_ids:
             obj = document.object_by_id(oid)
@@ -1242,7 +1253,7 @@ class ToolManager(QObject):
                     fn()
         # busy ゲート（`is_interacting`）が開きっぱなしにならないよう押下フラグも降ろす。
         self._left_press_active = False
-        # release が来ない経路（取りこぼし）でも Qt の移動開始位置表を残さない。
+        # 保険（release が来ない経路でも表を残さない。`_reset_qt_move_table` 参照）。
         self._reset_qt_move_table()
         self._reroute_after_unchanged_drag()
 
@@ -1281,10 +1292,6 @@ class ToolManager(QObject):
         # `_select_move` を通る real drag が起きた）。
         moved_via_select_move = self._select_dragging
         self._select_dragging = False
-        # 次の press まで持ち越さない（`_select_press` が改めて実際の掴み対象で
-        # 上書きする。ここでリセットしないと、次に box を直接掴んで動かす前に
-        # このメソッドを介さない経路（テストで直接呼ぶ等）が残っている場合に
-        # 古い値が残る）。
         # 吸着契約 §G-4: line/arrow(自由端)・connector(固定端点) の確定は、
         # プレビューと同じ `_select_move` が最後に計算した delta を再利用する
         # （生の dx/dy を使うとプレビューは吸着していたのに確定した線だけ

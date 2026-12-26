@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pytest
@@ -1107,3 +1108,344 @@ def test_math_dialog_leaves_no_grab(env: Env, monkeypatch: pytest.MonkeyPatch) -
     env.double_press(p)
     assert opened == [obj]
     assert env.scene.mouseGrabberItem() is None
+
+
+# -- Space を先に離したパン中のツール切替 ------------------------------------------
+
+
+@pytest.mark.parametrize("first, key", [("rect", K.Key_V), ("select", K.Key_R)])
+def test_tool_switch_after_space_released_keeps_handles_alive(
+    env: Env, first: str, key: Qt.Key
+) -> None:
+    _zoom_for_pan(env)
+    env.tm.set_tool(first)
+    p = env.at(420, 450)
+    model, scroll = env.model(), env.scroll()
+    env.key_down(K.Key_Space)
+    env.press(p)
+    env.move(p + DRAG / 2)
+    env.key_up(K.Key_Space)
+    env.key(key)
+    env.move(p + DRAG)
+    assert env.scroll() == (scroll[0] - DRAG.x(), scroll[1] - DRAG.y())
+    env.release(p + DRAG)
+
+    assert env.model() == model
+    env.assert_idle()
+    _assert_drag_mode_matches_tool(env)
+    _assert_hover_does_not_scroll(env, p)
+    # 本体ドラッグは Qt のハンドスクロール中フラグが残っていても効くので、ハンドルで見る。
+    env.tm.set_tool("select")
+    env.view._apply_zoom_factor(0.5)
+    env.view.centerOn(QPointF(450, 450))
+    env.select(env.rect)
+    index, size = env.stack.index(), (env.rect.width, env.rect.height)
+    br = env.of(env.item(env.rect)._handles._handles["br"])
+    env.drag(br)
+    assert env.stack.index() == index + 1
+    assert env.rect.width > size[0] and env.rect.height > size[1]
+    assert env.mismatches() == []
+
+
+# -- 取りこぼした左 release の直後の press（move なし） -----------------------------
+
+
+def _lost_drag_setup(e: Env, target: str) -> QPoint:
+    """ドラッグして release を失う。押した先の現在位置を返す。"""
+    if target == "body":
+        p = e.at(440, 330)
+    elif target == "label":
+        line = e.add(LineObject, p1=[300, 500], p2=[500, 500], label="n = 20")
+        e.select(line)
+        p = e.view.mapFromScene(
+            e.item(line).mapToScene(e.item(line).label_rect().center()),
+        )
+    elif target == "line_end":
+        line = e.add(LineObject, p1=[300, 500], p2=[500, 500])
+        e.select(line)
+        p = e.of(e.item(line)._handles._handles["p2"])
+    elif target == "resize":
+        e.select(e.rect)
+        p = e.of(e.item(e.rect)._handles._handles["br"])
+    else:
+        e.view.fit_to_artboard()
+        QTest.qWait(1)
+        p = e.view._grip_rect_viewport().center()
+    delta = QPoint(-60, -40) if target == "grip" else DRAG
+    e.press(p)
+    e.move(p + delta)
+    _lost_release(e, p + delta)
+    return p + delta
+
+
+@pytest.mark.parametrize("button", [L, R], ids=["left", "right"])
+@pytest.mark.parametrize("target", ["body", "line_end", "resize", "label", "grip"])
+def test_press_without_move_after_a_lost_release(
+    env: Env, target: str, button: Qt.MouseButton
+) -> None:
+    env.view.context_menu_requested.disconnect()
+    q = _lost_drag_setup(env, target)
+    index, model = env.stack.index(), env.model()
+    size = env.d.artboard.width_px
+
+    env.press(q, button)
+    env.release(q, button)
+
+    assert env.mismatches() == []
+    assert env.stack.index() == index
+    assert env.model() == model
+    assert env.d.artboard.width_px == size
+    env.assert_idle()
+
+
+def test_click_elsewhere_after_a_lost_grip_release(env: Env) -> None:
+    """グリップの上以外を押しても、失ったドラッグの寸法が確定しない。"""
+    _lost_drag_setup(env, "grip")
+    index, size = env.stack.index(), env.d.artboard.width_px
+    # QTest は押す位置が変わると先に move を送るので、press を直接送る。
+    vp, p = env.view.viewport(), env.at(150, 200)
+    for type_, buttons in (
+        (QEvent.Type.MouseButtonPress, L),
+        (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+    ):
+        event = QMouseEvent(type_, QPointF(p), QPointF(vp.mapToGlobal(p)), L, buttons, NO)
+        QApplication.sendEvent(vp, event)
+    assert env.d.artboard.width_px == size
+    assert env.stack.index() == index
+    env.assert_idle()
+
+
+@pytest.mark.parametrize("target", ["body", "resize"])
+def test_editor_double_click_after_a_lost_release(env: Env, target: str) -> None:
+    """編集を開く分岐は `mousePressEvent` を通らないので、そこでも自己修復する。"""
+    text = env.add(TextObject, x=300, y=130, width=200, height=40, text="hello")
+    _lost_drag_setup(env, target)
+    index, model = env.stack.index(), env.model()
+    p = env.at(330, 150)
+    vp = env.view.viewport()
+    QApplication.sendEvent(
+        vp,
+        QMouseEvent(
+            QEvent.Type.MouseButtonDblClick, QPointF(p), QPointF(vp.mapToGlobal(p)), L, L, NO
+        ),
+    )
+    env.release(p)
+
+    assert env.scene.active_text_edit_item() is env.item(text)
+    assert env.stack.index() == index
+    assert env.model() == model
+    assert env.mismatches() == []
+
+
+# -- 編集中の箱の余白・塗り ----------------------------------------------------------
+
+
+def _padded_text_edit(e: Env) -> tuple[Any, QPoint]:
+    text = e.add(TextObject, x=300, y=130, width=300, height=150, text="hello")
+    e.select(text)
+    e.item(text).begin_text_edit()
+    QApplication.processEvents()
+    return text, e.at(550, 250)
+
+
+def test_double_press_on_the_text_padding_keeps_typing(env: Env) -> None:
+    text, p = _padded_text_edit(env)
+    env.double_press(p)
+    env.release(p)
+    assert env.scene.focusItem() is env.item(text)._editor
+    env.key(K.Key_X)
+    assert env.item(text)._editor.toPlainText().count("x") == 1
+
+
+@pytest.mark.parametrize("kind", ["text", "curve"])
+def test_drag_on_the_edited_item_itself_moves_nothing(env: Env, kind: str) -> None:
+    if kind == "text":
+        obj, p = _padded_text_edit(env)
+    else:
+        obj = env.add(
+            CurveObject,
+            x=300,
+            y=130,
+            width=200,
+            height=100,
+            points=[[0, 0], [0.5, 1], [1, 0]],
+            closed=True,
+            fill="#cccccc",
+        )
+        env.select(obj)
+        env.item(obj).begin_node_edit()
+        QApplication.processEvents()
+        p = env.at(400, 170)
+    index, model = env.stack.index(), env.model()
+    env.drag(p)
+    assert env.stack.index() == index
+    assert env.model() == model
+    assert env.mismatches() == []
+    env.assert_idle()
+
+
+# -- 右クリックメニューと Qt のグラブ -----------------------------------------------
+
+
+class _InstantMenu:
+    """すぐ閉じるメニュー。実機ではポップアップが開くと viewport に Leave が来る。"""
+
+    def __init__(self, view: Any) -> None:
+        self.view = view
+
+    def exec(self, *_args: Any) -> None:
+        self.view.leaveEvent(QEvent(QEvent.Type.Leave))
+
+
+def test_context_menu_leaves_no_grab(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[bool] = []
+    monkeypatch.setattr(
+        env.w,
+        "_build_canvas_context_menu",
+        lambda **_: shown.append(True) or _InstantMenu(env.view),
+    )
+    env.press(env.at(440, 330), R)
+    assert shown
+    assert env.scene.mouseGrabberItem() is None
+
+
+@pytest.mark.parametrize("tool", ["rect", "freehand", "connector"])
+def test_grab_left_by_a_right_press_is_dropped_by_a_move(env: Env, tool: str) -> None:
+    """作図ツールは move を消費するので、Qt は自分でグラブを外せない。"""
+    env.view.context_menu_requested.disconnect()
+    env.tm.set_tool(tool)
+    p = env.at(440, 330)
+    env.press(p, R)
+    eater = _EatRelease()
+    env.view.viewport().installEventFilter(eater)
+    env.release(p, R)
+    env.view.viewport().removeEventFilter(eater)
+    assert env.scene.mouseGrabberItem() is not None
+    env.move_without_buttons(p + QPoint(20, 0))
+    assert env.scene.mouseGrabberItem() is None
+
+
+# -- 同じツールのキー ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool, key", [("rect", K.Key_R), ("line", K.Key_L)])
+def test_same_tool_key_keeps_the_draft(env: Env, tool: str, key: Qt.Key) -> None:
+    env.tm.set_tool(tool)
+    count, index = len(env.d.objects), env.stack.index()
+    p = env.at(150, 200)
+    env.press(p)
+    env.move(p + DRAG / 2)
+    env.key(key)
+    env.move(p + DRAG)
+    env.release(p + DRAG)
+    assert len(env.d.objects) == count + 1
+    assert env.stack.index() == index + 1
+    env.assert_idle()
+
+
+def test_same_tool_key_keeps_the_select_drag(env: Env) -> None:
+    index = env.stack.index()
+    p = env.at(440, 330)
+    env.press(p)
+    env.move(p + DRAG / 2)
+    env.key(K.Key_V)
+    env.move(p + DRAG)
+    env.release(p + DRAG)
+    assert env.stack.index() == index + 1
+    assert (env.rect.x, env.rect.y) == pytest.approx((360, 340))
+    assert env.mismatches() == []
+    env.assert_idle()
+
+
+def test_same_tool_key_keeps_the_grip_drag(env: Env) -> None:
+    p, delta = _dbl_setup(env, "grip")
+    size = env.d.artboard.width_px
+    env.press(p)
+    env.move(p + delta / 2)
+    env.key(K.Key_V)
+    env.move(p + delta)
+    env.release(p + delta)
+    assert env.d.artboard.width_px < size
+    env.assert_idle()
+
+
+def test_other_tool_key_still_discards_the_draft(env: Env) -> None:
+    env.tm.set_tool("rect")
+    count, index = len(env.d.objects), env.stack.index()
+    p = env.at(150, 200)
+    env.press(p)
+    env.move(p + DRAG / 2)
+    env.key(K.Key_L)
+    env.move(p + DRAG)
+    env.release(p + DRAG)
+    assert env.tm.current_tool() == "line"
+    assert len(env.d.objects) == count
+    assert env.stack.index() == index
+
+
+# -- ノード編集中の素早い 2 度押し ---------------------------------------------------
+
+
+@pytest.mark.parametrize("quick", [True, False], ids=["quick", "slow"])
+def test_two_presses_off_the_curve_add_one_node(env: Env, quick: bool) -> None:
+    """2 度目が新しいハンドルを外す位置（線から画面 7px）でも、ノードは重ならない。"""
+    obj = env.add(
+        CurveObject, x=300, y=130, width=200, height=100, points=[[0, 0], [0.5, 1], [1, 0]]
+    )
+    env.select(obj)
+    item = env.item(obj)
+    item.begin_node_edit()
+    env.view._apply_zoom_factor(3.0)
+    env.view.centerOn(QPointF(400, 180))
+    QApplication.processEvents()
+    path = item._build_local_path()
+    q = item.mapToScene(path.pointAtPercent(0.25))
+    a = math.radians(path.angleAtPercent(0.25))
+    off = 7 / 3.0
+    p = env.at(q.x() + math.sin(a) * off, q.y() + math.cos(a) * off)
+    if quick:
+        env.double_press(p)
+        env.release(p)
+    else:
+        for _ in range(2):
+            env.press(p)
+            env.release(p)
+    item.commit_node_edit()
+    assert len(obj.points) == 4
+
+
+# -- 別ボタン ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target", ["body", "resize_handle", "endpoint_handle", "connector_handle"])
+def test_releasing_left_before_right_leaves_no_grab(env: Env, target: str) -> None:
+    env.view.context_menu_requested.disconnect()
+    p, _ = _drag_target(env, target)
+    index = env.stack.index()
+    env.press(p)
+    env.move(p + DRAG / 2)
+    env.press(p + DRAG / 2, R)
+    env.move(p + DRAG)
+    env.release(p + DRAG)
+    assert env.scene.mouseGrabberItem() is None
+    env.release(p + DRAG, R)
+    assert env.stack.index() == index + 1
+    assert env.mismatches() == []
+    env.assert_idle()
+
+
+def test_double_click_while_right_is_held_opens_no_editor(env: Env) -> None:
+    env.view.context_menu_requested.disconnect()
+    _obj, p = _editor_setup(env, "text")
+    env.press(p, R)
+    assert "MouseButtonDblClick" in env.double_press(p)
+    assert env.scene.active_text_edit_item() is None
+    env.release(p)
+    env.release(p, R)
+    env.assert_idle()
+
+
+def test_ignored_button_record_is_dropped_by_the_next_press(env: Env) -> None:
+    env.view._pan_ignored = M
+    env.drag(env.at(440, 330))
+    assert env.view._pan_ignored == Qt.MouseButton.NoButton

@@ -386,7 +386,8 @@ class _LabelGrabItem(_HandleItem):
         painter.drawRect(self._box)
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
-        # 修飾付きは従来の選択操作。中ボタン/Space のパンも左押下として届くので掴まない。
+        # 修飾付きは従来の選択操作。`is_panning` は保険（パンの左押下はビューが先に取り、
+        # ここへは届かない）。
         widget = event.widget()
         view = widget.parentWidget() if widget is not None else None
         if getattr(view, "is_panning", False) or event.modifiers() & (

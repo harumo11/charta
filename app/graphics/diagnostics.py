@@ -81,6 +81,8 @@ LABEL_MIN_VISIBLE_PX = 16.0
 LABEL_OVERLAP_TOLERANCE_PX = 1.0
 #: ラベルの下に入る線が、持ち主の経路からこの px 以内なら「同じ経路」とみなす。
 LABEL_SAME_PATH_PX = 1.0
+#: 下が透けるラベルで「同じ経路」とみなす、相手の線幅が自分の線幅を超えてよい量。
+LABEL_SAME_PATH_WIDTH_PX = 2.0
 #: `segments_inside` の長さがこれを超えれば掛かっているとみなす（丸め誤差を除くだけ）。
 _CROSS_EPSILON_PX = 1e-6
 #: 上の距離を測るために線分を刻む間隔(px)。
@@ -132,8 +134,6 @@ class ObjectSnapshot:
     background: str | None = None
     #: image がアルファチャンネルを持つか（持つなら背後を隠しきらない）。
     has_alpha: bool = False
-    #: image がマスクで対象外を切り抜いているか。
-    cut_out: bool = False
     #: rect の角丸半径(px)。
     corner_radius: float = 0.0
     #: text / math の内容とサイズ。
@@ -194,8 +194,11 @@ class ObjectSnapshot:
 
     @property
     def hiding_box(self) -> Box | None:
-        """下の線を確実に隠す矩形。回転していない不透明な rect / image / 背景つき text だけ。"""
-        if self.type not in ("rect", "image", "text") or self.rotation != 0.0 or self.cut_out:
+        """下の線を確実に隠す矩形。回転していない不透明な rect / 背景つき text だけ。
+
+        image は数えない（画素が透明かどうかはモデルから分からない）。
+        """
+        if self.type not in ("rect", "text") or self.rotation != 0.0:
             return None
         if not self.opaque:
             return None
@@ -387,7 +390,7 @@ def shapes_a_label_may_sit_in(
     """`owner` のラベルを内側へ丸ごと移してよい図形（M,）。`corners` は図形の外接矩形 (M,4)。
 
     自分の線がその内側（1px 縮めた矩形）を通っている図形（枠・画像・背景パネル）だけ。
-    線より手前の不透明な図形（ラベルが下に隠れる）と文字（読めなくなる）は除く。
+    線より手前で塗りがあるか画像のもの（半透明でもラベルが読めなくなる）と文字は除く。
     """
     path = owner.label_points
     segments = np.array(
@@ -397,7 +400,9 @@ def shapes_a_label_may_sit_in(
     allowed = np.array(
         [
             shape.type not in _TEXTUAL_TYPES
-            and not (shape.opaque and shape.z_index > owner.z_index)
+            and not (
+                shape.z_index > owner.z_index and (shape.fill is not None or shape.type == "image")
+            )
             for shape in shapes
         ],
         dtype=bool,
@@ -702,9 +707,8 @@ def _hidden_in_box(
     if not covers:
         return False
     delta = segments[:, 2:] - segments[:, :2]
-    length = np.maximum(np.hypot(delta[:, 0], delta[:, 1]), 1e-12)
-    normal = np.stack([-delta[:, 1], delta[:, 0]], axis=1) / length[:, None]
-    side = np.abs(normal) * (line.line_width / 2.0)
+    # 線の四角い端は線の先へも線幅の半分だけ出るので、x・y の両方へ足す。
+    side = line.line_width / 2.0
     ends = np.stack(
         [segments[:, :2] + t0[:, None] * delta, segments[:, :2] + t1[:, None] * delta], axis=1
     )
@@ -734,6 +738,8 @@ def check_label_crossing(snapshot: DocumentSnapshot) -> list[dict]:
     ラベル同士で、1 組につき 1 件（`id` は奥の方）。箱の中の線が持ち主の経路と
     重なっている（往復の線）なら、見た目は普通のラベルと同じなので出さない
     （不透明なラベルより手前の線だけは、文字を横切って見えるので出す）。
+    下が透けるラベルでは、自分の線が描かれ、相手がそれより目立って太くない
+    （`LABEL_SAME_PATH_WIDTH_PX` 以内）ときに限る。
     箱の中の線が手前の図形に隠れて見えないときも出さない。同じグループでも
     免除しない。
     """
@@ -757,7 +763,15 @@ def check_label_crossing(snapshot: DocumentSnapshot) -> list[dict]:
             opaque = label_opaque(obj)
             in_front = line.z_index > obj.z_index
             mine = (owners == line_id) & (wide[i] > 0.0)
-            if not (opaque and in_front):
+            if opaque:
+                may_look_the_same = not in_front
+            else:
+                # 透けるラベル: 自分の線が無いか、相手が太ければ、線が現れて見える。
+                may_look_the_same = (
+                    obj.line_stroked
+                    and line.line_width <= obj.line_width + LABEL_SAME_PATH_WIDTH_PX
+                )
+            if may_look_the_same:
                 off = _length_off_path(
                     obj.label_points, segments[mine], t0[i][mine], t1[i][mine], wide[i][mine]
                 )

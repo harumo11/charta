@@ -233,7 +233,8 @@ def test_sending_the_corrected_calls_converges(
     assert api.critique()["findings"] == []
 
 
-def test_a_see_through_label_is_not_moved_onto_a_shape() -> None:
+@pytest.mark.parametrize("front", [False, True])
+def test_a_see_through_label_is_not_moved_onto_a_shape(front: bool) -> None:
     """背景の無いラベルが図形に掛かっても所見にならないので、移し先で避ける。"""
 
     def suggested_box(doc: Document, label: Any) -> tuple[float, ...]:
@@ -249,9 +250,10 @@ def test_a_see_through_label_is_not_moved_onto_a_shape() -> None:
     x, y, w, h = suggested_box(doc, label)
     # 図形が無いときの移し先の右半分に、はみ出す形で図形を置く。
     rx, ry, rw, rh = x + w / 2.0, y - 20.0, w, h + 40.0
-    _add(doc, "rect", x=rx, y=ry, width=rw, height=rh)
-    # 図形は最背面に置く（手前だと線が隠れ、所見そのものが出ない）。
-    doc.objects.insert(0, doc.objects.pop())
+    # 手前に置くときは半透明にする（不透明だと線が隠れ、所見そのものが出ない）。
+    _add(doc, "rect", x=rx, y=ry, width=rw, height=rh, opacity=0.9 if front else 1.0)
+    if not front:
+        doc.objects.insert(0, doc.objects.pop())
     bx, by, bw, bh = suggested_box(doc, label)
     assert min(bx + bw, rx + rw) - max(bx, rx) <= 1.0 or min(by + bh, ry + rh) - max(by, ry) <= 1.0
 
@@ -409,7 +411,7 @@ def test_a_shape_over_the_label_hides_the_line_that_strikes_it() -> None:
     assert _findings(doc) == []
 
 
-def test_a_cut_out_image_and_round_corners_do_not_count_as_hiding() -> None:
+def test_images_and_round_corners_do_not_count_as_hiding() -> None:
     values: dict[str, Any] = {
         "id": 1,
         "name": "",
@@ -421,8 +423,7 @@ def test_a_cut_out_image_and_round_corners_do_not_count_as_hiding() -> None:
         "fill": "#FFFFFF",
     }
     snap = diagnostics.ObjectSnapshot
-    assert snap(type="image", **values).hiding_box == (0.0, 0.0, 100.0, 100.0)
-    assert snap(type="image", cut_out=True, **values).hiding_box is None
+    assert snap(type="image", **values).hiding_box is None
     x, y, w, h = snap(type="rect", corner_radius=20.0, **values).hiding_box
     assert x == y > 5.0 and w == h < 90.0
 
@@ -508,7 +509,16 @@ def test_enlarging_a_see_through_label_avoids_a_neighbouring_line() -> None:
 
 @pytest.mark.parametrize(
     "kind, expected",
-    [("panel", True), ("front", False), ("text", False), ("beside", False)],
+    [
+        ("panel", True),
+        ("curve", True),
+        ("front", False),
+        ("faint front", False),
+        ("front curve", False),
+        ("front image", False),
+        ("text", False),
+        ("beside", False),
+    ],
 )
 def test_where_a_label_may_be_moved_inside_a_shape(kind: str, expected: bool) -> None:
     """内側へ移してよいのは、自分の線が通る、手前でも文字でもない図形だけ。
@@ -517,8 +527,16 @@ def test_where_a_label_may_be_moved_inside_a_shape(kind: str, expected: bool) ->
     """
     doc = Document()
     area = {"x": 0.0, "y": 0.0, "width": 1200.0, "height": 1000.0}
+    curve = {
+        "points": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        "closed": True,
+        "tension": 0.0,
+        "fill": "#88AADD",
+    }
     if kind == "panel":
         _add(doc, "rect", **area)
+    elif kind == "curve":
+        _add(doc, "curve", **curve, **area)
     elif kind == "text":
         _add(doc, "text", text="paragraph", **area)
     elif kind == "beside":
@@ -527,6 +545,12 @@ def test_where_a_label_may_be_moved_inside_a_shape(kind: str, expected: bool) ->
     label = _labeled(doc)
     if kind == "front":
         _add(doc, "rect", **area)
+    elif kind == "faint front":
+        _add(doc, "rect", opacity=0.9, **area)
+    elif kind == "front curve":
+        _add(doc, "curve", **curve, **area)
+    elif kind == "front image":
+        _add(doc, "image", src="assets/none.png", **area)
     _vertical(doc)
     calls = [f for f in _suggestions(doc) if "corrected_call" in f]
     assert bool(calls) is expected
@@ -591,3 +615,172 @@ def test_a_fallback_position_keeps_off_a_label_already_moved(
     assert min(first[0] + first[2], second[0] + second[2]) - max(first[0], second[0]) <= 1.0 or (
         min(first[1] + first[3], second[1] + second[3]) - max(first[1], second[1]) <= 1.0
     )
+
+
+def test_a_transparent_image_in_front_does_not_silence_the_line(
+    window: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from app.agent import paths
+
+    monkeypatch.setenv(paths.ALLOWED_PATHS_ENV, str(tmp_path))
+
+    path = tmp_path / "ring.png"
+    ring = Image.new("RGBA", (400, 300), (0, 0, 0, 0))
+    ring.paste((200, 0, 0, 255), (0, 0, 400, 10))
+    ring.save(path)
+    api = AgentAPI(window)
+    api.create_objects(
+        [
+            {"type": "line", "p1": [200, 500], "p2": [900, 500], "label": "abcdef"},
+            {"type": "line", "p1": [550, 300], "p2": [550, 700]},
+        ]
+    )
+    before = [f for f in api.critique(checks=["overlap"])["findings"] if "other_part" in f]
+    assert [f["relation"] for f in before] == ["struck"]
+    api.place_image(str(path), x=550, y=500, width=400)
+    after = [f for f in api.critique(checks=["overlap"])["findings"] if "other_part" in f]
+    assert [f["relation"] for f in after] == ["struck"]
+
+
+def test_round_corners_of_the_shape_in_front_do_not_hide_the_line() -> None:
+    doc = Document()
+    label = _labeled(doc)
+    left = model_label_box(doc, label)[0]
+    doc.objects.clear()
+    _vertical(doc, x=left + 8.0)
+    rect = _add(doc, "rect", x=left - 5.0, y=400, width=300, height=200)
+    _labeled(doc)
+    assert _findings(doc) == []
+    rect.corner_radius = 100.0
+    assert [f["relation"] for f in _findings(doc)] == ["covers"]
+
+
+@pytest.mark.parametrize(
+    "own, other, expected",
+    [(2, 4, []), (2, 5, ["struck"]), (2, 12, ["struck"]), (0, 2, ["struck"])],
+)
+def test_the_same_route_of_a_see_through_label_needs_a_drawn_and_similar_line(
+    own: int, other: int, expected: list[str]
+) -> None:
+    doc = Document()
+    _labeled(doc, label_background=None, stroke_width=own)
+    _add(doc, "line", p1=[200, 500], p2=[900, 500], stroke_width=other)
+    assert [f["relation"] for f in _findings(doc)] == expected
+
+
+def test_the_square_end_of_a_thick_line_must_be_covered_too() -> None:
+    """覆いが線の端の点で終わると、四角い端だけがラベルの中に見える。"""
+    doc = Document()
+    _add(doc, "line", p1=[550, 300], p2=[550, 500], stroke_width=12)
+    cover = _add(doc, "rect", x=450, y=400, width=200, height=100)
+    _labeled(doc)
+    assert [f["relation"] for f in _findings(doc)] == ["covers"]
+    cover.height = 106.0
+    assert _findings(doc) == []
+
+
+def test_the_distance_to_a_slanted_path_uses_the_corners_of_the_box() -> None:
+    boxes = diagnostics.box_corners([(60.0, 0.0, 20.0, 20.0)])
+    distance = diagnostics.distance_to_path(boxes, ((0.0, 0.0), (100.0, 100.0)))
+    assert distance[0] == pytest.approx(40.0 / 2**0.5)
+
+
+def test_a_tall_label_may_move_as_far_as_its_height() -> None:
+    doc = Document()
+    _labeled(doc, label="ab\ncd", label_font_size=60)
+    _vertical(doc)
+    for offset in range(8, 80, 14):
+        _add(doc, "line", p1=[0, 500 - offset], p2=[1920, 500 - offset])
+        _add(doc, "line", p1=[0, 500 + offset], p2=[1920, 500 + offset])
+    _add(doc, "rect", x=250, y=540, width=200, height=40)  # この下の移し先は線から 84px
+    label = doc.objects[0]
+    fix = [f for f in _suggestions(doc) if f["id"] == label.id and "corrected_call" in f]
+    assert fix
+    _apply_first(label, fix)
+    x, y, w, h = model_label_box(doc, label)
+    assert y - 500.0 > 64.0 and h > 100.0
+
+
+def _label_calls(doc: Document, checks: tuple[str, ...]) -> list[dict[str, Any]]:
+    diagnose.invalidate_cache()
+    findings, snapshot = diagnose.collect_detailed(doc, checks)
+    return [f for f in diagnose.with_suggestions(findings, snapshot) if f.get("part") == "label"]
+
+
+def test_a_font_is_not_enlarged_in_place_under_a_shape_in_front() -> None:
+    doc = Document()
+    doc.artboard.physical.width_mm = 100.0  # 18px の文字は 6pt に満たない
+    _labeled(doc, label_font_size=18)
+    _add(doc, "rect", x=0, y=0, width=1920, height=1000, opacity=0.9)
+    small = _label_calls(doc, ("small_text",))
+    assert small and all("corrected_call" not in f for f in small)
+
+
+def test_a_clipped_label_is_not_moved_under_a_shape_it_partly_overlaps() -> None:
+    doc = Document()
+    label = _labeled(doc, y=10.0, label_font_size=30)
+    _add(doc, "rect", x=0, y=0, width=1920, height=500, opacity=0.9)
+    assert model_label_box(doc, label)[1] < 0.0
+    clipped = _label_calls(doc, ("clipped",))
+    assert clipped and all("corrected_call" not in f for f in clipped)
+
+
+@pytest.mark.parametrize("kind", ["line", "label", "shape"])
+def test_a_fallback_position_takes_on_no_new_clash(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """何にも掛からない位置が無くても、いま掛かっていないものには新しく掛けない。"""
+    monkeypatch.setattr(diagnose._LabelPlanner, "_search_unobstructed", lambda *a: None)
+    doc = Document()
+    label = _labeled(doc, y=10.0, label_offset=[0, -60])  # ラベルは紙の外
+    if kind == "shape":
+        # 縦の帯を並べ、どの候補も図形を欠く状況にする。
+        for x in range(0, 1920, 60):
+            _add(doc, "rect", x=x, y=-100, width=10, height=400)
+
+    def suggested() -> tuple[float, ...]:
+        fix = [f for f in _label_calls(doc, ("offscreen",)) if f["id"] == label.id]
+        assert "corrected_call" in fix[0]
+        item = fix[0]["corrected_call"]["arguments"]["items"][0]
+        now = label.label_position, label.label_offset
+        label.label_position, label.label_offset = item["label_position"], item["label_offset"]
+        box = model_label_box(doc, label)
+        label.label_position, label.label_offset = now
+        return box
+
+    x, y, w, h = suggested()
+    middle = x + w / 2.0
+    if kind == "line":
+        obstacle = (middle - 1.0, y - 2.0, 2.0, 10.0)
+        _add(doc, "line", p1=[middle, y - 2.0], p2=[middle, y + 8.0])
+    elif kind == "label":
+        other = _labeled(doc, y=800.0, label="z", stroke_width=0)
+        other.label_offset = [middle - 550.0, y - 800.0]
+        obstacle = model_label_box(doc, other)
+    else:
+        obstacle = (middle - 4.0, 0.0, 8.0, y + 5.0)
+        _add(doc, "rect", x=obstacle[0], y=0.0, width=8.0, height=obstacle[3])
+    x, y, w, h = suggested()
+    ox, oy, ow, oh = obstacle
+    assert min(x + w, ox + ow) - max(x, ox) <= 1.0 or min(y + h, oy + oh) - max(y, oy) <= 1.0
+
+
+def test_an_enlarged_label_is_not_moved_farther_than_its_real_size_allows() -> None:
+    """大きくする文字の寸法は見積りなので、実物で測っても線から離れすぎないこと。"""
+    doc = Document(artboard=Artboard(width_px=1000, height_px=700))
+    doc.artboard.physical.width_mm = 60.0
+    label = _add(doc, "line", p1=[291, 66], p2=[636, 66], label="abcdef", label_font_size=10)
+    label.label_offset = [-19.0, 50.0]
+    _add(doc, "image", src="assets/none.png", x=311, y=27, width=200, height=96)
+    fixes = [f for f in _label_calls(doc, ("small_text", "overlap")) if "corrected_call" in f]
+    assert fixes
+    for fix in fixes:
+        _apply_first(label, [fix])
+    x, y, w, h = model_label_box(doc, label)
+    assert label.label_font_size > 10
+    gap = diagnostics.distance_to_path(
+        diagnostics.box_corners([(x, y, w, h)]), ((291.0, 66.0), (636.0, 66.0))
+    )[0]
+    assert gap <= max(64.0, h)

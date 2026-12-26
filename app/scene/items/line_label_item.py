@@ -128,7 +128,11 @@ class LineLabelMixin:
         draw_text_block(painter, tobj.text, font, rect, tobj.align, tobj.valign)
 
     def mouseDoubleClickEvent(self, event: Any) -> None:
-        """ダブルクリックでプロパティパネルの「ラベル」行へ（`MathItem` と同じ条件）。"""
+        """ダブルクリックでプロパティパネルの「ラベル」行へ（`MathItem` と同じ条件）。
+
+        `CanvasView` は左以外と Ctrl 付きのダブルクリックを item に配らず普通の press に
+        するので、下の左以外/Ctrl の分岐はビュー経由では通らない。
+        """
         if (
             event.button() != Qt.MouseButton.LeftButton
             or event.modifiers() & Qt.KeyboardModifier.ControlModifier

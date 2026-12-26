@@ -213,6 +213,13 @@ class CurveNodeOverlay(StableBoundsMixin, QGraphicsItem):
         threshold = _ADD_THRESHOLD_SCREEN_PX / scale
         if dist > threshold:
             return
+        # 既存ノードのすぐ隣には足さない（素早い 2 度押しで重なったノードができる）。
+        spacing = _NODE_SIZE / scale
+        if any(
+            (nx * w - point[0]) ** 2 + (ny * h - point[1]) ** 2 <= spacing**2
+            for nx, ny in self._draft
+        ):
+            return
         nx = point[0] / w if w else 0.0
         ny = point[1] / h if h else 0.0
         insert_at = seg_index + 1

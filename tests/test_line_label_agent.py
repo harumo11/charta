@@ -428,8 +428,12 @@ def _finding_key(finding: dict[str, Any]) -> tuple[Any, ...]:
     return (finding["code"], finding.get("other_id"), finding.get("other_part"))
 
 
-def apply_label_fix_once(doc: Document) -> str:
-    """ "clean" / "no_call" / "converged" / "failed"。"""
+def apply_label_fix_once(doc: Document, *, allow_unfixed: bool = False) -> str:
+    """ "clean" / "no_call" / "mixed" / "converged" / "failed"。
+
+    "mixed" は案の有る所見と無い所見が混ざる図。`allow_unfixed` なら案の無い所見は
+    残ってよいものとして適用まで行う。
+    """
 
     def found() -> list[dict[str, Any]]:
         diagnose.invalidate_cache()
@@ -444,8 +448,9 @@ def apply_label_fix_once(doc: Document) -> str:
     calls = [f["corrected_call"] for f in findings if "corrected_call" in f]
     if not calls:
         return "no_call"
-    # 案の無い所見（自分の線の近くに直せる位置が無い）は、送った後に残っていてよい。
     unfixed = {_finding_key(f) for f in findings if "corrected_call" not in f}
+    if unfixed and not allow_unfixed:
+        return "mixed"
     item = calls[0]["arguments"]["items"][0]
     connector = doc.objects[-1]
     connector.label_position = item["label_position"]
@@ -464,4 +469,13 @@ def apply_label_fix_once(doc: Document) -> str:
 def test_random_diagrams_converge_in_one_call(qapp: Any) -> None:
     results = [apply_label_fix_once(random_label_document(seed)) for seed in range(60)]
     assert "failed" not in results, [i for i, r in enumerate(results) if r == "failed"]
+    # seed 52 は図形への重なりだけ案が無い（きれいな位置が線から 64px より遠い）。
+    assert [i for i, r in enumerate(results) if r == "mixed"] == [52]
     assert results.count("converged") > 10
+
+
+@pytest.mark.parametrize("seed", [52, 78, 147, 520])
+def test_random_diagrams_with_some_findings_left_without_a_call(qapp: Any, seed: int) -> None:
+    """案の無い所見は残るが、送った案の所見は戻らない（520 は接続先が 1px 動いても）。"""
+    doc = random_label_document(seed)
+    assert apply_label_fix_once(doc, allow_unfixed=True) == "converged"
