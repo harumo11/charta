@@ -257,8 +257,9 @@ def test_corrected_calls_bind_to_the_real_signature(api: AgentAPI) -> None:
     corrected_calls.extend(_critique_corrected_calls())
 
     # 2026-09-25: `invisible` 診断コードの追加で 1 件、レビュー所見#2 で curve 用の
-    # `invisible` サンプルをもう 1 件増やしたので、21 + 2 = 23 件。
-    assert len(corrected_calls) == 23
+    # `invisible` サンプルをもう 1 件増やしたので、21 + 2 = 23 件。ラベルに他の線が
+    # 掛かる所見の 1 件を足して 24 件。
+    assert len(corrected_calls) == 24
     for corrected in corrected_calls:
         _assert_corrected_call_is_valid(corrected)
 
@@ -321,8 +322,26 @@ def _critique_corrected_calls() -> list[dict[str, Any]]:
         stroke=None,
         stroke_width=0.0,
     )
+    # 線のラベルに他の線・他のラベルが掛かる所見（`part="label"`）。
+    labeled_connector = diagnostics.ObjectSnapshot(
+        id=5,
+        type="connector",
+        name="k",
+        box=(200.0, 500.0, 700.0, 0.0),
+        rotation=0.0,
+        opacity=1.0,
+        visible=True,
+        z_index=3,
+        label="a",
+        label_font_size=30.0,
+        label_background="#ffffff",
+        label_box=(500.0, 480.0, 100.0, 40.0),
+        label_points=((200.0, 500.0), (900.0, 500.0)),
+        arrow_size=12.0,
+        line_width=2.0,
+    )
     snapshot = diagnostics.DocumentSnapshot(
-        artboard=artboard, objects=(obj, invisible_obj, invisible_curve)
+        artboard=artboard, objects=(obj, invisible_obj, invisible_curve, labeled_connector)
     )
     samples = [
         {"code": "offscreen", "id": 1},
@@ -336,6 +355,7 @@ def _critique_corrected_calls() -> list[dict[str, Any]]:
         {"code": "small_text", "id": 1},
         {"code": "invisible", "id": 3},
         {"code": "invisible", "id": 4},
+        {"code": "overlap", "id": 5, "part": "label", "other_id": 2, "other_part": "line"},
     ]
     assert {s["code"] for s in samples} == set(
         diagnostics.CHECK_NAMES

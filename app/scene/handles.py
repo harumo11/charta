@@ -1473,6 +1473,8 @@ class ConnectorHandleSet:
             self._label.drag_to(scene_pos)
             return
         if role in ("source", "target"):
+            if not self._dragging:
+                return  # 取り消したドラッグの続きの move で動き直さない（Box/Endpoint と同じ）
             self._drag_moved = True
             self.parent_item.drag_endpoint(role, (scene_pos.x(), scene_pos.y()))
 

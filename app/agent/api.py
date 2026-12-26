@@ -677,9 +677,11 @@ class AgentAPI:
 
         画面外・一部がはみ出して書き出すと切れる・退化寸法・重なり・遮蔽・
         文字あふれ・低コントラスト・出力実寸で小さすぎる文字・塗りも線も無く
-        不可視な図形を 1 往復でまとめて返す。各所見には `corrected_call`
+        不可視な図形を 1 往復でまとめて返す。重なりには、線のラベルが図形・
+        他の線・他のラベルに掛かるものも含む。所見には `corrected_call`
         （`move_objects` / `update_objects` / `order_objects` のいずれか、
-        そのまま送れる形）が付く。`checks` に渡せる名前は offscreen / clipped /
+        そのまま送れる形）が付く（収束する直し方が無い所見には付かない）。
+        `checks` に渡せる名前は offscreen / clipped /
         degenerate / overlap / occluded / text_overflow / low_contrast /
         small_text / invisible（`app.graphics.diagnostics.CHECK_NAMES` と同じ）。
 

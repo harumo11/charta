@@ -175,8 +175,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         notes=(
             "PNG を書き出さないので render より安く、判定もぶれない。"
             "描いた直後に 1 回呼ぶと「見えているつもり」の失敗をまとめて潰せる",
-            "各所見の corrected_call はそのまま送れる"
-            "（move_objects / update_objects / order_objects のいずれか）",
+            "所見の corrected_call はそのまま送れる"
+            "（move_objects / update_objects / order_objects のいずれか）。"
+            "収束する直し方が無い所見には付かない",
+            "overlap は、線のラベルが図形・他の線・他のラベルに掛かるものも出す"
+            "（part='label'。線・ラベルが相手なら other_part が付く）",
             # 定数から組み立てる（2026-09-25 追加）: 診断コードが増えても
             # ここが手直し漏れで陳腐化しない（`app.graphics.diagnostics` は
             # Qt 非依存で `app.agent.api` を import しないので、この向きの

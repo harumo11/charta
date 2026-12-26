@@ -19,7 +19,7 @@
 | `offscreen` | アートボードの外にあり描画されない |
 | `clipped` | 一部がアートボードからはみ出しており、書き出すと切れる |
 | `degenerate` | 幅か高さが 0 で見えない |
-| `overlap` | オブジェクト同士、または線のラベルと図形が部分的に重なっている |
+| `overlap` | オブジェクト同士、線のラベルと図形、ラベルと他の線・ラベルが重なっている |
 | `occluded` | 不透明なオブジェクトに完全に覆われている／線が自分のラベルに隠れている |
 | `text_overflow` | 文字が自分の箱／ラベル先の図形からあふれている |
 | `low_contrast` | 文字色と背景色のコントラストが WCAG AA を下回る |
@@ -33,9 +33,12 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+import numpy as np
 
 from app.graphics import boxes as bx
 from app.graphics import legibility
@@ -74,8 +77,12 @@ CLIP_TOLERANCE_PX = 0.5
 #: （最小 `LABEL_MIN_VISIBLE_PX`）を下回り、かつ線の半分以上が箱の下にあるとき。
 LABEL_MIN_VISIBLE_ARROWS = 2.0
 LABEL_MIN_VISIBLE_PX = 16.0
-#: ラベルと図形の重なりをこの px 以下なら黙る（縁が触れているだけ）。
+#: ラベルと図形・線・他のラベルの重なりをこの px 以下なら黙る（縁が触れているだけ）。
 LABEL_OVERLAP_TOLERANCE_PX = 1.0
+#: ラベルの下に入る線が、持ち主の経路からこの px 以内なら「同じ経路」とみなす。
+LABEL_SAME_PATH_PX = 1.0
+#: 上の距離を測るために線分を刻む間隔(px)。
+_PATH_SAMPLE_PX = 0.5
 
 #: 文字がその図形の「ラベル」だとみなすのに必要な、図形内に入っている面積の比。
 #: 中心が乗っているだけで判定すると、上を流れてきただけの注釈を誤ってラベル扱いする。
@@ -262,6 +269,91 @@ def box_cuts(box: Box, other: Box) -> bool:
         return False
     inside = x >= ox - tol and y >= oy - tol and x + w <= ox + ow + tol and y + h <= oy + oh + tol
     return not inside
+
+
+# --- 線のラベルが他の線・他のラベルに掛かるかの判定 --------------------------
+# 検査（`check_label_crossing`）とラベルの移し先の探索（`app.agent.diagnose`）が
+# 同じ式を使う。ずれると「探索が良しとした位置に所見が出る」ので、書き足さない。
+
+
+def labeled_objects(objects: tuple[ObjectSnapshot, ...]) -> list[ObjectSnapshot]:
+    """ラベルが見えているオブジェクト。"""
+    return [o for o in objects if o.visible and o.label_box is not None and o.opacity > 0.0]
+
+
+def line_segments(
+    objects: tuple[ObjectSnapshot, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """描かれる線の線分 (S,4: x0,y0,x1,y1)、線幅の半分 (S,)、持ち主の id (S,)。"""
+    segments: list[tuple[float, float, float, float]] = []
+    half: list[float] = []
+    owners: list[int] = []
+    for o in objects:
+        if not (o.visible and o.line_stroked and o.opacity > 0.0 and o.label_points):
+            continue
+        for (x0, y0), (x1, y1) in zip(o.label_points, o.label_points[1:], strict=False):
+            segments.append((x0, y0, x1, y1))
+            half.append(o.line_width / 2.0)
+            owners.append(o.id)
+    return (
+        np.array(segments, dtype=float).reshape(-1, 4),
+        np.array(half, dtype=float),
+        np.array(owners, dtype=int),
+    )
+
+
+def box_corners(boxes: list[Box]) -> np.ndarray:
+    """(x, y, w, h) の列を (N,4: x0,y0,x1,y1) にする。"""
+    corners = np.array(boxes, dtype=float).reshape(-1, 4)
+    corners[:, 2:] += corners[:, :2]
+    return corners
+
+
+def boxes_overlap(boxes: np.ndarray, others: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """`boxes` (N,4) と `others` (M,4)（どちらも x0,y0,x1,y1）の重なりと内包の (N,M)。
+
+    判定は `box_cuts` と同じ許容量。
+    """
+    tol = LABEL_OVERLAP_TOLERANCE_PX
+    # 長さ 2 の軸を `np.all` で畳むと遅いので、成分ごとに書く。
+    x0, y0, x1, y1 = (boxes[:, i, None] for i in range(4))
+    ox0, oy0, ox1, oy1 = (others[:, i] for i in range(4))
+    overlap = (np.minimum(x1, ox1) - np.maximum(x0, ox0) > tol) & (
+        np.minimum(y1, oy1) - np.maximum(y0, oy0) > tol
+    )
+    inside = (x0 >= ox0 - tol) & (y0 >= oy0 - tol) & (x1 <= ox1 + tol) & (y1 <= oy1 + tol)
+    return overlap, inside
+
+
+def segments_inside(
+    boxes: np.ndarray, segments: np.ndarray, half: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """各線分が各箱（線幅の半分だけ広げる）の中を通る長さと、その区間の t0 / t1（各 N,S）。"""
+    t0: Any = 0.0
+    t1: Any = 1.0
+    missed: Any = False
+    # 長さ 2 の軸を持つ配列にまとめると数倍遅いので、x と y を順に処理する。
+    for axis in (0, 1):
+        low = boxes[:, axis, None] - half
+        high = boxes[:, axis + 2, None] + half
+        start = segments[:, axis]
+        delta = segments[:, axis + 2] - start
+        flat = delta == 0.0
+        divisor = np.where(flat, 1.0, delta)
+        a = (low - start) / divisor
+        b = (high - start) / divisor
+        t0 = np.maximum(t0, np.where(flat, -np.inf, np.minimum(a, b)))
+        t1 = np.minimum(t1, np.where(flat, np.inf, np.maximum(a, b)))
+        missed = missed | (flat & ((start < low) | (start > high)))
+    length = np.hypot(segments[:, 2] - segments[:, 0], segments[:, 3] - segments[:, 1])
+    inside = np.where(missed, 0.0, np.clip(t1 - t0, 0.0, None) * length)
+    return inside, t0, t1
+
+
+def segments_cross(boxes: np.ndarray, segments: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """各箱に、線分のどれかが掛かるか（N,）。"""
+    inside = segments_inside(boxes, segments, half)[0]
+    return np.any(inside > LABEL_OVERLAP_TOLERANCE_PX, axis=1)
 
 
 def label_hides_line(obj: ObjectSnapshot, box: Box) -> bool:
@@ -496,6 +588,98 @@ def check_label_overlap(snapshot: DocumentSnapshot) -> list[dict]:
                     area=round(inter, 2),
                 )
             )
+    return findings
+
+
+def _length_off_path(
+    path: tuple[tuple[float, float], ...],
+    segments: np.ndarray,
+    t0: np.ndarray,
+    t1: np.ndarray,
+    inside: np.ndarray,
+) -> float:
+    """`segments` の区間 [t0, t1] のうち、折れ線 `path` から離れている部分の長さ。"""
+    points = np.array(path, dtype=float)
+    start = points[:-1]
+    delta = points[1:] - start
+    norm = np.maximum((delta**2).sum(axis=1), 1e-12)
+    off = 0.0
+    for segment, begin, end, length in zip(segments, t0, t1, inside, strict=True):
+        count = max(2, math.ceil(length / _PATH_SAMPLE_PX))
+        t = begin + (end - begin) * (np.arange(count) + 0.5) / count
+        samples = segment[:2] + t[:, None] * (segment[2:] - segment[:2])
+        relative = samples[:, None, :] - start[None]
+        nearest = np.clip((relative * delta[None]).sum(axis=2) / norm, 0.0, 1.0)
+        distance = np.linalg.norm(relative - nearest[..., None] * delta[None], axis=2).min(axis=1)
+        off += float(length) * float(np.mean(distance > LABEL_SAME_PATH_PX))
+    return off
+
+
+def check_label_crossing(snapshot: DocumentSnapshot) -> list[dict]:
+    """線のラベルに他の線・他のラベルが掛かっている（`overlap`、`part="label"`）。
+
+    所見は `other_part` を持つ。`"line"` は線 × ラベルで、`relation` は
+    `"struck"`（文字の上を線が通る）か `"covers"`（ラベルが線を隠す）。`"label"` は
+    ラベル同士で、1 組につき 1 件（`id` は奥の方）。ラベルの下の線が持ち主の
+    経路と重なっている（往復の線）なら、見た目は普通のラベルと同じなので
+    `covers` は出さない。同じグループでも免除しない。
+    """
+    labeled = labeled_objects(snapshot.objects)
+    if not labeled:
+        return []
+    findings: list[dict[str, Any]] = []
+    boxes = box_corners([o.label_box for o in labeled])
+    segments, half, owners = line_segments(snapshot.objects)
+    by_id = {o.id: o for o in snapshot.objects}
+    inside, t0, t1 = segments_inside(boxes, segments, half)
+    for i, obj in enumerate(labeled):
+        hit = (inside[i] > LABEL_OVERLAP_TOLERANCE_PX) & (owners != obj.id)
+        for line_id in dict.fromkeys(owners[hit].tolist()):
+            line = by_id[line_id]
+            name = f"オブジェクト {obj.id} ({obj.type}) のラベル"
+            other = f"{line.id} ({line.type}) の線"
+            if line.z_index > obj.z_index or not label_opaque(obj):
+                relation, message = "struck", f"{name}の上を {other}が通っています"
+            else:
+                mine = (owners == line_id) & (inside[i] > 0.0)
+                off = _length_off_path(
+                    obj.label_points, segments[mine], t0[i][mine], t1[i][mine], inside[i][mine]
+                )
+                if off <= LABEL_OVERLAP_TOLERANCE_PX:
+                    continue
+                relation, message = "covers", f"{name}が {other}を隠しています"
+            findings.append(
+                _finding(
+                    "overlap",
+                    obj,
+                    message,
+                    part="label",
+                    other_id=line.id,
+                    other_part="line",
+                    relation=relation,
+                )
+            )
+    overlap = boxes_overlap(boxes, boxes)[0]
+    for i, j in np.argwhere(np.triu(overlap, 1)).tolist():
+        back, front = sorted((labeled[i], labeled[j]), key=lambda o: o.z_index)
+        assert back.label_box is not None and front.label_box is not None
+        x, y, w, h = back.label_box
+        ox, oy, ow, oh = front.label_box
+        area = (min(x + w, ox + ow) - max(x, ox)) * (min(y + h, oy + oh) - max(y, oy))
+        smaller = min(w * h, ow * oh)
+        findings.append(
+            _finding(
+                "overlap",
+                back,
+                f"オブジェクト {back.id} ({back.type}) のラベルが"
+                f" {front.id} ({front.type}) のラベルと重なっています",
+                part="label",
+                other_id=front.id,
+                other_part="label",
+                ratio=round(area / smaller, 4) if smaller > 0.0 else 0.0,
+                area=round(area, 2),
+            )
+        )
     return findings
 
 
@@ -913,6 +1097,7 @@ def analyze(
     )
     if "overlap" in enabled:
         findings += check_label_overlap(snapshot)
+        findings += check_label_crossing(snapshot)
     if "occluded" in enabled:
         findings += check_label_cover(snapshot)
     findings += check_text(

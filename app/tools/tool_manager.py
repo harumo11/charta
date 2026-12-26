@@ -454,8 +454,68 @@ class ToolManager(QObject):
                 setattr(obj, name, value)
 
     def set_tool(self, name: str) -> None:
+        """人間のツール切替（`_replace_document` を含む）。
+
+        左ボタンを押している途中の切替は、そのドラッグをモデル変更なし・undo なしで
+        **破棄**する（確定にはしない。§9.1 の「ロック/非表示になったら破棄」
+        「release の取りこぼし」と同じ扱い）。編集モードは従来どおり確定する。
+        作図の確定はこのメソッドではなく `_change_tool` を通る。
+        """
         if name not in _TOOLS:
             raise ValueError(f"unknown tool: {name}")
+        if name == self._tool and self._left_press_active and self._in_edit_mode():
+            # 同じツールの再選択は編集モードを確定しないので、そのドラッグも続ける。
+            return
+        discarded_ids = self._discard_press_for_tool_switch()
+        self._change_tool(name)
+        if discarded_ids is not None:
+            # ボタンはまだ押されている: release まで move を消費し、busy ゲートも閉じたままにする。
+            self._left_press_active = True
+            self._select_discarded = True
+            self._select_discarded_ids = discarded_ids
+
+    def _in_edit_mode(self) -> bool:
+        for name in (
+            "active_crop_item",
+            "active_mask_session",
+            "active_node_edit_item",
+            "active_text_edit_item",
+        ):
+            getter = getattr(self.scene, name, None)
+            if callable(getter) and getter() is not None:
+                return True
+        return False
+
+    def _discard_press_for_tool_switch(self) -> tuple[int, ...] | None:
+        """押下中のドラッグを破棄する。押下中だったら、破棄した対象の id を返す。
+
+        押下中でなければ None。紙のグリップは `_left_press_active` を立てないので、
+        先に無条件で取り消す。
+        """
+        views_getter = getattr(self.scene, "views", None)
+        views = list(views_getter()) if callable(views_getter) else []
+        for view in views:
+            cancel_grip = getattr(view, "cancel_grip_drag", None)
+            if callable(cancel_grip):
+                cancel_grip()
+        if not self._left_press_active:
+            return None
+        # 押したまま 2 回目の切替では `_select_start` が空なので、前回の id を引き継ぐ。
+        ids = tuple(self._select_start) or self._select_discarded_ids
+        self.abort_lost_left_press()
+        # crop 枠は戻す先を持たず、曲線ノードは `cancel_drag` を持たない。どちらも
+        # 編集モードの中なので、直後の `_change_tool` が最後の値で確定する。
+        cancel_handle = getattr(self.scene, "cancel_handle_drag", None)
+        if callable(cancel_handle):
+            cancel_handle()
+        for view in views:
+            end_press = getattr(view, "end_qt_press", None)
+            if callable(end_press):
+                end_press()
+        return ids
+
+    def _change_tool(self, name: str) -> None:
+        """下書きと選択ドラッグの状態を消してツールを替える（編集モードは確定する）。"""
         self._cancel_preview()
         self._cancel_freehand()
         self._select_start = {}
@@ -576,7 +636,7 @@ class ToolManager(QObject):
         # QContextMenuEvent が届かなかった場合に立ちっぱなしになり、次の正当な
         # 右クリックメニューを 1 回黙って食う恐れがある（レビュー所見）。
         # `_curve_press` がフラグを立ててから `_finish_curve_draft` →
-        # `_finish_creation` → `set_tool` までを合成イベント到着より前に済ませる
+        # `_finish_creation` → `_change_tool` までを合成イベント到着より前に済ませる
         # ため、以後のプレスは必ずその合成イベントより後に来る。よってここで
         # 無条件にクリアしても正当な抑止を消さない。
         self._suppress_context_menu_once = False
@@ -639,9 +699,11 @@ class ToolManager(QObject):
                 self._resync_discarded_drag()
                 self._reset_qt_move_table()
                 self._reroute_after_unchanged_drag()
-            # release は消費しない: Qt 側のグラブを畳ませる。
-            self._select_discarded = False
-            self._select_discarded_ids = ()
+                self._select_discarded = False
+                self._select_discarded_ids = ()
+                # release は消費せず（Qt 側のグラブを畳ませる）、ツールのハンドラにも
+                # 渡さない（切替後の作図ツールが消費すると Qt に届かない）。
+                return False
         if handlers is None:
             return False
         return handlers.release(event, scene_pos)
@@ -660,7 +722,7 @@ class ToolManager(QObject):
             return False
         consumed = handlers.double(event, scene_pos)
         # ★ ディスパッチ前の tool を見る。左ダブルクリック確定は
-        # `_curve_double_click` → `_finish_creation` → `set_tool("select")` を
+        # `_curve_double_click` → `_finish_creation` → `_change_tool("select")` を
         # 呼ぶため、ハンドラ実行「後」の self._tool は既に "select" に変わって
         # おり、判定が死んでいた（レビュー所見）。
         if tool == "curve":
@@ -1728,8 +1790,8 @@ class ToolManager(QObject):
         (`_apply_pref_defaults`、C契約 §C-1)、続けて sticky defaults(P3契約 §4.2)を
         この順で適用する（同種を一度でも作っていればスタイル記憶が勝つ）。curve の
         「ツール切替時に下書きを確定する」経路
-        （`_finish_curve_draft_on_tool_change`）は `set_tool` の途中から呼ばれるため、
-        ここで `set_tool` を呼ぶと再入することになる。そのため選択までを行う
+        （`_finish_curve_draft_on_tool_change`）は `_change_tool` の途中から呼ばれるため、
+        ここでツールを切り替えると再入することになる。そのため選択までを行う
         この段と、続けて select ツールへ戻す `_finish_creation` とに分けてある。
         """
         undo_stack = self.scene.undo_stack
@@ -1781,7 +1843,9 @@ class ToolManager(QObject):
         生成された obj への適用のみ）。
         """
         result = self._push_creation(obj)
-        self.set_tool("select")
+        # `set_tool` は使わない: 左を押したまま確定する経路（curve の始点クリックなど）が
+        # 「ドラッグ中のツール切替」として破棄されないようにする。
+        self._change_tool("select")
         return result
 
     # ------------------------------------------------------------------
@@ -2187,10 +2251,10 @@ class ToolManager(QObject):
         self._curve_hover = None
 
     def _finish_curve_draft_on_tool_change(self) -> None:
-        """`set_tool` からのみ呼ぶ: 下書き(2点以上)を確定するが select ツールへは戻さない。
+        """`_change_tool` からのみ呼ぶ: 下書き(2点以上)を確定するが select ツールへは戻さない。
 
-        `set_tool` の実行途中から呼ばれるため、ここで `set_tool("select")` を
-        呼ぶ `_finish_creation` を使うと再入する。`_push_creation` だけを使う。
+        ツール切替の実行途中から呼ばれるため、ここで select へ切り替える
+        `_finish_creation` を使うと再入する。`_push_creation` だけを使う。
         """
         points = self._curve_points
         self._cancel_curve_draft()

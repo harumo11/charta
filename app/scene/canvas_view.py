@@ -456,6 +456,33 @@ class CanvasView(QGraphicsView):
         self.artboard_resize_preview.emit(-1, -1)
         self.viewport().update()
 
+    def cancel_grip_drag(self) -> None:
+        """グリップのドラッグ中ならモデル変更なしで中止する（ドラッグ中のツール切替用）。"""
+        self._cancel_grip_drag()
+
+    def end_qt_press(self) -> None:
+        """左ボタンを押したまま、Qt 側のドラッグ状態だけを終わらせる（ツール切替の破棄用）。
+
+        ボタン無しの move を `QGraphicsView` へ直接渡す。これでシーンはマウスグラブを
+        外し（以後の move / release が破棄した item やハンドルに届かず、新しいツールが
+        release を消費してもグラブが残らない）、ラバーバンドが畳まれ、ホイール時に Qt が
+        再生する「最後のマウスイベント」も無害になる。自前の `mouseMoveEvent` は
+        release の取りこぼしと判定するので通さない。`_left_down` は触らない。
+        """
+        pos = self._last_mouse_pos
+        if pos is None:
+            return
+        super().mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                pos,
+                self.viewport().mapToGlobal(pos.toPoint()).toPointF(),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+
     def _update_grip_cursor(self, pos: QPoint) -> None:
         """グリップ上でカーソルを SizeFDiag に切り替える（外れたら既定へ戻す）。"""
         hovering = self._is_over_grip(pos)
