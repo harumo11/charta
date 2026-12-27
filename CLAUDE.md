@@ -177,7 +177,7 @@ myproject/
 | `label` | str | **線に付いて動くラベル**の本文（2026-12-25 追加。§9.3a）。空・空白だけ＝ラベルなし。`\n` で複数行 |
 | `label_position` | float | ラベルを置く経路上の点。全長に対する割合 0.0–1.0（既定 0.5） |
 | `label_offset` | [dx,dy] | 経路上の点からラベル中心までのずれ（アートボード px、+y が下。既定 [0,0] = 線の上）。**相対ベクトル**なので、線の移動・複製・整列で値は変わらない |
-| `label_font_family`, `label_font_size` | str/float | 文字（既定は text と同じ Noto Sans CJK JP / 18） |
+| `label_font_family`, `label_font_size` | str/float | 文字（既定は text と同じ Noto Sans CJK JP / 18）。サイズの単位は text の `font_size` と同じ（ポイント） |
 | `label_bold`, `label_italic` | bool | 太字・斜体（下線は持たない） |
 | `label_color` | str | 文字色 |
 | `label_background` | str or null | 背景色。**既定 `#FFFFFF`（線を隠す）**。null=背景なし（線が文字の下を通る） |
@@ -193,7 +193,7 @@ myproject/
 | フィールド | 型 | 説明 |
 |---|---|---|
 | `text` | str | 本文 |
-| `font_family`, `font_size` | str/float | 既定は Noto Sans CJK（日本語可） |
+| `font_family`, `font_size` | str/float | 既定は Noto Sans CJK（日本語可）。**`font_size` はポイント（96dpi）で、アートボード px ではない**。文字は `font_size × 4/3` を整数に丸めた px で描かれる（18 → 24px、20 → 27px。`text_item.font_for`）。下の注釈を参照 |
 | `bold`, `italic`, `underline` | bool | — |
 | `color` | str | 文字色 |
 | `align` | str | "left"/"center"/"right" |
@@ -204,8 +204,17 @@ myproject/
 | フィールド | 型 | 説明 |
 |---|---|---|
 | `latex` | str | LaTeX ソース（mathtext サブセット）。**再編集の真実源** |
-| `font_size` | float | pt |
+| `font_size` | float | **ほぼそのまま px**（text と違い 4/3 倍されない。箱に合わせて拡縮する。text と大きさをそろえるなら 4/3 倍にする） |
 | `color` | str | 数式色 |
+
+> 注釈（文字の大きさの単位。2026-12-28）: text の `font_size` と線の `label_font_size` は**ポイント**で、
+> 画面・SVG・PNG・PDF のすべてが「`font_size × 96/72` を整数に丸めた px」（`QFontInfo.pixelSize()`）で描く。
+> math の `font_size` だけは、matplotlib の SVG を QSvgRenderer が読む都合で**ほぼ px** になる（`\mathrm{H}` の高さが
+> font_size 100 で 68px。text の H は 97px）。以前は診断（`small_text`・`low_contrast` の 14pt 境界・ラベルの拡大率）が
+> text の `font_size` を px とみなし、実寸より約 25% 小さく見積もっていた。換算は `app/graphics/legibility.py` の
+> `text_font_px` / `font_size_for_px`（Qt の 2 段の丸めと同じ式。Qt 非依存）と `diagnostics.drawn_font_px`
+> （math だけそのまま返す）に一本化してある。**描画側（`font_for`）は変えていない。** エージェントには
+> `describe_schema` の `font_size` / `label_font_size` の note と MCP の説明文で単位を伝える。
 
 **connector**（図形に追従する矢印）
 | フィールド | 型 | 説明 |
@@ -1323,6 +1332,22 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
   大きいオブジェクトに「動かす」案を返すと、送り返しても同じ警告が出続けて往復が
   終わらない。この場合は縮める案を返す（`fits` フラグで分岐）。収束することを
   `tests/test_agent_api.py` が固定している。
+- **`small_text` は実際に描かれる px で判定する**（2026-12-28。§7.2 の注釈）。閾値は出力実寸 6pt で、
+  丸めで出たり消えたりしないよう 0.05pt の許容を持つ（`is_small_text`）。大きくする案は、検出と同じ述語を
+  満たす最小の整数 px から逆算する（`smallest_readable_px` → `font_size_for_px`。1 回で消える）。
+  既定アートボード（1920px / 170mm）の既定 18pt は 24px = 6.02pt で所見なし、px = 書き出し px のアートボード
+  （2008px / 170mm）では 5.8pt で出る。既定の math 18 は 4.5pt で出る（実際に小さい）。
+- **図形の中に置いた文字（`text_overflow` の `host_shape`）** は、ラベル先が楕円のとき、文字の箱の 4 隅ではなく
+  **描かれる文字の矩形**（`text_outline.text_block_rect`。画面と同じ関数）の 4 隅で判定する。以前は、楕円と同じ箱に
+  置いた text（説明文が勧める置き方）が必ず誤検出になり、案を送っても同じ所見が出続けた（円の中の「+」）。
+  矩形の検出は変えていない。修正案は楕円・矩形・画像とも `diagnose._suggest_host_fix` 1 つで、検出と同じ述語
+  `diagnostics.inside_host` で合否を見る: (1) 箱ごと入るなら移動、(2) 背景なしの text は**font を変えず、箱を文字の
+  矩形まで縮めてラベル先の中央へ置く**（箱を dx/dy で動かす案は、大きい箱がラベル先の外へずれて overlap / clipped を
+  新しく作った）、(3) font と箱を縮める、(4) どれも駄目なら案なし。縮めると出力で 6pt を下回る・紙からはみ出す
+  ときは案を付けない（small_text や clipped の案と往復するため）。
+  - 既知の制約: 判定は字面ではなく行の箱で見るので、小さい円では実際に収まっている文字にも出ることがある
+    （40px の円に「×」20pt。案は 1 回で収束する）。ラベル先の中央に別の図形・文字があると、overlap の案と往復する
+    ことが残る。箱を縮めた text は、後から本文を伸ばすとすぐ折り返す（自然寸法の text と同じ状態）。
 - `app/agent/diagnose.py`: GUI スレッドでスナップショットを作る側。text の採寸
   （`text_outline.measure_text` の QTextLayout エンジン）など Qt が要る処理はここで行い、`diagnostics.py` の純関数へ渡す。
   遅延評価（要求された検査だけ採寸する）と revision キャッシュ（同じ revision の

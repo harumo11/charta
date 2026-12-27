@@ -213,15 +213,15 @@ def test_a_fix_for_a_right_aligned_label_at_the_artboard_edge(api: AgentAPI) -> 
 
 
 @pytest.mark.parametrize(
-    ("w", "h", "rotation", "text"),
+    ("w", "h", "rotation", "text", "clean"),
     [
-        (186, 78, 30, {"text": "Multi-Head Attention", "font_size": 8}),
-        (201, 119, 30, {"text": "Softmax", "font_size": 40}),
-        (67, 32, 0, {"text": "埋め込み", "font_size": 18}),
+        (186, 78, 30, {"text": "Multi-Head Attention", "font_size": 8}, False),
+        (201, 119, 30, {"text": "Softmax", "font_size": 40}, True),
+        (67, 32, 0, {"text": "埋め込み", "font_size": 18}, False),
     ],
 )
 def test_a_fix_in_a_rectangle_does_not_loop(
-    api: AgentAPI, w: float, h: float, rotation: float, text: dict[str, Any]
+    api: AgentAPI, w: float, h: float, rotation: float, text: dict[str, Any], clean: bool
 ) -> None:
     box = {"x": 600, "y": 500, "width": w, "height": h}
     host = {"type": "rect", **box, "rotation": rotation}
@@ -234,6 +234,17 @@ def test_a_fix_in_a_rectangle_does_not_loop(
                 getattr(api, call["tool"])(**call["arguments"])
         findings = api.critique()["findings"]
     assert not any("corrected_call" in f for f in findings)
+    if clean:
+        assert findings == []
+
+
+def test_the_text_bbox_in_a_rectangle_is_not_rounded(api: AgentAPI) -> None:
+    host = {"type": "rect", "x": 600, "y": 500, "width": 120, "height": 60}
+    text = {"type": "text", "text": "abc", "x": 605.123, "y": 505.456}
+    api.create_objects([host, {**text, "width": 150.789, "height": 40.111}])
+    (finding,) = api.critique(checks=["text_overflow"])["findings"]
+    assert finding["kind"] == "host_shape"
+    assert finding["text_bbox"] == [605.123, 505.456, 150.789, 40.111]
 
 
 @pytest.mark.parametrize("shape", ["rect", "ellipse"])

@@ -696,7 +696,7 @@ class AgentAPI:
 
         ラベル先（楕円・矩形・画像）に収まらない文字は、縮めると出力で 6pt を下回るとき、または
         中央に置くとアートボードからはみ出すときは `corrected_call` が付かない
-        （ラベル先を広げる・アートボード内へ移すか、文字を短くする）。
+        （ラベル先を広げる・アートボード内へ移す・箱の幅を狭めて折り返すか、文字を短くする）。
 
         `checks` に渡せる名前は offscreen / clipped /
         degenerate / overlap / occluded / text_overflow / low_contrast /

@@ -605,7 +605,8 @@ def _suggest_host_fix(
     """ラベル先（楕円・矩形）からはみ出した文字の修正案。直せなければ None。
 
     順に、(1) 箱が入るなら中央へ移す、(2) 箱を文字の寸法まで縮めて中央に置く（text のみ。
-    font_size は変えない）、(3) font_size と箱を縮める。楕円の背景なしの text は判定が
+    font_size は変えない）、(3) font_size と箱を縮める（余白を持たせて見つからなければ、
+    余白を詰めて同じ大きさを試し直す）。楕円の背景なしの text は判定が
     文字の矩形なので (1) を使わない（箱を動かすと、見えない箱が楕円の外へずれる）。
     """
     artboard = snapshot.artboard
@@ -645,8 +646,8 @@ def _suggest_host_fix(
         return None
     # これより縮めると small_text になり、大きくする案と小さくする案で往復する。
     smallest = diagnostics.smallest_readable_px(artboard) or 1
-    # 背景も math も無い text の箱は見えないので幅の余裕を広めにとる（足りないと余計に折り返す）。
-    pad = (1.0 if obj.text_block is None else 3.0, 2.0)
+    # text は幅の余裕を広めにとる（足りないと余計に折り返す）。math は箱に合わせて描く。
+    pad = (1.0 if obj.type == "math" else 3.0, 2.0)
     if obj.type == "math":
         size = math.floor(obj.font_size * min(1.0 / reach, 1.0) * 10.0) / 10.0
         sizes = []
@@ -660,14 +661,17 @@ def _suggest_host_fix(
             (legibility.font_size_for_px(new_px, snapshot.font_dpi), new_px / px)
             for new_px in range(min(math.floor(px / reach), px), smallest - 1, -1)
         ]
-    for font_size, scale in sizes:
-        probe = _centered_probe(obj, host, (block_w * scale, block_h * scale), pad)
-        if _fits_host(probe, host, artboard, inset=1.0):
-            return update(
-                probe,
-                "ラベル先に入らないので、箱とフォントを縮めて中央に収めます",
-                font_size=max(font_size, 1.0),
-            )
+    # 下限の大きさの近くでは余白のせいで落ちるので、全滅したら余白を詰めて試し直す。
+    for (pad_w, pad_h), inset in ((pad, 1.0), ((1.0, 0.0), 0.0)):
+        for font_size, scale in sizes:
+            block = (block_w * scale, block_h * scale)
+            probe = _centered_probe(obj, host, block, (pad_w, pad_h))
+            if _fits_host(probe, host, artboard, inset=inset):
+                return update(
+                    probe,
+                    "ラベル先に入らないので、箱とフォントを縮めて中央に収めます",
+                    font_size=max(font_size, 1.0),
+                )
     return None
 
 
