@@ -81,7 +81,7 @@ _RESIZABLE_TYPES = frozenset({"rect", "ellipse", "image", "text", "math", "freeh
 def _text_sizes(
     obj: BaseObject,
 ) -> tuple[tuple[float, float] | None, tuple[float, float] | None, diagnostics.Box | None]:
-    """text の実レイアウト寸法・内容にちょうど合う寸法・描かれる矩形（回転前）を採る。
+    """text の実レイアウト寸法・内容にちょうど合う寸法・文字の矩形（回転前）を採る。
 
     `TextItem._text_layout_rect` と**同じ経路**（`font_for` +
     `text_outline.measure_text` の QTextLayout エンジン）を通す。式を写すと
@@ -97,9 +97,7 @@ def _text_sizes(
     rect = text_block_rect(
         obj.text, font, float(obj.width), float(obj.height), obj.align, obj.valign
     )
-    block = None
-    if obj.background is None:  # 背景は箱全体を塗るので、箱が描かれる範囲
-        block = (obj.x + rect.x(), obj.y + rect.y(), rect.width(), rect.height())
+    block = (obj.x + rect.x(), obj.y + rect.y(), rect.width(), rect.height())
     return ((rect.width(), rect.height()), default_text_size(obj.text, font), block)
 
 
@@ -147,9 +145,9 @@ def _object_snapshot(
 
     layout_size: tuple[float, float] | None = None
     natural_size: tuple[float, float] | None = None
-    text_block: diagnostics.Box | None = None
+    text_rect: diagnostics.Box | None = None
     if measure_text and obj.type == "text":
-        layout_size, natural_size, text_block = _text_sizes(obj)
+        layout_size, natural_size, text_rect = _text_sizes(obj)
     labeled = obj.type in _LINE_LABEL_TYPES
     has_text = False
     if labeled:
@@ -195,7 +193,11 @@ def _object_snapshot(
         font_size=float(getattr(obj, "font_size", 0.0)),
         text_layout_size=layout_size,
         text_natural_size=natural_size,
-        text_block=text_block,
+        # 背景は箱全体を塗るので、背景つきは箱が描かれる範囲。
+        text_block=text_rect if getattr(obj, "background", None) is None else None,
+        text_rect=text_rect,
+        align=str(getattr(obj, "align", "left")),
+        valign=str(getattr(obj, "valign", "top")),
         label=obj.label if has_text else "",
         label_font_size=float(getattr(obj, "label_font_size", 0.0)) if labeled else 0.0,
         label_color=getattr(obj, "label_color", None) if labeled else None,
@@ -471,46 +473,7 @@ def suggest_fix(
             host = _object(snapshot, finding.get("host_id"))
             if host is None:
                 return None
-            if host.type == "ellipse":
-                return _suggest_ellipse_label_fix(obj, host, snapshot)
-            host_x, host_y, host_w, host_h = host.box
-            _tx, _ty, text_w, text_h = obj.box
-            if text_w <= 0.0 or text_h <= 0.0:
-                return None
-            if text_w <= host_w and text_h <= host_h:
-                return {
-                    "tool": "move_objects",
-                    "arguments": {
-                        "items": [
-                            {
-                                "id": obj.id,
-                                "relative": {"to": host.id, "side": "inside", "align": "center"},
-                            }
-                        ]
-                    },
-                    "note": "ラベルをラベル先の中央へ収めます",
-                }
-            # **箱とフォントを一緒に縮める。** フォントだけ縮めても文字の箱は
-            # 変わらないので host からはみ出したままで直らない。箱だけ縮めると
-            # 今度は own_box のあふれが出て、自然サイズへ戻され、また host から
-            # はみ出す — と振動する。両方を同じ比率で縮めるのが唯一収束する形。
-            scale = min(host_w / text_w, host_h / text_h)
-            new_w = text_w * scale
-            new_h = text_h * scale
-            item: dict[str, Any] = {
-                "id": obj.id,
-                "x": round(host_x + (host_w - new_w) / 2.0, 1),
-                "y": round(host_y + (host_h - new_h) / 2.0, 1),
-                "width": round(new_w, 1),
-                "height": round(new_h, 1),
-            }
-            if obj.font_size > 0.0:
-                item["font_size"] = max(round(obj.font_size * scale, 1), 1.0)
-            return {
-                "tool": "update_objects",
-                "arguments": {"items": [item]},
-                "note": "ラベル先より大きいので、箱とフォントを同じ比率で縮めて中央に収めます",
-            }
+            return _suggest_host_fix(obj, host, snapshot)
         if obj.text_natural_size is not None:
             w, h = obj.text_natural_size
             return {
@@ -586,63 +549,126 @@ def _suggest_connector_move(
     }
 
 
-def _suggest_ellipse_label_fix(
+_ALIGN_FACTOR = {"left": 0.0, "center": 0.5, "right": 1.0}
+_VALIGN_FACTOR = {"top": 0.0, "middle": 0.5, "bottom": 1.0}
+
+
+def _fits_host(
+    probe: diagnostics.ObjectSnapshot,
+    host: diagnostics.ObjectSnapshot,
+    artboard: diagnostics.ArtboardSnapshot,
+    inset: float = 0.0,
+) -> bool:
+    """修正後の姿 `probe` が所見を消し、はみ出しの所見も作らないか（検出と同じ述語）。"""
+    shrunk = dataclasses.replace(host, box=bx.inflate(host.box, -inset))
+    return diagnostics.inside_host(probe, shrunk) and diagnostics.box_inside_artboard(
+        bx.rotated_aabb(probe.box, probe.rotation), artboard.width_px, artboard.height_px
+    )
+
+
+def _centered_probe(
+    obj: diagnostics.ObjectSnapshot,
+    host: diagnostics.ObjectSnapshot,
+    block: tuple[float, float],
+    pad: tuple[float, float],
+) -> diagnostics.ObjectSnapshot:
+    """文字の寸法 `block` ＋余白 `pad` の箱を、ラベル先の中央に置いた姿。
+
+    判定が文字の矩形（`obj.text_block`）なら、align / valign で寄る分を打ち消して文字の
+    中心を合わせる。箱で判定するものは箱の中心を合わせる。
+    """
+    new_w = math.ceil((block[0] + pad[0]) * 10.0) / 10.0
+    new_h = math.ceil((block[1] + pad[1]) * 10.0) / 10.0
+    ax = _ALIGN_FACTOR.get(obj.align, 0.0)
+    ay = _VALIGN_FACTOR.get(obj.valign, 0.0)
+    judged_by_text = host.type == "ellipse" and obj.text_block is not None
+    offset = (
+        ((new_w - block[0]) * (ax - 0.5), (new_h - block[1]) * (ay - 0.5))
+        if judged_by_text
+        else (0.0, 0.0)
+    )
+    ox, oy = bx.rotate_point(offset, (0.0, 0.0), obj.rotation)
+    cx, cy = bx.box_center(bx.normalized(host.box))
+    x = round(cx - ox - new_w / 2.0, 1)
+    y = round(cy - oy - new_h / 2.0, 1)
+    text_block = None
+    if obj.text_block is not None:
+        text_block = (x + (new_w - block[0]) * ax, y + (new_h - block[1]) * ay, *block)
+    return dataclasses.replace(obj, box=(x, y, new_w, new_h), text_block=text_block)
+
+
+def _suggest_host_fix(
     obj: diagnostics.ObjectSnapshot,
     host: diagnostics.ObjectSnapshot,
     snapshot: diagnostics.DocumentSnapshot,
 ) -> dict[str, Any] | None:
-    """楕円からはみ出した文字: 描かれる矩形の中心を楕円の中心へ。入らなければ縮める。"""
-    corners = diagnostics.drawn_text_corners(obj)
+    """ラベル先（楕円・矩形）からはみ出した文字の修正案。直せなければ None。
+
+    順に、(1) 箱が入るなら中央へ移す、(2) 箱を文字の寸法まで縮めて中央に置く（text のみ。
+    font_size は変えない）、(3) font_size と箱を縮める。楕円の背景なしの text は判定が
+    文字の矩形なので (1) を使わない（箱を動かすと、見えない箱が楕円の外へずれる）。
+    """
+    artboard = snapshot.artboard
     center = bx.box_center(bx.normalized(host.box))
-    cx = sum(p[0] for p in corners) / 4.0
-    cy = sum(p[1] for p in corners) / 4.0
-    dx, dy = center[0] - cx, center[1] - cy
-    centered = [(px + dx, py + dy) for px, py in corners]
-    if 0.0 < bx.ellipse_reach(centered, host.box, host.rotation) <= 1.0:
-        return {
-            "tool": "move_objects",
-            "arguments": {"items": [{"id": obj.id, "dx": round(dx, 1), "dy": round(dy, 1)}]},
-            "note": "文字をラベル先の楕円の中央へ移します",
-        }
-    # 縮めた後の採寸の誤差を吸収するため、1px 内側の楕円に収める。
-    reach = bx.ellipse_reach(centered, bx.inflate(host.box, -1.0), host.rotation)
-    if reach <= 0.0:
+    if host.type != "ellipse" or obj.text_block is None:
+        x, y, w, h = bx.normalized(obj.box)
+        current = bx.box_center((x, y, w, h))
+        dx, dy = round(center[0] - current[0], 1), round(center[1] - current[1], 1)
+        moved = dataclasses.replace(obj, box=(x + dx, y + dy, w, h), text_block=None)
+        if _fits_host(moved, host, artboard):
+            return {
+                "tool": "move_objects",
+                "arguments": {"items": [{"id": obj.id, "dx": dx, "dy": dy}]},
+                "note": "文字をラベル先の中央へ移します",
+            }
+
+    def update(probe: diagnostics.ObjectSnapshot, note: str, **extra: float) -> dict[str, Any]:
+        x, y, w, h = (round(v, 1) for v in probe.box)
+        item = {"id": obj.id, "x": x, "y": y, "width": w, "height": h, **extra}
+        return {"tool": "update_objects", "arguments": {"items": [item]}, "note": note}
+
+    _x, _y, block_w, block_h = bx.normalized(obj.box if obj.text_rect is None else obj.text_rect)
+    if obj.type == "text":
+        # 幅の +1 は `default_text_size` と同じ、折り返しの丸め誤差の余裕。
+        probe = _centered_probe(obj, host, (block_w, block_h), (1.0, 0.0))
+        if _fits_host(probe, host, artboard):
+            return update(probe, "箱を文字の大きさに合わせて、ラベル先の中央に置きます")
+
+    # (3) 文字の矩形がはみ出している倍率から、縮める大きさの出発点を決める。
+    reach_of = bx.ellipse_reach if host.type == "ellipse" else bx.box_reach
+    probe = _centered_probe(obj, host, (block_w, block_h), (0.0, 0.0))
+    # 縮めた後の採寸の誤差を吸収するため、1px 内側に収める。
+    reach = reach_of(
+        diagnostics.drawn_text_corners(probe), bx.inflate(host.box, -1.0), host.rotation
+    )
+    if reach <= 0.0 or obj.font_size <= 0.0:
         return None
     # これより縮めると small_text になり、大きくする案と小さくする案で往復する。
-    smallest = diagnostics.smallest_readable_px(snapshot.artboard) or 1
-    item: dict[str, Any] = {"id": obj.id}
+    smallest = diagnostics.smallest_readable_px(artboard) or 1
+    # 背景も math も無い text の箱は見えないので幅の余裕を広めにとる（足りないと余計に折り返す）。
+    pad = (1.0 if obj.text_block is None else 3.0, 2.0)
     if obj.type == "math":
-        scale = 1.0 / reach
-        font_size = math.floor(obj.font_size * scale * 10.0) / 10.0
-        if font_size < smallest:
-            return None
+        size = math.floor(obj.font_size * min(1.0 / reach, 1.0) * 10.0) / 10.0
+        sizes = []
+        while size >= smallest:
+            sizes.append((size, size / obj.font_size))
+            size = math.floor(size * 0.98 * 10.0) / 10.0
     else:
-        # 文字の px は整数なので、切り捨てた px の比で箱も縮める（折り返しを変えない）。
+        # 文字の px は整数なので、px の比で箱も縮める（折り返しを変えない）。
         px = legibility.text_font_px(obj.font_size, snapshot.font_dpi)
-        new_px = math.floor(px / reach)
-        if new_px < smallest:
-            return None
-        scale = new_px / px
-        font_size = legibility.font_size_for_px(new_px, snapshot.font_dpi)
-    # 箱は文字の矩形に合わせる（元の箱が広いと、縮めた文字の折り返しが変わって収まらない）。
-    # 字幅と行の高さは px に正確には比例しないので、少しだけ余裕を持たせる。
-    _x, _y, block_w, block_h = bx.normalized(obj.box if obj.text_block is None else obj.text_block)
-    # 背景なしなら箱は見えないので幅の余裕を広めにとる（足りないと余計に折り返す）。
-    new_w = block_w * scale + (1.0 if obj.text_block is None else 3.0)
-    new_h = block_h * scale + 2.0
-    item.update(
-        x=round(center[0] - new_w / 2.0, 1),
-        y=round(center[1] - new_h / 2.0, 1),
-        width=round(new_w, 1),
-        height=round(new_h, 1),
-    )
-    if obj.font_size > 0.0:
-        item["font_size"] = max(font_size, 1.0)
-    return {
-        "tool": "update_objects",
-        "arguments": {"items": [item]},
-        "note": "ラベル先の楕円に入らないので、箱とフォントを縮めて中央に収めます",
-    }
+        sizes = [
+            (legibility.font_size_for_px(new_px, snapshot.font_dpi), new_px / px)
+            for new_px in range(min(math.floor(px / reach), px), smallest - 1, -1)
+        ]
+    for font_size, scale in sizes:
+        probe = _centered_probe(obj, host, (block_w * scale, block_h * scale), pad)
+        if _fits_host(probe, host, artboard, inset=1.0):
+            return update(
+                probe,
+                "ラベル先に入らないので、箱とフォントを縮めて中央に収めます",
+                font_size=max(font_size, 1.0),
+            )
+    return None
 
 
 def _readable_font_size(

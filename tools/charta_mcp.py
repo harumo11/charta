@@ -494,8 +494,9 @@ def critique(
     経路を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
     どれかで直す。密な図では `ids` / `checks` で絞る。
 
-    楕円に入らない文字は、縮めると出力で 6pt を下回るとき `corrected_call` が付かない
-    （楕円を広げるか、文字を短くする）。
+    ラベル先（楕円・矩形・画像）に収まらない文字は、縮めると出力で 6pt を下回るとき、または
+    中央に置くとアートボードからはみ出すときは `corrected_call` が付かない
+    （ラベル先を広げる・アートボード内へ移すか、文字を短くする）。
 
     **描いた直後にこれを 1 回呼ぶ方が `render_canvas` で目視するより安く、
     判定もぶれない。**
@@ -549,7 +550,8 @@ def create_objects(
           connections=[{"source_ref": "A", "target_ref": "B",
                         "source_anchor": "right", "target_anchor": "left"}])
 
-    矩形内の文字は、text を矩形と同じ box に置き `align`/`valign` で寄せると y の手計算が要らない。
+    矩形内の文字は（楕円でも同じ）、text を矩形と同じ box に置き `align`/`valign` で寄せると
+    y の手計算が要らない。
     line / arrow と `connections` の説明文は `label` に書く（線に付いて動く。空白だけは
     ラベルなし）。`label_position` は 0〜1、`label_offset` は `[dx, dy]`(px)・+y が下
     （線の上側は dy が負）、`label_bold` / `label_italic` は bool、`label_background` の

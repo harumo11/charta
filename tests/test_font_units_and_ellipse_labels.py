@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from app.agent import schema
+from app.agent import diagnose, schema
 from app.agent.api import AgentAPI
 from app.export.line_label import label_font
 from app.graphics import diagnostics, legibility
@@ -122,8 +122,10 @@ def test_a_background_counts_as_part_of_the_text(api: AgentAPI) -> None:
 @pytest.mark.parametrize(
     ("w", "h", "text", "tool"),
     [
-        (200, 80, {"text": "Softmax", "align": "left"}, "move_objects"),
-        (200, 80, {"text": "Softmax", "align": "right", "valign": "top"}, "move_objects"),
+        (200, 80, {"text": "Softmax", "align": "left"}, "update_objects"),
+        (200, 80, {"text": "Softmax", "align": "right", "valign": "top"}, "update_objects"),
+        (300, 120, {"text": "Softmax", "align": "right", "rotation": 30}, "update_objects"),
+        (200, 120, {"text": "a", "background": "#ffffff"}, "update_objects"),
         (200, 200, {"text": "Softmax layer", "font_size": 40}, "update_objects"),
         (300, 140, {"text": "Feed\nForward", "font_size": 40}, "update_objects"),
         (200, 120, {"text": "a", "font_size": 40, "background": "#ffffff"}, "update_objects"),
@@ -138,7 +140,8 @@ def test_one_fix_puts_the_text_inside_the_ellipse(
     call = findings[0]["corrected_call"]
     assert call["tool"] == tool
     getattr(api, tool)(**call["arguments"])
-    assert api.critique(**query)["findings"] == []
+    # 全検査で見る（案が overlap や clipped を新しく作らないこと）。
+    assert api.critique()["findings"] == []
 
 
 @pytest.mark.parametrize(
@@ -168,8 +171,10 @@ def test_a_rotated_text_is_checked_around_its_box_center() -> None:
     near = {"text": "ab", "text_layout_size": (40.0, 20.0), "rotation": 90.0}
     out = obj(2, "text", box=box, text_block=(0.0, 20.0, 40.0, 20.0), **near)
     inside = obj(3, "text", box=box, text_block=(80.0, 20.0, 40.0, 20.0), **near)
+    # 箱の中心まわりに回せば内側、文字の矩形の中心まわりに回すと外側になる配置。
+    off_center = obj(4, "text", box=box, text_block=(40.0, 20.0, 40.0, 20.0), **near)
     board = diagnostics.ArtboardSnapshot(1920.0, 1080.0, 170.0, 300, "#ffffff")
-    snap = diagnostics.DocumentSnapshot(artboard=board, objects=(host, out, inside))
+    snap = diagnostics.DocumentSnapshot(artboard=board, objects=(host, out, inside, off_center))
     found = diagnostics.analyze(snap, ("text_overflow",))
     assert [f["id"] for f in found] == [2]
 
@@ -188,3 +193,96 @@ def test_text_that_really_sticks_out_of_an_ellipse_is_still_reported(
 ) -> None:
     query = _ellipse_and_text(api, w, h, **text)
     assert [f["kind"] for f in api.critique(**query)["findings"]] == [kind]
+
+
+def test_the_font_and_box_are_kept_when_only_the_box_is_too_big(api: AgentAPI) -> None:
+    """背景つきでも、箱を縮めれば入る文字は font_size を変えない。"""
+    query = _ellipse_and_text(api, 200, 120, text="a", font_size=40, background="#ffffff")
+    call = api.critique(**query)["findings"][0]["corrected_call"]
+    assert "font_size" not in call["arguments"]["items"][0]
+
+
+def test_a_fix_for_a_right_aligned_label_at_the_artboard_edge(api: AgentAPI) -> None:
+    """箱を平行移動すると clipped と往復していた配置。"""
+    box = {"x": 0, "y": 400, "width": 300, "height": 120}
+    text = {"type": "text", "text": "Softmax", "align": "right", "valign": "middle"}
+    api.create_objects([{"type": "ellipse", **box}, {**text, **box}])
+    (finding,) = api.critique()["findings"]
+    api.update_objects(**finding["corrected_call"]["arguments"])
+    assert api.critique()["findings"] == []
+
+
+@pytest.mark.parametrize(
+    ("w", "h", "rotation", "text"),
+    [
+        (186, 78, 30, {"text": "Multi-Head Attention", "font_size": 8}),
+        (201, 119, 30, {"text": "Softmax", "font_size": 40}),
+        (67, 32, 0, {"text": "埋め込み", "font_size": 18}),
+    ],
+)
+def test_a_fix_in_a_rectangle_does_not_loop(
+    api: AgentAPI, w: float, h: float, rotation: float, text: dict[str, Any]
+) -> None:
+    box = {"x": 600, "y": 500, "width": w, "height": h}
+    host = {"type": "rect", **box, "rotation": rotation}
+    api.create_objects([host, {"type": "text", "x": 605, "y": 505, **text}])
+    findings = api.critique()["findings"]
+    for _ in range(3):
+        for finding in findings:
+            if "corrected_call" in finding:
+                call = finding["corrected_call"]
+                getattr(api, call["tool"])(**call["arguments"])
+        findings = api.critique()["findings"]
+    assert not any("corrected_call" in f for f in findings)
+
+
+@pytest.mark.parametrize("shape", ["rect", "ellipse"])
+def test_no_fix_that_would_leave_the_artboard(api: AgentAPI, shape: str) -> None:
+    """ラベル先が紙の外へ出ているとき、中央へ移す案は clipped を作るので付けない。"""
+    host = {"type": shape, "x": -150, "y": 400, "width": 200, "height": 100}
+    api.create_objects([host, {"type": "text", "x": 5, "y": 395, "text": "abcd"}])
+    findings = api.critique(checks=["text_overflow"])["findings"]
+    assert findings and "corrected_call" not in findings[0]
+
+
+# -- 実際に描かれる px で決まる境界 ---------------------------------------------
+
+
+@pytest.mark.parametrize(("size", "reported"), [(41, True), (42, False)])
+def test_the_large_text_contrast_limit_uses_the_drawn_px(
+    api: AgentAPI, size: int, reported: bool
+) -> None:
+    """既定アートボードで 42pt は 56px = 14.06pt（必要比 3.0）。px = font_size なら 10.5pt。"""
+    grey = "#888888"  # 白に対して 3.5
+    api.create_objects(
+        [
+            {"type": "text", "x": 50, "y": 50, "text": "abc", "font_size": size, "color": grey},
+            {
+                "type": "line",
+                "p1": [50, 500],
+                "p2": [900, 500],
+                "label": "abc",
+                "label_font_size": size,
+                "label_color": grey,
+            },
+        ]
+    )
+    findings = api.critique(checks=["low_contrast"])["findings"]
+    assert len(findings) == (2 if reported else 0)
+
+
+def test_a_label_is_scaled_by_the_ratio_of_drawn_px() -> None:
+    """10pt は 13px、18.8pt は 25px。pt の比（1.88）ではなく px の比で箱を見積もる。"""
+    label = diagnostics.ObjectSnapshot(
+        id=1,
+        type="line",
+        name="l",
+        box=(0.0, 0.0, 1.0, 1.0),
+        rotation=0.0,
+        opacity=1.0,
+        visible=True,
+        z_index=0,
+        label="a",
+        label_font_size=10.0,
+    )
+    assert diagnose._label_scale(label, 18.8, 96.0) == 25 / 13

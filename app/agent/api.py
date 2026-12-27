@@ -694,8 +694,9 @@ class AgentAPI:
         経路を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
         どれかで直す。密な図では `ids` / `checks` で絞る。
 
-        楕円に入らない文字は、縮めると出力で 6pt を下回るとき `corrected_call` が付かない
-        （楕円を広げるか、文字を短くする）。
+        ラベル先（楕円・矩形・画像）に収まらない文字は、縮めると出力で 6pt を下回るとき、または
+        中央に置くとアートボードからはみ出すときは `corrected_call` が付かない
+        （ラベル先を広げる・アートボード内へ移すか、文字を短くする）。
 
         `checks` に渡せる名前は offscreen / clipped /
         degenerate / overlap / occluded / text_overflow / low_contrast /

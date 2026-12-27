@@ -132,6 +132,16 @@ def ellipse_reach(points: list[Point], box: Box, rotation: float = 0.0) -> float
     return reach
 
 
+def box_reach(points: list[Point], box: Box, rotation: float = 0.0) -> float:
+    """`ellipse_reach` の矩形版（1.0 以下なら全部内側）。潰れた矩形は 0.0。"""
+    x, y, w, h = normalized(box)
+    if w <= 0.0 or h <= 0.0:
+        return 0.0
+    cx, cy = box_center((x, y, w, h))
+    local = [rotate_point(p, (cx, cy), -rotation) for p in points]
+    return max(max(abs(px - cx) / (w / 2.0), abs(py - cy) / (h / 2.0)) for px, py in local)
+
+
 def boxes_overlap(a: Box, b: Box) -> bool:
     """軸並行 box 同士が重なるか（辺で接するだけは重なりとしない）。"""
     ax, ay, aw, ah = normalized(a)

@@ -350,7 +350,7 @@ TRAPS: list[str] = [
     "キーは型ごとに違う。例えば arrow_size は line / arrow / connector にあるが "
     "rect には無い。この型に無いキーを送ると key_not_on_type で「持っている型」が返る",
     "矩形の中にラベルを置くときは、text を矩形と同じ box（x/y/width/height）に置いて "
-    "align='center' + valign='middle' にする。y を手計算する必要はない",
+    "align='center' + valign='middle' にする（楕円でも同じ）。y を手計算する必要はない",
     "既存オブジェクトを別のオブジェクト基準で揃えるなら "
     "arrange_objects(ids=[...], action='center_v', relative_to=<基準id>)。基準は動かない",
     "全バッチメソッドの配列引数は items で、要素はフラット。引数形を忘れたら "

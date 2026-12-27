@@ -145,8 +145,13 @@ class ObjectSnapshot:
     text_layout_size: tuple[float, float] | None = None
     #: 内容にちょうど合う既定寸法 (w, h)。修正案の width/height に使う。
     text_natural_size: tuple[float, float] | None = None
-    #: 実際に文字が描かれる矩形（回転前。中心は `box` の中心）。背景つき・math は None。
+    #: 文字の矩形で判定するときの矩形（回転前・回転中心は `box` の中心）。背景つき・math は
+    #: None（箱で判定する）。
     text_block: Box | None = None
+    #: text の文字が描かれる矩形（背景の有無に依らない。回転前）。箱を縮める修正案が使う。
+    text_rect: Box | None = None
+    align: str = "left"
+    valign: str = "top"
     #: line / arrow / connector のラベル。空ならラベルなし。
     label: str = ""
     label_font_size: float = 0.0
@@ -1018,7 +1023,7 @@ def drawn_text_corners(obj: ObjectSnapshot) -> list[bx.Point]:
     return [bx.rotate_point(p, center, obj.rotation) for p in bx.corners(block)]
 
 
-def _inside_host(obj: ObjectSnapshot, host: ObjectSnapshot) -> bool:
+def inside_host(obj: ObjectSnapshot, host: ObjectSnapshot) -> bool:
     """文字がラベル先の実形状に収まっているか。
 
     楕円は、箱ではなく描かれる文字の矩形で見る（楕円と同じ箱に置いて中央揃えにすると、
@@ -1164,8 +1169,12 @@ def _text_overflow_findings(
             )
             return findings
     host = find_host_shape(snapshot, obj)
-    if host is not None and not _inside_host(obj, host):
-        shown = obj.box if host.type != "ellipse" or obj.text_block is None else obj.text_block
+    if host is not None and not inside_host(obj, host):
+        if host.type != "ellipse":
+            text_bbox = list(bx.normalized(obj.box))
+        else:
+            shown = obj.box if obj.text_block is None else obj.text_block
+            text_bbox = [round(v, 2) for v in bx.normalized(shown)]
         findings.append(
             _finding(
                 "text_overflow",
@@ -1174,7 +1183,7 @@ def _text_overflow_findings(
                 f" {host.id} ({host.type}) からはみ出しています",
                 kind="host_shape",
                 host_id=host.id,
-                text_bbox=[round(v, 2) for v in bx.normalized(shown)],
+                text_bbox=text_bbox,
             )
         )
     return findings
