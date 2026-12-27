@@ -17,6 +17,7 @@ Qt 非依存の純 Python 関数群。表示（`connector_item.py`）と SVG エ
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,11 +36,14 @@ from app.graphics.avoid import (
 from app.graphics.boxes import EPS, Box, Point
 from app.graphics.boxes import box_center as _box_center
 from app.graphics.boxes import rotate_point as _rotate_point
-from app.model.objects import binding_slots, geometry_kind
+from app.graphics.polyline import simplify_polyline
+from app.graphics.waypoints import solve_waypoint_legs
+from app.model.objects import binding_slots, geometry_kind, normalize_waypoints
 
 __all__ = [
     "Box",
     "ConnectorEnd",
+    "ConnectorPath",
     "LiveEnd",
     "NEAREST_PAIR_MODE",
     "Point",
@@ -50,10 +54,13 @@ __all__ = [
     "compute_endpoints",
     "connector_endpoints_from_model",
     "connector_ends",
+    "connector_path",
     "connector_route",
     "connector_route_bounding_box",
+    "detached_waypoints",
     "endpoint_direction",
     "line_endpoints_from_model",
+    "model_connector_path",
     "model_connector_route",
     "nearest_anchor_name",
     "resolve_anchor",
@@ -221,12 +228,22 @@ def _model_anchor_sets(
 
 
 def _model_obstacles(document: Any, conn: Any) -> list[Box]:
-    return collect_obstacles(document, conn) if conn.routing == "orthogonal" else []
+    # 経由点つきのコネクタは障害物を見ないので、集めない。
+    if conn.routing != "orthogonal" or normalize_waypoints(getattr(conn, "waypoints", ())):
+        return []
+    return collect_obstacles(document, conn)
 
 
 def model_connector_route(document: Any, conn: Any) -> list[Point]:
     """モデルだけから解いたコネクタの経路（画面と同じ。ラベル・SVG・外接矩形が共有する）。"""
     return connector_route(
+        conn, *_model_anchor_sets(document, conn), _model_obstacles(document, conn)
+    )
+
+
+def model_connector_path(document: Any, conn: Any) -> ConnectorPath:
+    """`model_connector_route` と同じ経路を、経由点で区切った区間つきで返す。"""
+    return connector_path(
         conn, *_model_anchor_sets(document, conn), _model_obstacles(document, conn)
     )
 
@@ -352,6 +369,20 @@ class ConnectorEnd:
     @property
     def route_end(self) -> RouteEnd:
         return RouteEnd(self.direction, self.box, self.outline)
+
+
+@dataclass(frozen=True)
+class ConnectorPath:
+    """解いたコネクタの経路。
+
+    `legs` は経由点で区切った区間で、常に `len(waypoints) + 1` 個（経由点が無ければ
+    `[points]`）。`legs[i]` は i 番目の点（0 = 始点、i = `waypoints[i - 1]`）から次の点
+    までなので、`legs[i]` の途中に足す点は `waypoints` の i 番目に挿入する。
+    orthogonal で飛ばした点（直前の点と同じ・終点と同じ）の区間は `[w, w]`。
+    """
+
+    points: list[Point]
+    legs: list[list[Point]]
 
 
 @dataclass(frozen=True)
@@ -936,14 +967,16 @@ def connector_ends(
     *,
     live_source: LiveEnd | None = None,
     live_target: LiveEnd | None = None,
+    live_waypoints: Sequence[Point] | None = None,
 ) -> tuple[ConnectorEnd, ConnectorEnd]:
     """`conn` の両端を解く。`live_*` を渡した端はモデルの接続の代わりにそれを使う。
 
     `obstacles`（`collect_obstacles` の戻り値）を渡すと、両端 nearest の辺の組が
     ふさがれているときに選び直す（画面と同じ端点になる）。None なら選び直さない。
+    `live_waypoints` は `connector_path` と同じ。
     """
-    source, target, _route = _solve_ends(
-        conn, src_set, tgt_set, obstacles, live_source, live_target
+    source, target, _path = _solve_ends(
+        conn, src_set, tgt_set, obstacles, live_source, live_target, live_waypoints
     )
     return (source, target)
 
@@ -955,8 +988,9 @@ def _solve_ends(
     obstacles: list[Box] | None,
     live_source: LiveEnd | None,
     live_target: LiveEnd | None,
-) -> tuple[ConnectorEnd, ConnectorEnd, list[Point] | None]:
-    """両端と、選び直しの過程で解けた経路（解いていなければ None）。"""
+    live_waypoints: Sequence[Point] | None,
+) -> tuple[ConnectorEnd, ConnectorEnd, ConnectorPath | None]:
+    """両端と、端を決める過程で解けた経路（解いていなければ None）。"""
 
     def side(
         anchor_set: dict[str, Point] | None,
@@ -971,6 +1005,11 @@ def _solve_ends(
     src = side(src_set, conn.source_point, conn.source_anchor, live_source)
     tgt = side(tgt_set, conn.target_point, conn.target_anchor, live_target)
     stub, heads = _connector_stub(conn), _connector_heads(conn)
+    raw = getattr(conn, "waypoints", ()) if live_waypoints is None else live_waypoints
+    waypoints = [(x, y) for x, y in normalize_waypoints(raw)]
+    if waypoints:
+        # 経由点つきは端を 1 つずつ解く（両端 nearest の組の選択・選び直しは通さない）。
+        return _solve_through(src, tgt, waypoints, conn.routing, stub, heads)
     source, target = resolve_connector_ends(*src, *tgt, conn.routing, stub=stub, heads=heads)
     if (
         obstacles is None
@@ -982,7 +1021,105 @@ def _solve_ends(
     assert src_box_set is not None and tgt_box_set is not None
     if _boxes_touch(_set_box(src_box_set), _set_box(tgt_box_set)):
         return (source, target, None)
-    return _reselect_pair((source, target), src_box_set, tgt_box_set, obstacles, stub, heads)
+    source, target, route = _reselect_pair(
+        (source, target), src_box_set, tgt_box_set, obstacles, stub, heads
+    )
+    return (source, target, None if route is None else ConnectorPath(route, [list(route)]))
+
+
+def _solve_through(
+    src: tuple[dict[str, Point] | None, Point, str],
+    tgt: tuple[dict[str, Point] | None, Point, str],
+    waypoints: list[Point],
+    routing: str,
+    stub: float,
+    heads: tuple[float, float],
+) -> tuple[ConnectorEnd, ConnectorEnd, ConnectorPath]:
+    """経由点つきの両端と経路。各端の「相手」は隣の経由点。"""
+    first, last = waypoints[0], waypoints[-1]
+    source = resolve_connector_ends(*src, None, first, "center", routing, stub=stub, heads=heads)[0]
+    target = resolve_connector_ends(None, last, "center", *tgt, routing, stub=stub, heads=heads)[1]
+    if routing == "straight":
+        points = [source.point, *waypoints, target.point]
+        legs = [[p, q] for p, q in zip(points, points[1:], strict=False)]
+        return (source, target, ConnectorPath(points, legs))
+    if routing != "orthogonal":
+        raise ValueError(f"unknown routing: {routing!r}")
+    source, target, legs = solve_waypoint_legs(
+        _end_choices(source, src[0], src[2], first),
+        waypoints,
+        _end_choices(target, tgt[0], tgt[2], last),
+        stub,
+        heads,
+    )
+    # 区間の継ぎ目の重複と直進の中間点を除く（折り返しの頂点は残る）。
+    points = simplify_polyline([p for leg in legs for p in leg])
+    if len(points) < 2:
+        points = [source.point, target.point]
+    points[0], points[-1] = source.point, target.point
+    return (source, target, ConnectorPath(points, legs))
+
+
+def _end_choices(
+    default: ConnectorEnd, anchor_set: dict[str, Point] | None, anchor: str, toward: Point
+) -> list[ConnectorEnd]:
+    """経由点つきの端の候補（先頭が既定）。
+
+    箱型の nearest は、隣の経由点 `toward` が箱の外にある側の辺（最大 2 つ）も候補に
+    して、経路の採点で選ぶ。`toward` と同じ座標の辺は入れない。
+    """
+    if anchor != "nearest" or anchor_set is None or not _is_box_set(anchor_set):
+        return [default]
+    x, y, w, h = _set_box(anchor_set)
+    outward: list[Point] = []
+    if toward[0] > x + w:
+        outward.append((1.0, 0.0))
+    if toward[0] < x:
+        outward.append((-1.0, 0.0))
+    if toward[1] > y + h:
+        outward.append((0.0, 1.0))
+    if toward[1] < y:
+        outward.append((0.0, -1.0))
+    names = dict.fromkeys(_side_toward(anchor_set, u) for u in outward)
+    others = [_side_end(anchor_set, name) for name in names if name != default.anchor]
+    return [default, *(end for end in others if math.dist(end.point, toward) >= EPS)]
+
+
+def connector_path(
+    conn: Any,
+    src_set: dict[str, Point] | None,
+    tgt_set: dict[str, Point] | None,
+    obstacles: list[Box],
+    *,
+    live_source: LiveEnd | None = None,
+    live_target: LiveEnd | None = None,
+    live_waypoints: Sequence[Point] | None = None,
+) -> ConnectorPath:
+    """端の解決 → stub の決定 → 経路、を 1 か所で行う。
+
+    `live_waypoints`: None ならモデルの `conn.waypoints`、`[]` なら経由点なしで解く。
+    経由点があるときは `obstacles` を見ない。必ず 2 点以上を返す。
+    """
+    source, target, path = _solve_ends(
+        conn, src_set, tgt_set, obstacles, live_source, live_target, live_waypoints
+    )
+    if path is not None:
+        return path
+    if conn.routing == "straight":
+        points = [source.point, target.point]
+    elif conn.routing == "orthogonal":
+        points = build_orthogonal_route(
+            source.point,
+            target.point,
+            obstacles,
+            start=source.route_end,
+            end=target.route_end,
+            stub=_connector_stub(conn),
+            heads=_connector_heads(conn),
+        )
+    else:
+        raise ValueError(f"unknown routing: {conn.routing!r}")
+    return ConnectorPath(points, [list(points)])
 
 
 def connector_route(
@@ -993,24 +1130,44 @@ def connector_route(
     *,
     live_source: LiveEnd | None = None,
     live_target: LiveEnd | None = None,
+    live_waypoints: Sequence[Point] | None = None,
 ) -> list[Point]:
-    """端の解決 → stub の決定 → 経路、を 1 か所で行う。"""
-    source, target, route = _solve_ends(conn, src_set, tgt_set, obstacles, live_source, live_target)
-    if route is not None:
-        return route
-    if conn.routing == "straight":
-        return [source.point, target.point]
-    if conn.routing != "orthogonal":
-        raise ValueError(f"unknown routing: {conn.routing!r}")
-    return build_orthogonal_route(
-        source.point,
-        target.point,
+    """`connector_path(...).points`。"""
+    return connector_path(
+        conn,
+        src_set,
+        tgt_set,
         obstacles,
-        start=source.route_end,
-        end=target.route_end,
-        stub=_connector_stub(conn),
-        heads=_connector_heads(conn),
-    )
+        live_source=live_source,
+        live_target=live_target,
+        live_waypoints=live_waypoints,
+    ).points
+
+
+def detached_waypoints(
+    path: ConnectorPath,
+    waypoints: Sequence[Point],
+    *,
+    source: bool,
+    target: bool,
+) -> list[list[float]]:
+    """端が固定点に変わる（接続先の削除・片側だけの複製）ときの新しい経由点。
+
+    固定点は向きを持たないので、`source` / `target` で指定した端の区間の折れ点を経由点
+    として焼き込んで形を保つ。`path` は変わる前の経路。経由点が無いコネクタは `[]`
+    （焼き込まない）。戻り値は常に新しいリスト。
+    """
+    points = normalize_waypoints(waypoints)
+    if not points:
+        return []
+    # 端の区間 = 退化していない最初 / 最後の区間。
+    real = [i for i, leg in enumerate(path.legs) if any(p != leg[0] for p in leg)]
+    if not real:
+        return points
+    chosen = {index for index, wanted in ((real[0], source), (real[-1], target)) if wanted}
+    for index in sorted(chosen, reverse=True):  # 後ろから挿入すれば前の番号はずれない
+        points[index:index] = [[float(x), float(y)] for x, y in path.legs[index][1:-1]]
+    return points
 
 
 def build_routing(

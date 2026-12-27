@@ -154,6 +154,26 @@ def _normalize_label_fields(d: dict[str, Any]) -> dict[str, Any]:
     return d
 
 
+#: コネクタの経由点の上限。画面とエージェントの検証が使う（読み込みでは切らない）。
+MAX_WAYPOINTS = 32
+
+
+def normalize_waypoints(value: Any) -> list[list[float]]:
+    """経由点の値を新しい `[[float, float], ...]` にする。
+
+    list / tuple でなければ `[]`。有限の数 2 個でない点は、その点だけ捨てる。
+    """
+    if not isinstance(value, list | tuple):
+        return []
+    return [
+        [float(point[0]), float(point[1])]
+        for point in value
+        if isinstance(point, list | tuple)
+        and len(point) == 2
+        and all(_is_finite_number(v) for v in point)
+    ]
+
+
 @dataclass(kw_only=True)
 class LineObject(BaseObject):
     """直線/矢印。type="line" と "arrow" の両方に使う。
@@ -318,6 +338,9 @@ class ConnectorObject(BaseObject):
     label_italic: bool = False
     label_color: str = "#000000"
     label_background: str | None = "#FFFFFF"  # None = 背景なし
+    # 経由点（アートボード px の絶対座標、始点側から順）。空 = 自動の経路。
+    # 値は常に新しいリストで差し替える（その場で書き換えると undo が壊れる）。
+    waypoints: list[list[float]] = field(default_factory=list)
 
     TYPE: ClassVar[str] = "connector"
     GEOMETRY: ClassVar[str] = "connector"
@@ -326,9 +349,19 @@ class ConnectorObject(BaseObject):
         ("target_id", "target_anchor", "target_point"),
     )
 
+    def to_dict(self) -> dict[str, Any]:
+        """経由点が空ならキーを出さない（経由点の無いコネクタの保存形式を変えない）。"""
+        result = super().to_dict()
+        if not result.get("waypoints"):
+            result.pop("waypoints", None)
+        return result
+
     @classmethod
     def _from_dict_own(cls, d: dict[str, Any]) -> BaseObject:
-        return super()._from_dict_own(_normalize_label_fields(d))
+        d = _normalize_label_fields(d)
+        if "waypoints" in d:
+            d["waypoints"] = normalize_waypoints(d["waypoints"])
+        return super()._from_dict_own(d)
 
 
 @dataclass(kw_only=True)
@@ -369,10 +402,17 @@ register_object("curve")(CurveObject)
 
 
 def new_object(type: str, id: int, **kwargs: Any) -> BaseObject:  # noqa: A002
-    """レジストリ経由で `type` に対応するオブジェクトを生成する。"""
+    """レジストリ経由で `type` に対応するオブジェクトを生成する。
+
+    型名 "arrow" から作るときは、`arrow_end` の指定が無ければ "triangle"
+    （"line" と同じクラスなので、dataclass の既定 "none" のままだと矢じりが付かない）。
+    保存済みの辞書の読み込み（`from_dict`）と複製には効かない。
+    """
     if type not in OBJECT_REGISTRY:
         raise ValueError(f"unknown object type: {type!r}")
     concrete_cls = OBJECT_REGISTRY[type]
+    if type == "arrow":
+        kwargs.setdefault("arrow_end", "triangle")
     return concrete_cls(id=id, type=type, **kwargs)
 
 

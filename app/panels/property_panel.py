@@ -66,7 +66,7 @@ from app.commands.commands import (
 )
 from app.export.line_label import has_label
 from app.model.document import Artboard, Physical, artboard_with_pixel_size
-from app.model.geometry import translate_geom
+from app.model.geometry import carried_waypoints, translate_geom
 from app.model.objects import BaseObject
 from app.model.palettes import Palette, palette_by_id
 from app.model.properties import GROUP_GEOMETRY, PROPERTIES, PropSpec
@@ -1779,6 +1779,9 @@ class PropertyPanel(QWidget):
                     if getattr(o, id_key) is None:
                         px, py = getattr(o, point_key)
                         points.append((float(px), float(py)))
+                # 経由点も `translate_geom` が動かすので、原点の候補に入れる。
+                for px, py in getattr(o, "waypoints", ()):
+                    points.append((float(px), float(py)))
             if not points:
                 # 全メンバーが（line/connector で）両端ともグループ外へ接着されて
                 # いるなど、動く自由な点が1つも無い縮退ケース。従来どおり解決済み
@@ -1811,10 +1814,7 @@ class PropertyPanel(QWidget):
                     return
                 dx = delta if axis_index == 0 else 0.0
                 dy = delta if axis_index == 1 else 0.0
-                entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
-                for o in move_members():
-                    old_geom, new_geom = translate_geom(o, dx, dy)
-                    entries.append((o, new_geom, old_geom))
+                entries = self._translate_entries(move_members(), dx, dy)
                 # 単一コマンド + mergeWith にすることでスピンの連打が1エントリへ
                 # 統合される（`_push_macro` はマクロ単位で、Qt はマクロ同士を
                 # マージしないため毎ティック別エントリになっていた。
@@ -1837,6 +1837,21 @@ class PropertyPanel(QWidget):
             row = self._add_row(GROUP_GEOMETRY, label_widget, spin)
             self._register_key(key, row, spin, label_widget, GROUP_GEOMETRY)
             self._updaters.append(update_widget)
+
+    def _translate_entries(
+        self, objs: list[BaseObject], dx: float, dy: float
+    ) -> list[tuple[BaseObject, dict[str, Any], dict[str, Any]]]:
+        """`objs` の平行移動を `TranslateGroupCommand` の entries にする。
+
+        接続先がそろって動くのに `objs` に無いコネクタの経由点も同じ 1 件に含める。
+        """
+        entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
+        for o in objs:
+            old_geom, new_geom = translate_geom(o, dx, dy)
+            entries.append((o, new_geom, old_geom))
+        carried, _left = carried_waypoints(self.scene.document, {o.id: (dx, dy) for o in objs})
+        entries.extend((conn, new, old) for conn, old, new in carried)
+        return entries
 
     def _targets_alive(self, objs: list[BaseObject]) -> bool:
         """フォーム構築時に閉じ込めた `objs` が、全部まだ document にあるか。
@@ -2590,10 +2605,7 @@ class PropertyPanel(QWidget):
                 if abs(delta) < 1e-9:
                     return
                 dx, dy = (delta, 0.0) if key == "x" else (0.0, delta)
-                entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
-                for o in targets:
-                    old_geom, new_geom = translate_geom(o, dx, dy)
-                    entries.append((o, new_geom, old_geom))
+                entries = self._translate_entries(targets, dx, dy)
                 self._push(TranslateGroupCommand(self.scene.document, entries, "グループを移動"))
                 return
         if key in _GEOMETRY_KEYS:

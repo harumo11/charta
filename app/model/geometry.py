@@ -8,9 +8,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
-from app.model.objects import BaseObject
+from app.model.objects import BaseObject, binding_slots, normalize_waypoints
 
 Box = tuple[float, float, float, float]  # (x, y, w, h) 軸並行bbox
 
@@ -42,7 +43,7 @@ def translate_geom(obj: BaseObject, dx: float, dy: float) -> tuple[dict[str, Any
 
     キーは `obj.GEOMETRY` に応じて選ばれる:
     - "endpoints": `p1`/`p2`。
-    - "connector": `source_point`/`target_point`。
+    - "connector": `source_point`/`target_point`（経由点があれば `waypoints` も）。
     - それ以外（既定 "box"）: `x`/`y`。
     """
     kind = obj.GEOMETRY
@@ -61,7 +62,83 @@ def translate_geom(obj: BaseObject, dx: float, dy: float) -> tuple[dict[str, Any
             "source_point": [sp[0] + dx, sp[1] + dy],
             "target_point": [tp[0] + dx, tp[1] + dy],
         }
+        waypoints = normalize_waypoints(getattr(obj, "waypoints", ()))
+        if waypoints:  # 空のときはキーを足さない
+            old_geom["waypoints"] = waypoints
+            new_geom["waypoints"] = [[x + dx, y + dy] for x, y in waypoints]
         return old_geom, new_geom
     old_geom = {"x": obj.x, "y": obj.y}
     new_geom = {"x": obj.x + dx, "y": obj.y + dy}
     return old_geom, new_geom
+
+
+_SAME_DELTA = 1e-6
+
+Delta = tuple[float, float]
+
+
+def carried_waypoints(
+    document: Any, deltas: Mapping[int, Delta]
+) -> tuple[list[tuple[BaseObject, dict[str, Any], dict[str, Any]]], list[int]]:
+    """`deltas`（id -> 平行移動量）で接続先が動くとき、経由点を運ぶコネクタを返す。
+
+    戻り値は `(運ぶコネクタの (obj, 旧幾何, 新幾何) の列, 取り残されるコネクタの id の列)`。
+    幾何の辞書は `{"waypoints": [...]}` だけ。`document` は変更しない。
+
+    運ぶのは、経由点があり・ロックされておらず・自身が `deltas` に無く・両端の接続先が
+    同じ 0 でない量だけ剛体として動くコネクタ。箱型の接続先の動きは `deltas` の値。
+    line / arrow は端ごとに、接着端は接着先の動き、自由端は自分の `deltas` の値とし、
+    両端が同じときだけ剛体とみなす。経由点があり、接続先のどこかが動くのに運ばれない
+    コネクタは取り残しに入る（`deltas` にあるコネクタはどちらにも入らない）。
+    """
+    by_id = {obj.id: obj for obj in document.objects}
+
+    def own(oid: int) -> Delta:
+        dx, dy = deltas.get(oid, (0.0, 0.0))
+        return (float(dx), float(dy))
+
+    def moving(d: Delta) -> bool:
+        return abs(d[0]) > _SAME_DELTA or abs(d[1]) > _SAME_DELTA
+
+    def same(a: Delta, b: Delta) -> bool:
+        return abs(a[0] - b[0]) <= _SAME_DELTA and abs(a[1] - b[1]) <= _SAME_DELTA
+
+    def motions(obj: BaseObject, visiting: frozenset[int]) -> list[Delta]:
+        """接続先 `obj` の各部の動き（箱型は 1 個、line / arrow は両端の分）。"""
+        if obj.GEOMETRY == "connector":
+            return [(0.0, 0.0)]
+        if obj.GEOMETRY != "endpoints":
+            return [own(obj.id)]
+        visiting = visiting | {obj.id}
+        result: list[Delta] = []
+        for id_key, _anchor_key, _point_key in binding_slots(obj.type):
+            bound_id = getattr(obj, id_key)
+            # 自己参照・循環・存在しない id は自由端と同じ（`line_endpoints_from_model`）。
+            bound = None if bound_id in visiting else by_id.get(bound_id)
+            result.extend([own(obj.id)] if bound is None else motions(bound, visiting))
+        return result
+
+    carried: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
+    left: list[int] = []
+    for conn in document.objects:
+        if conn.GEOMETRY != "connector" or conn.id in deltas:
+            continue
+        waypoints = normalize_waypoints(getattr(conn, "waypoints", ()))
+        if not waypoints:
+            continue
+        ends: list[list[Delta]] = []
+        for id_key, _anchor_key, _point_key in binding_slots(conn.type):
+            target = by_id.get(getattr(conn, id_key))
+            # 固定端は、コネクタ自身を動かさない限り動かない。
+            ends.append([(0.0, 0.0)] if target is None else motions(target, frozenset()))
+        every = [d for end in ends for d in end]
+        if not any(moving(d) for d in every):
+            continue
+        first = every[0]
+        if conn.locked or not all(same(d, first) for d in every):
+            left.append(conn.id)
+            continue
+        dx, dy = first
+        new_points = [[x + dx, y + dy] for x, y in waypoints]
+        carried.append((conn, {"waypoints": waypoints}, {"waypoints": new_points}))
+    return carried, left

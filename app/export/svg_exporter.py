@@ -270,6 +270,9 @@ _LINE_CAP_JOIN = ' stroke-linecap="square" stroke-linejoin="bevel"'
 # connector の本体だけは miter（画面は直角経路の角を MiterJoin で描く。`ConnectorItem.paint`）。
 # 単一区間の line/arrow・open 矢じりは join が効かないので bevel のまま。
 _CONNECTOR_BODY_CAP_JOIN = ' stroke-linecap="square" stroke-linejoin="miter"'
+# 経由点つきの straight は任意の角度で折れる。画面の Qt は miterLimit 2（内角が約 60 度
+# より鋭い角を面取りする）だが SVG の既定は 4 なので、そのときだけ明示する。
+_WAYPOINT_MITER_LIMIT = ' stroke-miterlimit="2"'
 
 
 def _render_arrowhead(
@@ -397,7 +400,10 @@ def _render_connector(document: Document, obj: BaseObject, outline_text: bool = 
     body = ""
     if axis:  # 空 = 矢じりの分で軸が残らなかった（矢じりだけを出す）
         d = segments_to_svg_d(rounded_path(axis, obj.corner_radius), _fmt)
-        body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{_CONNECTOR_BODY_CAP_JOIN}/>'
+        join = _CONNECTOR_BODY_CAP_JOIN
+        if obj.routing == "straight" and getattr(obj, "waypoints", ()):
+            join += _WAYPOINT_MITER_LIMIT
+        body = f'<path d="{d}" fill="none"{_stroke_attrs(obj)}{join}/>'
     return _compose_line(
         body + _render_heads(obj, start, end, arrow_size), obj, points, outline_text
     )

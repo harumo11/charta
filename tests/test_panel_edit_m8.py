@@ -352,8 +352,12 @@ def test_rect_bool_edit_deselects_without_crash(env: dict[str, Any], key: str) -
 @pytest.mark.parametrize("key", ["arrow_start", "arrow_end"])
 def test_arrow_enum_edit(env: dict[str, Any], key: str) -> None:
     scene, stack, panel = env["scene"], env["stack"], env["panel"]
+    # 型名 "arrow" の既定の終端は triangle なので、編集前の値を明示する。
     arrow = _add(
-        env, new_object("arrow", id=scene.document.new_id(), p1=[0.0, 0.0], p2=[50.0, 60.0])
+        env,
+        new_object(
+            "arrow", id=scene.document.new_id(), p1=[0.0, 0.0], p2=[50.0, 60.0], arrow_end="none"
+        ),
     )
     _select_only(env, arrow)
 

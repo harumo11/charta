@@ -207,9 +207,10 @@ def clone_object_dicts(
       freehand は points 全点にも offset を加算する。
     - line/arrow は p1/p2 に offset を加算。接着端（p1_id/p2_id、項目8）は
       connector の source_id/target_id と同じ規則で id を張り替える（下記）。
-    - connector は source_point/target_point に offset を加算し、source_id/target_id は
-      同一複製バッチ内に対応する複製先があれば新 id に追従、無ければ None にする
-      （複製先で他バッチ外オブジェクトへの不整合な参照を残さないため）。
+    - connector は source_point/target_point（と経由点）に offset を加算し、
+      source_id/target_id は同一複製バッチ内に対応する複製先があれば新 id に追従、
+      無ければ None にする（複製先で他バッチ外オブジェクトへの不整合な参照を
+      残さないため）。
     """
 
     def next_id() -> int:
@@ -258,6 +259,8 @@ def clone_object_dicts(
                 d["source_point"] = [d["source_point"][0] + dx, d["source_point"][1] + dy]
             if d.get("target_point") is not None:
                 d["target_point"] = [d["target_point"][0] + dx, d["target_point"][1] + dy]
+            if d.get("waypoints"):
+                d["waypoints"] = [[x + dx, y + dy] for x, y in d["waypoints"]]
             if d.get("source_id") is not None:
                 d["source_id"] = id_remap.get(d["source_id"])
             if d.get("target_id") is not None:

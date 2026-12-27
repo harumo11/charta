@@ -37,11 +37,14 @@ from app.graphics.routing import (
     anchors_for,
     compute_endpoints,
     connector_endpoints_from_model,
+    connector_path,
+    detached_waypoints,
     line_endpoints_from_model,
+    model_connector_path,
     resolved_bounding_box,
 )
 from app.model.document import Document
-from app.model.geometry import bounding_box, translate_geom
+from app.model.geometry import bounding_box, carried_waypoints, translate_geom
 from app.model.objects import BaseObject, binding_slots, geometry_kind
 from app.scene import arrange
 from app.scene.items.connector_item import ConnectorItem
@@ -88,7 +91,9 @@ def _object_anchor_set(
     return anchor_set_for_object(obj, document)
 
 
-def _resolved_to_dict(document: Document, obj: BaseObject) -> dict[str, Any]:
+def _resolved_to_dict(
+    document: Document, obj: BaseObject, batch_ids: set[int] | None = None
+) -> dict[str, Any]:
     """`obj.to_dict()` だが、接着端点（line/arrow・connector）は実効座標で焼く。
 
     複製元の生 `p1`/`p2`（`source_point`/`target_point`）は接着中「最後に画面へ
@@ -99,6 +104,9 @@ def _resolved_to_dict(document: Document, obj: BaseObject) -> dict[str, Any]:
     現れる（レビュー major所見）。バッチ内に複製先が含まれる場合は id が新 id へ
     追従して実効座標を解決し直すため実害は無いが、区別せず常に実効座標で
     焼いても安全なので常にこちらを使う。
+
+    `batch_ids`（一緒に複製する id の集合）を渡すと、接続先がそこに含まれず固定端に
+    変わる側について、経由点つきコネクタの折れ点を経由点に焼き込む（形を保つ）。
     """
     d = obj.to_dict()
     kind = geometry_kind(obj.type)
@@ -110,6 +118,16 @@ def _resolved_to_dict(document: Document, obj: BaseObject) -> dict[str, Any]:
         p1, p2 = connector_endpoints_from_model(document, obj)
         d["source_point"] = [p1[0], p1[1]]
         d["target_point"] = [p2[0], p2[1]]
+    if kind == "connector" and batch_ids is not None and d.get("waypoints"):
+        cut_source = obj.source_id is not None and obj.source_id not in batch_ids
+        cut_target = obj.target_id is not None and obj.target_id not in batch_ids
+        if cut_source or cut_target:
+            d["waypoints"] = detached_waypoints(
+                model_connector_path(document, obj),
+                obj.waypoints,
+                source=cut_source,
+                target=cut_target,
+            )
     return d
 
 
@@ -260,7 +278,8 @@ class EditController:
         objs = _in_z_order(document, rigid)
         if not objs:
             return
-        dicts = [_resolved_to_dict(document, obj) for obj in objs]
+        batch_ids = {obj.id for obj in objs}
+        dicts = [_resolved_to_dict(document, obj, batch_ids) for obj in objs]
         _strip_partial_group_ids(document, objs, dicts)
         self._clipboard = dicts
 
@@ -305,7 +324,8 @@ class EditController:
             return []
         document = self._scene.document
         objs = _in_z_order(document, objs)
-        dicts = [_resolved_to_dict(document, obj) for obj in objs]
+        batch_ids = {obj.id for obj in objs}
+        dicts = [_resolved_to_dict(document, obj, batch_ids) for obj in objs]
         _strip_partial_group_ids(document, objs, dicts)
         return self._clone_and_add(dicts, text=text, select=select)
 
@@ -436,6 +456,7 @@ class EditController:
         text: str,
     ) -> list[BaseObject]:
         changes: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []
+        deltas: dict[int, tuple[float, float]] = {}
         for obj in objs:
             if obj.id not in new_xy:
                 continue
@@ -446,11 +467,16 @@ class EditController:
                 continue
             old_geom, new_geom = translate_geom(obj, dx, dy)
             changes.append((obj, new_geom, old_geom))
+            deltas[obj.id] = (dx, dy)
         if not changes:
             return []
+        # 接続先がそろって動くコネクタの経由点も、同じマクロで運ぶ。
+        carried, _left = carried_waypoints(self._scene.document, deltas)
         self._undo_stack.beginMacro(text)
         for obj, new_geom, old_geom in changes:
             self._undo_stack.push(SetGeometryCommand(self._scene.document, obj, new_geom, old_geom))
+        for conn, old, new in carried:
+            self._undo_stack.push(SetGeometryCommand(self._scene.document, conn, new, old))
         self._undo_stack.endMacro()
         return [obj for obj, _, _ in changes]
 
@@ -753,7 +779,15 @@ class EditController:
         set2 = _object_anchor_set(scene, document, id2)
         raw_point1 = getattr(holder, point_key1)
         raw_point2 = getattr(holder, point_key2)
-        if geometry_kind(holder.type) == "connector":
+        baked: list[list[float]] | None = None
+        if geometry_kind(holder.type) == "connector" and holder.waypoints:
+            # 経由点つきは障害物を見ない。端と区間を 1 回で解き、折れ点を焼き込む。
+            path = connector_path(holder, set1, set2, [])
+            pt1, pt2 = path.points[0], path.points[-1]
+            baked = detached_waypoints(
+                path, holder.waypoints, source=id1 in deleted_ids, target=id2 in deleted_ids
+            )
+        elif geometry_kind(holder.type) == "connector":
             item = scene.item_for(holder)
             if isinstance(item, ConnectorItem):
                 # 他の図形の移動に伴う引き直しは次のイベントループまで遅れるので、先に引き直す。
@@ -777,6 +811,9 @@ class EditController:
                 SetPropertyCommand(document, holder, point_key2, [pt2[0], pt2[1]], list(raw_point2))
             )
             self._undo_stack.push(SetPropertyCommand(document, holder, id_key2, None, id2))
+        if baked is not None and baked != holder.waypoints:
+            old = {"waypoints": holder.waypoints}
+            self._undo_stack.push(SetGeometryCommand(document, holder, {"waypoints": baked}, old))
 
     # ------------------------------------------------------------------
     # 表示: グリッド/スナップ（§9・M7契約 §5）
