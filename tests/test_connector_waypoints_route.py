@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from app.graphics import routing as rt
+from app.graphics import waypoints as waypoint_solver
 from app.graphics.polyline import simplify_polyline
 from app.model.document import Document
 from app.model.objects import ConnectorObject, LineObject, RectObject
@@ -305,6 +306,10 @@ def test_random_properties(routing: str) -> None:
         if routing == "orthogonal":
             joined = simplify_polyline([p for leg in path.legs for p in leg])
             assert joined == route or len(joined) < 2, context
+            # 180° の折り返しは、手前か先の直線が 1px 未満のときだけ残る。
+            for p, q, r in zip(route, route[1:], route[2:], strict=False):
+                dot = (q[0] - p[0]) * (r[0] - q[0]) + (q[1] - p[1]) * (r[1] - q[1])
+                assert dot >= 0 or min(math.dist(p, q), math.dist(q, r)) < 1.0, context
 
 
 def test_all_corners_as_waypoints_keep_the_route() -> None:
@@ -384,3 +389,68 @@ def test_backtrack_inside_a_leg_is_folded() -> None:
     expected = [(x, 230.0), (x, 457.6410161513775), (880.0, 457.6410161513775), (880.0, 460.0)]
     for drawn, point in zip(path.points[-4:], expected, strict=True):
         assert drawn == pytest.approx(point)
+
+
+# --------------------------------------------------------------------------
+# 1px 未満のずれで跳ばない・行き過ぎない・重複点を作らない
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dx", [-0.5, -0.001, 0.0, 0.001, 0.5])
+def test_subpixel_move_does_not_make_the_route_jump(dx: float) -> None:
+    source, target = _rect(340, 145, 100, 50), _rect(760 + dx, 110, 100, 60)
+    _conn, path, _sets = _solve(source, "left", target, "top", [(810, 36)])
+    assert path.points[:3] == [(340, 170), (316, 170), (316, 36)]
+    assert max(y for _x, y in path.points) == 170  # 横線は下がらない
+    assert abs(path.points[-1][0] - (810 + dx)) < 1e-9
+
+
+@pytest.mark.parametrize("y", [105.0, 110.0, 113.0, 120.0])
+def test_waypoint_just_before_a_fixed_end_does_not_overshoot(y: float) -> None:
+    ends = ((0.0, 0.0), (200.0, 100.0))
+    _conn, path, _sets = _solve(None, "center", None, "center", [(200, y)], points=ends)
+    assert path.points == [(0, 0), (0, y), (200, y), (200, 100)]
+
+
+def test_excused_reversal_is_counted_once_the_run_grows() -> None:
+    """短い区間で折り返し、次の区間が同じ向きに伸びたら、見える折り返しとして数える。"""
+    east, west = (1.0, 0.0), (-1.0, 0.0)
+    violations, run, hidden = waypoint_solver._join((east, 1.0, False), -1.0, 0.5)
+    assert (violations, run, hidden) == (0, 0.5, True)
+    assert waypoint_solver._join((west, run, hidden), 1.0, 100.0) == (1, 1.0, False)
+    # 短いまま曲がれば数えない。
+    assert waypoint_solver._join((west, run, hidden), 0.0, 100.0) == (0, 1.0, False)
+
+
+def test_huge_waypoint_does_not_raise() -> None:
+    _conn, path, _sets = _solve(A, "nearest", B, "nearest", [(1e200, 0)], routing="straight")
+    assert len(path.points) == 3
+
+
+def test_waypoint_beside_an_endpoint_leaves_no_duplicate_point() -> None:
+    ends = ((0.0, 0.0), (200.0, 100.0))
+    _conn, path, _sets = _solve(
+        None, "center", None, "center", [(1e-7, 0.0), (100, 40)], points=ends
+    )
+    assert len(path.legs) == 3
+    assert all(math.dist(p, q) > 1e-9 for p, q in zip(path.points, path.points[1:], strict=False))
+
+
+def test_detached_waypoints_bakes_every_bend_only_when_the_ends_are_not_enough() -> None:
+    waypoints = [[755.0, 896.0]]
+    _conn, path, _sets = _solve(S, "top", T, "left", waypoints)
+    ends_only = rt.detached_waypoints(path, waypoints, source=True, target=False)
+    seen: list[list[Point]] = []
+
+    def same(points: list[Point]) -> list[Point]:
+        seen.append(points)
+        return path.points
+
+    assert rt.detached_waypoints(path, waypoints, source=True, target=False, solve=same) == (
+        ends_only
+    )
+    assert len(seen) == 1
+    everything = rt.detached_waypoints(
+        path, waypoints, source=True, target=False, solve=lambda _points: path.points[:2]
+    )
+    assert everything == [[535.0, 896.0], [755.0, 896.0], [755.0, 1056.0]]

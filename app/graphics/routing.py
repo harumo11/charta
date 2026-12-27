@@ -17,7 +17,7 @@ Qt 非依存の純 Python 関数群。表示（`connector_item.py`）と SVG エ
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -286,8 +286,9 @@ def nearest_anchor_name(anchor_set: dict[str, Point], toward: Point) -> str | No
     best_name: str | None = None
     best_dist_sq = math.inf
     for name, (ax, ay) in anchor_set.items():
-        dist_sq = (ax - px) ** 2 + (ay - py) ** 2
-        if dist_sq < best_dist_sq:
+        # `** 2` は巨大な座標で OverflowError になる（掛け算は inf になるだけ）。
+        dist_sq = (ax - px) * (ax - px) + (ay - py) * (ay - py)
+        if best_name is None or dist_sq < best_dist_sq:
             best_dist_sq = dist_sq
             best_name = name
     return best_name
@@ -1053,7 +1054,8 @@ def _solve_through(
         heads,
     )
     # 区間の継ぎ目の重複と直進の中間点を除く（折り返しの頂点は残る）。
-    points = simplify_polyline([p for leg in legs for p in leg])
+    # 飛ばした経由点の区間 [w, w] は連結に入れない（端点のすぐそばの w が重複点になる）。
+    points = simplify_polyline([p for leg in legs if any(q != leg[0] for q in leg) for p in leg])
     if len(points) < 2:
         points = [source.point, target.point]
     points[0], points[-1] = source.point, target.point
@@ -1150,12 +1152,17 @@ def detached_waypoints(
     *,
     source: bool,
     target: bool,
+    solve: Callable[[list[Point]], list[Point]] | None = None,
 ) -> list[list[float]]:
     """端が固定点に変わる（接続先の削除・片側だけの複製）ときの新しい経由点。
 
     固定点は向きを持たないので、`source` / `target` で指定した端の区間の折れ点を経由点
     として焼き込んで形を保つ。`path` は変わる前の経路。経由点が無いコネクタは `[]`
     （焼き込まない）。戻り値は常に新しいリスト。
+
+    `solve` は「端を固定した後の状態を、渡した経由点で解いた経路」を返す関数。渡すと、
+    端の区間の分だけでは経路の点列が `path.points` から変わる場合に、全区間の折れ点を
+    焼き込む（`MAX_WAYPOINTS` を超えても切らない）。
     """
     points = normalize_waypoints(waypoints)
     if not points:
@@ -1165,9 +1172,21 @@ def detached_waypoints(
     if not real:
         return points
     chosen = {index for index, wanted in ((real[0], source), (real[-1], target)) if wanted}
-    for index in sorted(chosen, reverse=True):  # 後ろから挿入すれば前の番号はずれない
-        points[index:index] = [[float(x), float(y)] for x, y in path.legs[index][1:-1]]
-    return points
+
+    def bake(legs: set[int]) -> list[list[float]]:
+        baked = list(points)
+        for index in sorted(legs, reverse=True):  # 後ろから挿入すれば前の番号はずれない
+            baked[index:index] = [[float(x), float(y)] for x, y in path.legs[index][1:-1]]
+        return baked
+
+    result = bake(chosen)
+    if solve is None or not chosen or _same_points(solve([(x, y) for x, y in result]), path.points):
+        return result
+    return bake(set(range(len(path.legs))))
+
+
+def _same_points(a: list[Point], b: list[Point]) -> bool:
+    return len(a) == len(b) and all(math.dist(p, q) < 1e-6 for p, q in zip(a, b, strict=True))
 
 
 def build_routing(

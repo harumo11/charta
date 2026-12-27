@@ -1740,7 +1740,7 @@ class PropertyPanel(QWidget):
         """
         from app.graphics.boxes import rotated_aabb
         from app.graphics.routing import resolved_bounding_box
-        from app.model.objects import binding_slots
+        from app.model.objects import binding_slots, normalize_waypoints
 
         document = self.scene.document
 
@@ -1780,8 +1780,8 @@ class PropertyPanel(QWidget):
                         px, py = getattr(o, point_key)
                         points.append((float(px), float(py)))
                 # 経由点も `translate_geom` が動かすので、原点の候補に入れる。
-                for px, py in getattr(o, "waypoints", ()):
-                    points.append((float(px), float(py)))
+                for px, py in normalize_waypoints(getattr(o, "waypoints", ())):
+                    points.append((px, py))
             if not points:
                 # 全メンバーが（line/connector で）両端ともグループ外へ接着されて
                 # いるなど、動く自由な点が1つも無い縮退ケース。従来どおり解決済み
@@ -1853,6 +1853,31 @@ class PropertyPanel(QWidget):
         entries.extend((conn, new, old) for conn, old, new in carried)
         return entries
 
+    def _carried_multi_entries(
+        self,
+        entries: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]],
+        key: str,
+        nominal: float | None,
+    ) -> list[tuple[BaseObject, dict[str, Any], dict[str, Any]]]:
+        """複数選択の X/Y で一緒に運ぶ経由点の entries。
+
+        全員が同じ量だけ動けば運べるコネクタは、運ばない回も new == old で入れる
+        （メンバー集合が変わると、スピンの連打が 1 エントリに統合されない）。
+        `nominal` は相対ステップの量で、表示桁への丸めの差しか無い対象はこの量とみなす
+        （端数のある座標でも、経由点が置き去りにならない）。
+        """
+        axis = 0 if key == "x" else 1
+        deltas: dict[int, tuple[float, float]] = {}
+        for o, new, old in entries:
+            delta = float(new[key]) - float(old[key])
+            if nominal is not None and abs(delta - nominal) <= 10.0**-_NUMBER_DECIMALS:
+                delta = nominal
+            deltas[o.id] = (delta, 0.0) if axis == 0 else (0.0, delta)
+        document = self.scene.document
+        candidates, _left = carried_waypoints(document, dict.fromkeys(deltas, (1.0, 1.0)))
+        moved = {conn.id: new for conn, _old, new in carried_waypoints(document, deltas)[0]}
+        return [(conn, moved.get(conn.id, old), old) for conn, old, _new in candidates]
+
     def _targets_alive(self, objs: list[BaseObject]) -> bool:
         """フォーム構築時に閉じ込めた `objs` が、全部まだ document にあるか。
 
@@ -1906,7 +1931,7 @@ class PropertyPanel(QWidget):
 
         sync_widget()
 
-        def commit(values_for: Callable[[BaseObject], float]) -> None:
+        def commit(values_for: Callable[[BaseObject], float], nominal: float | None = None) -> None:
             # 1確定 = 1エントリ（レビュー3巡目 finding #8）。以前は
             # `_push_macro`（beginMacro/endMacro）を毎ティック使っていたが、
             # `QUndoStack` はマクロ同士を絶対にマージしないため、矢印の連打が
@@ -1930,6 +1955,8 @@ class PropertyPanel(QWidget):
                         new_values.update(follow)
                 old_values = {k: getattr(o, k) for k in new_values}
                 entries.append((o, new_values, old_values))
+            if spec.key in ("x", "y"):
+                entries.extend(self._carried_multi_entries(entries, spec.key, nominal))
             if all(new == old for _, new, old in entries):
                 # 誰にとっても正味の変化が無い（例: 混在選択に対してたまたま
                 # 既存値と同じ値を打ち込んだ）ときは、マージ相手の無い空エントリを
@@ -1953,16 +1980,16 @@ class PropertyPanel(QWidget):
             if self._rebuilding:
                 return
             d = spin.decimals()
+            step = steps * spin.singleStep()
             commit(
                 lambda o: round(
                     min(
-                        max(
-                            float(getattr(o, spec.key)) + steps * spin.singleStep(), spin.minimum()
-                        ),
+                        max(float(getattr(o, spec.key)) + step, spin.minimum()),
                         spin.maximum(),
                     ),
                     d,
-                )
+                ),
+                step,
             )
 
         spin.stepped.connect(on_stepped)
@@ -2607,6 +2634,15 @@ class PropertyPanel(QWidget):
                 dx, dy = (delta, 0.0) if key == "x" else (0.0, delta)
                 entries = self._translate_entries(targets, dx, dy)
                 self._push(TranslateGroupCommand(self.scene.document, entries, "グループを移動"))
+                return
+            # 両端が `obj` につながるコネクタ（自己ループ）の経由点は、ドラッグと同じく運ぶ。
+            delta = float(new_value) - float(old_value)
+            dx, dy = (delta, 0.0) if key == "x" else (0.0, delta)
+            carried, _left = carried_waypoints(self.scene.document, {obj.id: (dx, dy)})
+            if carried:
+                entries = [(obj, {key: new_value}, {key: old_value})]
+                entries.extend((conn, new, old) for conn, old, new in carried)
+                self._push(TranslateGroupCommand(self.scene.document, entries, "移動"))
                 return
         if key in _GEOMETRY_KEYS:
             cmd = SetGeometryCommand(

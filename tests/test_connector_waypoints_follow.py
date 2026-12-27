@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import random
 from typing import Any
 
@@ -9,10 +10,11 @@ import pytest
 import shiboken6
 
 from app.commands.commands import AddObjectCommand, GroupCommand
+from app.export.svg_exporter import document_to_svg
 from app.graphics.routing import model_connector_route
 from app.model.document import Document
 from app.model.geometry import carried_waypoints, translate_geom
-from app.model.objects import ConnectorObject, LineObject, RectObject
+from app.model.objects import ConnectorObject, FreehandObject, LineObject, RectObject
 from app.ui.main_window import MainWindow
 
 WAYPOINTS = [[300.0, 40.0]]
@@ -372,7 +374,7 @@ def test_panel_hidden_group_sibling_path_carries(window: Any) -> None:
 
 
 def test_delete_preserves_route_in_most_random_layouts(window: Any) -> None:
-    """左右に並ぶ 2 箱＋間の経由点。端の区間の焼き込みだけなので 100% ではない。"""
+    """左右に並ぶ 2 箱＋間の経由点。端の区間で足りなければ全部焼き込むので、形が保たれる。"""
     rng = random.Random(7)
     same = total = 0
     for _ in range(60):
@@ -385,4 +387,144 @@ def test_delete_preserves_route_in_most_random_layouts(window: Any) -> None:
         window._edit.delete_objects([rng.choice([a, b])])
         same += _same_route(model_connector_route(window.scene.document, conn), before)
         total += 1
-    assert same >= total * 0.95, (same, total)
+    assert same == total, (same, total)
+
+
+# --------------------------------------------------------------------------
+# 複数選択・単一選択のパネル X/Y
+# --------------------------------------------------------------------------
+
+
+def _vertical(window: Any) -> tuple[Any, Any, Any]:
+    a, b, conn = _setup(window, waypoints=[[300.0, 300.0]])
+    b.x, b.y = 0.0, 500.0
+    window.scene.rebuild()
+    window.scene.select_exactly([a, b])
+    return a, b, conn
+
+
+def test_multi_selection_typed_x_carries_waypoints(window: Any) -> None:
+    a, b, conn = _vertical(window)
+    index = window.undo_stack.index()
+    window.property_panel.field_widget_for("x").setValue(80.0)
+    assert (a.x, b.x) == (80, 80)
+    assert conn.waypoints == [[380.0, 300.0]]
+    assert window.undo_stack.index() == index + 1
+    window.undo_stack.undo()
+    assert conn.waypoints == [[300.0, 300.0]] and (a.x, b.x) == (0, 0)
+
+
+@pytest.mark.parametrize("start", [100.0, 100.123])
+def test_multi_selection_steps_carry_waypoints_in_one_undo(window: Any, start: float) -> None:
+    """Y が混在した状態の ▲ 連打（端数のある座標でも運ぶ）。"""
+    a, b, conn = _vertical(window)
+    a.y = start
+    window.scene.select_exactly([])
+    window.scene.rebuild()
+    window.scene.select_exactly([a, b])
+    index = window.undo_stack.index()
+    for _ in range(5):
+        window.property_panel.field_widget_for("y").stepUp()
+    assert window.undo_stack.index() == index + 1
+    assert conn.waypoints == [[300.0, 305.0]]
+    window.undo_stack.undo()
+    assert conn.waypoints == [[300.0, 300.0]] and (a.y, b.y) == (start, 500)
+
+
+def test_multi_selection_with_different_deltas_leaves_waypoints(window: Any) -> None:
+    a, b, conn = _setup(window)
+    window.scene.select_exactly([a, b])
+    window.property_panel.field_widget_for("x").setValue(80.0)
+    assert (a.x, b.x) == (80, 80)
+    assert conn.waypoints == WAYPOINTS
+
+
+@pytest.mark.parametrize("key", ["x", "y"])
+def test_single_panel_xy_carries_self_loop_waypoints(window: Any, key: str) -> None:
+    doc = window.scene.document
+    a = _push(window, RectObject(id=doc.new_id(), x=0, y=100, width=100, height=60))
+    conn = ConnectorObject(
+        id=doc.new_id(),
+        source_id=a.id,
+        target_id=a.id,
+        source_anchor="left",
+        target_anchor="bottom",
+        waypoints=[[-100.0, 130.0], [50.0, 300.0]],
+    )
+    _push(window, conn)
+    old, index = [list(p) for p in conn.waypoints], window.undo_stack.index()
+    window.scene.select_exactly([a])
+    start = getattr(a, key)
+    for step in (50, 70):
+        window.property_panel.field_widget_for(key).setValue(start + step)
+    delta = (70, 0) if key == "x" else (0, 70)
+    assert conn.waypoints == _shifted(old, *delta)
+    assert window.undo_stack.index() == index + 1
+    window.undo_stack.undo()
+    assert conn.waypoints == old and getattr(a, key) == start
+
+
+# --------------------------------------------------------------------------
+# ドラッグ中の削除・壊れた値・接着の循環・freehand の複製
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("victims", [("a",), ("b",), ("a", "b")])
+def test_delete_mid_drag_bakes_the_live_waypoints(window: Any, victims: tuple[str, ...]) -> None:
+    a, b, conn = _setup(window)
+    doc = window.scene.document
+    item = window.scene.item_for(conn)
+    item.set_live_waypoints([(300.0, 20.0)])
+    item.refresh_route()
+    shown = list(item._points)
+    window._edit.delete_objects([{"a": a, "b": b}[v] for v in victims])
+    assert _same_route(model_connector_route(doc, conn), shown)
+    assert [300.0, 20.0] in conn.waypoints
+    window.undo_stack.undo()
+    assert conn.waypoints == WAYPOINTS
+
+
+@pytest.mark.parametrize("broken", [[5], "ab", [["a", "b"]], None])
+def test_broken_waypoints_do_not_raise_on_clone_and_group_panel(window: Any, broken: Any) -> None:
+    a, b, conn = _setup(window)
+    other = _push(
+        window, RectObject(id=window.scene.document.new_id(), x=600, y=400, width=50, height=50)
+    )
+    conn.waypoints = broken
+    [clone] = window._edit.duplicate_objects([conn])
+    assert clone.waypoints == []
+    _group(window, conn, other)
+    assert window.property_panel.field_widget_for("x") is not None
+
+
+def test_bonding_cycle_carries_like_the_routing_does() -> None:
+    """循環して戻った線は、その線の生の点の動きとして数える（`line_endpoints_from_model`）。"""
+    doc = Document()
+    rect = _rect(doc, 0, 0)
+    first = LineObject(id=doc.new_id(), p1=[0.0, 0.0], p2=[10.0, 10.0])
+    second = LineObject(id=doc.new_id(), p1=[20.0, 20.0], p2=[30.0, 30.0])
+    for line in (first, second):
+        doc.add_object(line)
+    first.p1_id, first.p1_anchor = second.id, "center"
+    second.p1_id, second.p1_anchor = first.id, "center"
+    second.p2_id, second.p2_anchor = rect.id, "center"
+    conn = _conn(doc, first, rect)
+    # second.p1 は first の生の点（first の移動量で動く）。second 自身の移動量ではない。
+    carried, left = carried_waypoints(doc, {rect.id: (5, 5), first.id: (5, 5)})
+    assert left == [] and [c[0] for c in carried] == [conn]
+
+
+@pytest.mark.parametrize("how", ["duplicate", "paste"])
+def test_cloned_freehand_keeps_normalized_points_and_is_drawn(window: Any, how: str) -> None:
+    doc = window.scene.document
+    points = [[0.0, 0.0], [0.3, 1.0], [1.0, 1.0]]
+    line = FreehandObject(
+        id=doc.new_id(), x=100, y=100, width=200, height=100, points=copy.deepcopy(points)
+    )
+    _push(window, line)
+    [clone] = _clone_of(window, [line], how)
+    assert clone.points == points == line.points
+    assert (clone.x, clone.y, clone.width, clone.height) == (120, 120, 200, 100)
+    # 原線と複製の 2 本が、同じ局所座標の d で出る（複製が箱の外へ飛んでいない）。
+    svg = document_to_svg(doc)
+    assert svg.count('d="M 0.000 0.000 L 60.000 100.000 L 200.000 100.000"') == 2

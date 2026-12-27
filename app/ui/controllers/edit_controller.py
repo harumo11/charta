@@ -32,6 +32,8 @@ from app.commands.commands import (
 )
 from app.graphics.routing import (
     Box,
+    ConnectorPath,
+    LiveEnd,
     Point,
     anchor_set_for_object,
     anchors_for,
@@ -45,7 +47,7 @@ from app.graphics.routing import (
 )
 from app.model.document import Document
 from app.model.geometry import bounding_box, carried_waypoints, translate_geom
-from app.model.objects import BaseObject, binding_slots, geometry_kind
+from app.model.objects import BaseObject, binding_slots, geometry_kind, normalize_waypoints
 from app.scene import arrange
 from app.scene.items.connector_item import ConnectorItem
 
@@ -91,6 +93,36 @@ def _object_anchor_set(
     return anchor_set_for_object(obj, document)
 
 
+def _model_anchor_set(document: Document, oid: int | None) -> dict[str, Point] | None:
+    return anchor_set_for_object(document.object_by_id(oid) if oid is not None else None, document)
+
+
+def _detached_solver(
+    conn: BaseObject,
+    src_set: dict[str, Point] | None,
+    tgt_set: dict[str, Point] | None,
+    path: ConnectorPath,
+    cut_source: bool,
+    cut_target: bool,
+) -> Callable[[list[Point]], list[Point]]:
+    """切る側の端を `path` の端の固定点にして経由点つきの経路を解く関数（焼き込みの確認用）。"""
+    source = LiveEnd(path.points[0]) if cut_source else None
+    target = LiveEnd(path.points[-1]) if cut_target else None
+
+    def solve(waypoints: list[Point]) -> list[Point]:
+        return connector_path(
+            conn,
+            src_set,
+            tgt_set,
+            [],
+            live_source=source,
+            live_target=target,
+            live_waypoints=waypoints,
+        ).points
+
+    return solve
+
+
 def _resolved_to_dict(
     document: Document, obj: BaseObject, batch_ids: set[int] | None = None
 ) -> dict[str, Any]:
@@ -122,11 +154,16 @@ def _resolved_to_dict(
         cut_source = obj.source_id is not None and obj.source_id not in batch_ids
         cut_target = obj.target_id is not None and obj.target_id not in batch_ids
         if cut_source or cut_target:
+            path = model_connector_path(document, obj)
+            src_set, tgt_set = (
+                _model_anchor_set(document, oid) for oid in (obj.source_id, obj.target_id)
+            )
             d["waypoints"] = detached_waypoints(
-                model_connector_path(document, obj),
+                path,
                 obj.waypoints,
                 source=cut_source,
                 target=cut_target,
+                solve=_detached_solver(obj, src_set, tgt_set, path, cut_source, cut_target),
             )
     return d
 
@@ -761,6 +798,7 @@ class EditController:
         (holder.type)` から `(id_key, anchor_key, point_key)` を型を問わず引くため、
         connector と line（項目8）が同一実装を共有する（**再実装しない**、
         B-5 契約）。`BINDINGS` は現行の全型（connector/line）でちょうど 2 スロット。
+        経由点は、ドラッグ中なら画面の item の live 値を使う（undo の旧値はモデルの値）。
         端点は画面と同じ解き方で求める。connector は辺の選び方が routing と障害物に
         依存するので、item があればそれが表示している経路の両端をそのまま使う
         （無ければモデルから解く）。line/arrow は `compute_endpoints`。
@@ -780,15 +818,28 @@ class EditController:
         raw_point1 = getattr(holder, point_key1)
         raw_point2 = getattr(holder, point_key2)
         baked: list[list[float]] | None = None
-        if geometry_kind(holder.type) == "connector" and holder.waypoints:
-            # 経由点つきは障害物を見ない。端と区間を 1 回で解き、折れ点を焼き込む。
-            path = connector_path(holder, set1, set2, [])
+        is_connector = geometry_kind(holder.type) == "connector"
+        item = scene.item_for(holder) if is_connector else None
+        live = item.live_waypoints() if isinstance(item, ConnectorItem) else None
+        waypoints: list[Point] = []
+        if is_connector:
+            raw = holder.waypoints if live is None else live
+            waypoints = [(x, y) for x, y in normalize_waypoints(raw)]
+            if live is not None:
+                baked = [[x, y] for x, y in waypoints]
+        if waypoints:
+            # 経由点つきは障害物を見ない。端と区間を解き、折れ点を焼き込む。
+            path = connector_path(holder, set1, set2, [], live_waypoints=waypoints)
             pt1, pt2 = path.points[0], path.points[-1]
+            cut1, cut2 = id1 in deleted_ids, id2 in deleted_ids
             baked = detached_waypoints(
-                path, holder.waypoints, source=id1 in deleted_ids, target=id2 in deleted_ids
+                path,
+                waypoints,
+                source=cut1,
+                target=cut2,
+                solve=_detached_solver(holder, set1, set2, path, cut1, cut2),
             )
-        elif geometry_kind(holder.type) == "connector":
-            item = scene.item_for(holder)
+        elif is_connector:
             if isinstance(item, ConnectorItem):
                 # 他の図形の移動に伴う引き直しは次のイベントループまで遅れるので、先に引き直す。
                 item.refresh_route()

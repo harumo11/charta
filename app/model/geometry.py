@@ -113,9 +113,15 @@ def carried_waypoints(
         result: list[Delta] = []
         for id_key, _anchor_key, _point_key in binding_slots(obj.type):
             bound_id = getattr(obj, id_key)
-            # 自己参照・循環・存在しない id は自由端と同じ（`line_endpoints_from_model`）。
-            bound = None if bound_id in visiting else by_id.get(bound_id)
-            result.extend([own(obj.id)] if bound is None else motions(bound, visiting))
+            # `line_endpoints_from_model` と同じ: 自己参照・存在しない id は自分の生の点、
+            # 循環して戻った先は、その線の生の点（= その線の動き）。
+            bound = None if bound_id == obj.id else by_id.get(bound_id)
+            if bound is None:
+                result.append(own(obj.id))
+            elif bound_id in visiting:
+                result.append(own(bound_id))
+            else:
+                result.extend(motions(bound, visiting))
         return result
 
     carried: list[tuple[BaseObject, dict[str, Any], dict[str, Any]]] = []

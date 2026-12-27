@@ -11,7 +11,7 @@ import copy
 from collections.abc import Callable, Iterator
 from typing import Any
 
-from app.model.objects import geometry_kind
+from app.model.objects import geometry_kind, normalize_waypoints
 
 Box = tuple[float, float, float, float]  # (x, y, w, h)
 
@@ -204,7 +204,6 @@ def clone_object_dicts(
     - group_id: 呼び出し側が用意した `group_remap`（旧 group_id -> 新 group_id）で再割当。
       対応が無い group_id は None にする（複製先を意図せぬグループへ混入させない）。
     - x/y を持つオブジェクト（rect/ellipse/image/text/math 等）は x/y に offset を加算。
-      freehand は points 全点にも offset を加算する。
     - line/arrow は p1/p2 に offset を加算。接着端（p1_id/p2_id、項目8）は
       connector の source_id/target_id と同じ規則で id を張り替える（下記）。
     - connector は source_point/target_point（と経由点）に offset を加算し、
@@ -259,8 +258,9 @@ def clone_object_dicts(
                 d["source_point"] = [d["source_point"][0] + dx, d["source_point"][1] + dy]
             if d.get("target_point") is not None:
                 d["target_point"] = [d["target_point"][0] + dx, d["target_point"][1] + dy]
-            if d.get("waypoints"):
-                d["waypoints"] = [[x + dx, y + dy] for x, y in d["waypoints"]]
+            if "waypoints" in d:
+                points = normalize_waypoints(d["waypoints"])
+                d["waypoints"] = [[x + dx, y + dy] for x, y in points]
             if d.get("source_id") is not None:
                 d["source_id"] = id_remap.get(d["source_id"])
             if d.get("target_id") is not None:
@@ -270,7 +270,5 @@ def clone_object_dicts(
                 d["x"] = d["x"] + dx
             if "y" in d:
                 d["y"] = d["y"] + dy
-            if obj_type == "freehand" and d.get("points"):
-                d["points"] = [[px + dx, py + dy] for px, py in d["points"]]
 
     return cloned

@@ -25,8 +25,17 @@ if TYPE_CHECKING:  # routing がこのモジュールを import するので、�
 
 __all__ = ["solve_waypoint_legs"]
 
-#: 経由点への到着方向ごとの (採点, ここまでの区間, 各区間が使った端の番号)。
-_States = dict[Point | None, tuple[tuple[Any, ...], tuple[list[Point], ...], tuple[int, ...]]]
+#: 経由点での折り返しは、手前か先の直線がこの長さ未満なら向きの違反に数えない（見えない
+#: 大きさ。数えると、接続先が 1px 未満ずれただけで線が離れた所を回る経路へ跳ぶ）。
+HAIR_LENGTH = 1.0
+
+#: 経由点に着いた所の状態: (向き, いまの直線の長さ（HAIR_LENGTH で頭打ち）,
+#: 短いので数えていない折り返しがあるか)。直線が区間をまたいで HAIR_LENGTH 以上に
+#: 伸びたら、その折り返しを数える。
+_Tail = tuple[Point | None, float, bool]
+
+#: 状態ごとの (採点, ここまでの区間, 各区間が使った端の番号)。
+_States = dict[_Tail, tuple[tuple[Any, ...], tuple[list[Point], ...], tuple[int, ...]]]
 
 
 def solve_waypoint_legs(
@@ -98,7 +107,8 @@ def _solve(
     """`mids`（1 点以上。隣どうし・端と重ならない）を順に通る区間を選ぶ。
 
     採点は区間の加算の辞書式で、小さいほど良い:
-    (向きの違反 + 経由点での折り返し, 自分の接続先を通る回数, その貫通長,
+    (向きの違反 + 経由点での折り返し（手前か先が HAIR_LENGTH 未満なら数えない）,
+    自分の接続先を通る回数, その貫通長,
     矢じりが収まらない端の数, 折れ数, 総長 + 短い端の加点, 新しく作った座標の数,
     経由点で曲がる数, nearest で既定でない辺の数, 自分の箱の余白を通る長さ)
     """
@@ -129,8 +139,10 @@ def _solve(
         entries = []
         for path in _candidates(a, b, d1, d2, need1, need2, own):
             first, last = math.dist(path[0], path[1]), math.dist(path[-2], path[-1])
-            cramped = (first < min(head1, need1 if d1 else math.inf) - EPS) + (
-                last < min(head2, need2 if d2 else math.inf) - EPS
+            # 向きの無い端は、区間の両端の離れより長くは要らない（行き過ぎて戻らない）。
+            reach = max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+            cramped = (first < min(head1, need1 if d1 else reach) - EPS) + (
+                last < min(head2, need2 if d2 else reach) - EPS
             )
             short = (d1 is not None and first < need1 - EPS) + (
                 d2 is not None and last < need2 - EPS
@@ -163,19 +175,24 @@ def _solve(
         hits = [(0, 0.0, 0.0)] * len(paths)
 
     remaining = iter(hits)
-    states: _States = {None: ((0,) * 10, (), ())}
+    states: _States = {(None, 0.0, False): ((0,) * 10, (), ())}
     for entries in rows:
         reached: _States = {}
         for path, choice, violations, cramped, length in entries:
             count, depth, margin = next(remaining)
             leaving = _direction(path[0], path[1])
             arriving = _direction(path[-2], path[-1])
+            first, last = math.dist(path[0], path[1]), math.dist(path[-2], path[-1])
             invented = _invented(path)
-            for heading, (total, chosen, choices) in states.items():
+            for tail, (total, chosen, choices) in states.items():
+                heading = tail[0]
                 dot = 1.0 if heading is None else heading[0] * leaving[0] + heading[1] * leaving[1]
                 turn = int(dot == 0.0)
+                reversal, run, hidden = _join(tail, dot, first)
+                if len(path) > 2:  # 区間の中で曲がったので、直線は最後の区間だけ
+                    run, hidden = min(last, HAIR_LENGTH), False
                 step = (
-                    violations + (dot < 0.0),
+                    violations + reversal,
                     count,
                     depth,
                     cramped,
@@ -187,11 +204,28 @@ def _solve(
                     margin,
                 )
                 score = tuple(round(x + y, 3) for x, y in zip(total, step, strict=True))
-                if arriving not in reached or score < reached[arriving][0]:
-                    reached[arriving] = (score, (*chosen, path), (*choices, choice))
+                key = (arriving, run, hidden)
+                if key not in reached or score < reached[key][0]:
+                    reached[key] = (score, (*chosen, path), (*choices, choice))
         states = reached
     _score, legs, choices = min(states.values(), key=lambda state: state[0])  # 同点は先のもの
     return (starts[choices[0]], stops[choices[-1]], list(legs))
+
+
+def _join(tail: _Tail, dot: float, first: float) -> tuple[int, float, bool]:
+    """`tail` の先に長さ `first` の区間をつなぐ: (数える折り返し, 直線の長さ, 数え残し)。
+
+    `dot` は `tail` の向きと区間の向きの内積。
+    """
+    heading, run, hidden = tail
+    if heading is None or dot == 0.0:
+        return (0, min(first, HAIR_LENGTH), False)
+    if dot < 0.0:  # 折り返し
+        counted = run >= HAIR_LENGTH and first >= HAIR_LENGTH
+        return (int(counted), min(first, HAIR_LENGTH), run >= HAIR_LENGTH > first)
+    run = min(run + first, HAIR_LENGTH)
+    counted = hidden and run >= HAIR_LENGTH
+    return (int(counted), run, hidden and not counted)
 
 
 def _direction(a: Point, b: Point) -> Point:
