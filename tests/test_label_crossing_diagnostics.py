@@ -201,10 +201,10 @@ def window(qapp: Any) -> Any:
         w.close()
 
 
-@pytest.mark.parametrize("font_size", [18, 30])  # 18 は拡大の案（small_text）と同時に出る
+@pytest.mark.parametrize("font_size", [13.5, 30])  # 13.5 は拡大の案（small_text）と同時に出る
 @pytest.mark.parametrize("background", ["#FFFFFF", None])
 def test_sending_the_corrected_calls_converges(
-    window: Any, font_size: int, background: str | None
+    window: Any, font_size: float, background: str | None
 ) -> None:
     api = AgentAPI(window)
     label = {"label_font_size": font_size, "label_background": background}
@@ -280,7 +280,7 @@ def test_no_suggestion_when_every_position_is_crossed(background: str | None) ->
 def test_a_text_that_cannot_be_enlarged_is_still_moved_at_its_current_size() -> None:
     """大きくした文字の置き場が無ければ small_text は案なしで、重なりはいまの寸法で直す。"""
     doc = Document(artboard=Artboard(width_px=600, height_px=300))
-    doc.artboard.physical.width_mm = 50.0  # 18px の文字は 6pt に満たない
+    doc.artboard.physical.width_mm = 37.5  # 18pt（24px）の文字は出力で 6pt に満たない
     label = _add(doc, "line", p1=[0, 150], p2=[600, 150], label="abcdefgh", label_font_size=18)
     width = model_label_box(doc, label)[2]
     pitch = width + 20.0  # いまの箱は入り、拡大後の箱は入らない
@@ -489,7 +489,7 @@ def test_the_same_route_is_measured_with_the_whole_box() -> None:
 
 def test_enlarging_a_see_through_label_avoids_a_neighbouring_line() -> None:
     doc = Document()
-    doc.artboard.physical.width_mm = 100.0  # 18px の文字は 6pt に満たない
+    doc.artboard.physical.width_mm = 100.0  # 18pt（24px）の文字は出力で 6pt に満たない
     a = _labeled(doc, label_font_size=18, label_background=None)
     _x, y, _w, h = model_label_box(doc, a)
     _add(doc, "line", p1=[200, y - 4.0], p2=[900, y - 4.0])
@@ -711,7 +711,7 @@ def _label_calls(doc: Document, checks: tuple[str, ...]) -> list[dict[str, Any]]
 
 def test_a_font_is_not_enlarged_in_place_under_a_shape_in_front() -> None:
     doc = Document()
-    doc.artboard.physical.width_mm = 100.0  # 18px の文字は 6pt に満たない
+    doc.artboard.physical.width_mm = 100.0  # 18pt（24px）の文字は出力で 6pt に満たない
     _labeled(doc, label_font_size=18)
     _add(doc, "rect", x=0, y=0, width=1920, height=1000, opacity=0.9)
     small = _label_calls(doc, ("small_text",))
@@ -845,7 +845,8 @@ def _labeled_at_top(doc: Document, text: str) -> Any:
 def test_a_label_that_stays_small_is_moved_by_its_current_size() -> None:
     """文字の拡大をやめたラベルの、線からの距離はいまの寸法で測る。"""
     doc = Document(artboard=Artboard(width_px=860, height_px=390))
-    doc.artboard.physical.width_mm = 80.0
+    # 文字は px = pt × 4/3 で描かれるので、幅を 0.75 倍（80 → 60）にして以前と同じ拡大率にする。
+    doc.artboard.physical.width_mm = 60.0
     rect_ids = {}
     for key, x, y, fill in (
         ("a", 200, 40, "#EAF2FB"),

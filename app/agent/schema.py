@@ -145,6 +145,14 @@ _KEY_NOTES: dict[str, str] = {
     "label_offset": "経路上の点からラベル中心までのずれ [dx, dy](px)。+x 右・+y 下"
     "（線の上側に離すなら dy を負に）。[0, 0] = 線の上",
     "label_background": "null = 背景なし（線が文字の下を通る）",
+    "font_size": "text ではポイント（96dpi）。アートボード px ではない。"
+    "文字は font_size × 4/3 を整数に丸めた px で描かれる（18 → 24px、20 → 27px）ので、"
+    "px で決めた大きさは 0.75 倍して書く。"
+    "math では font_size がほぼそのまま px（箱に合わせて拡縮する）なので、"
+    "text と大きさをそろえるなら 4/3 倍にする",
+    "label_font_size": "ポイント（96dpi）。アートボード px ではない。"
+    "文字は label_font_size × 4/3 を整数に丸めた px で描かれる（18 → 24px、20 → 27px）ので、"
+    "px で決めた大きさは 0.75 倍して書く",
     "latex": "matplotlib mathtext（LaTeX のサブセット）。\\usepackage 不可・日本語不可",
     "routing": "straight = 直線（何も避けない）/ orthogonal = 直角折れ線で"
     "間にある図形を避ける（近似。避けきれない配置では交差の少ない経路になる）。"
@@ -361,6 +369,7 @@ UNITS: dict[str, str] = {
     "rotation": "度・時計回り・box の bbox 中心まわり",
     "color": "#rrggbb（7文字・厳密）",
     "opacity": "0.0-1.0",
+    "font_size": "text と線のラベルはポイント（96dpi。描かれる px = font_size × 4/3）、math は px",
 }
 
 

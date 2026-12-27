@@ -177,6 +177,8 @@ def test_two_suggestions_from_one_critique_do_not_collide() -> None:
 
 def test_enlarging_the_font_also_moves_the_label_when_needed() -> None:
     doc = Document()
+    # 文字は 18pt = 24px で描かれる。幅を 0.75 倍にして、以前と同じ拡大率の案を出させる。
+    doc.artboard.physical.width_mm = 127.5
     a = _add(doc, "rect", x=300, y=400, width=150, height=80)
     b = _add(doc, "rect", x=584, y=400, width=150, height=80)
     connector = _add(doc, "connector", source_id=a.id, target_id=b.id, label="activates")
@@ -197,6 +199,8 @@ def test_enlarging_the_font_in_place_does_not_cover_a_neighbouring_line(y: float
     みなして素通しすると、大きくした背景が線を消す）。
     """
     doc = Document()
+    # 文字は 18pt = 24px で描かれる。幅を 0.75 倍にして、以前と同じ拡大率の案を出させる。
+    doc.artboard.physical.width_mm = 127.5
     arrow = _add(
         doc, "arrow", p1=[300.0, 500.0], p2=[900.0, 500.0], label="inhibits", label_offset=[0, -40]
     )

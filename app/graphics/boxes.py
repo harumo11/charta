@@ -119,6 +119,19 @@ def point_in_ellipse(p: Point, box: Box, rotation: float = 0.0) -> bool:
     return nx * nx + ny * ny <= 1.0 + EPS
 
 
+def ellipse_reach(points: list[Point], box: Box, rotation: float = 0.0) -> float:
+    """楕円の中心から見て、最も外の点が半径の何倍か（1.0 以下なら全部内側）。潰れた楕円は 0.0。"""
+    x, y, w, h = normalized(box)
+    if w <= 0.0 or h <= 0.0:
+        return 0.0
+    center = box_center((x, y, w, h))
+    reach = 0.0
+    for p in points:
+        px, py = rotate_point(p, center, -rotation)
+        reach = max(reach, math.hypot((px - center[0]) / (w / 2.0), (py - center[1]) / (h / 2.0)))
+    return reach
+
+
 def boxes_overlap(a: Box, b: Box) -> bool:
     """軸並行 box 同士が重なるか（辺で接するだけは重なりとしない）。"""
     ax, ay, aw, ah = normalized(a)

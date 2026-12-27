@@ -828,12 +828,14 @@ def test_transparent_shape_behind_falls_through_to_the_artboard() -> None:
 
 
 def test_tiny_text_is_reported_with_its_effective_point_size() -> None:
-    # 1920px = 170mm。font_size 10px は約 3.2pt。
+    # 1920px = 170mm。font_size 10(pt) は 13px で描かれ、出力では約 3.3pt。
     snap = _snapshot(_obj(1, "text", color="#000000", font_size=10.0, text="hi"))
     findings = dx.analyze(snap, ("small_text",))
     assert _codes(findings) == ["small_text"]
     assert findings[0]["effective_pt"] < dx.MIN_EFFECTIVE_PT
-    assert findings[0]["font_size_px"] == 10.0
+    assert findings[0]["font_size"] == 10.0
+    assert findings[0]["font_size_px"] == 13.0
+    assert findings[0]["effective_pt"] == pytest.approx(3.26, abs=0.01)
 
 
 def test_comfortable_text_is_not_reported() -> None:

@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from app.graphics import boxes as bx
-from app.graphics import diagnostics
+from app.graphics import diagnostics, legibility
 from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import connector_route
@@ -45,6 +45,8 @@ CHECK_NAMES = diagnostics.CHECK_NAMES
 _CHECKS_NEEDING_ROUTE_BOX = frozenset({"offscreen", "clipped"})
 #: 文字採寸が必要な検査。これ以外しか要求されていないなら採寸しない。
 _CHECKS_NEEDING_TEXT_METRICS = frozenset({"text_overflow"})
+#: font_size(pt) を px に直す検査（と、その修正案）。
+_CHECKS_NEEDING_FONT_DPI = frozenset({"text_overflow", "low_contrast", "small_text"})
 #: 線のラベルの箱（採寸が要る）を見る検査。
 _CHECKS_NEEDING_LABEL_BOX = frozenset({"offscreen", "clipped", "overlap", "occluded", "small_text"})
 
@@ -76,22 +78,29 @@ _LINE_LABEL_TYPES = frozenset({"line", "arrow", "connector"})
 _RESIZABLE_TYPES = frozenset({"rect", "ellipse", "image", "text", "math", "freehand", "curve"})
 
 
-def _text_sizes(obj: BaseObject) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
-    """text の実レイアウト寸法と内容にちょうど合う寸法を採る。
+def _text_sizes(
+    obj: BaseObject,
+) -> tuple[tuple[float, float] | None, tuple[float, float] | None, diagnostics.Box | None]:
+    """text の実レイアウト寸法・内容にちょうど合う寸法・描かれる矩形（回転前）を採る。
 
     `TextItem._text_layout_rect` と**同じ経路**（`font_for` +
     `text_outline.measure_text` の QTextLayout エンジン）を通す。式を写すと
     DPI ピン留め規則や折返しモードがずれて、シーンに出ている見た目と
     診断結果が食い違う。
     """
-    from app.export.text_outline import measure_text
+    from app.export.text_outline import text_block_rect
     from app.scene.items.text_item import default_text_size, font_for
 
     if obj.type != "text" or not obj.text:
-        return (None, None)
+        return (None, None, None)
     font = font_for(obj)
-    layout_size = measure_text(obj.text, font, max(float(obj.width), 1.0))
-    return (layout_size, default_text_size(obj.text, font))
+    rect = text_block_rect(
+        obj.text, font, float(obj.width), float(obj.height), obj.align, obj.valign
+    )
+    block = None
+    if obj.background is None:  # 背景は箱全体を塗るので、箱が描かれる範囲
+        block = (obj.x + rect.x(), obj.y + rect.y(), rect.width(), rect.height())
+    return ((rect.width(), rect.height()), default_text_size(obj.text, font), block)
 
 
 def _moved_route_box(document: Document, obj: BaseObject) -> Callable[[float, float], Any] | None:
@@ -138,8 +147,9 @@ def _object_snapshot(
 
     layout_size: tuple[float, float] | None = None
     natural_size: tuple[float, float] | None = None
+    text_block: diagnostics.Box | None = None
     if measure_text and obj.type == "text":
-        layout_size, natural_size = _text_sizes(obj)
+        layout_size, natural_size, text_block = _text_sizes(obj)
     labeled = obj.type in _LINE_LABEL_TYPES
     has_text = False
     if labeled:
@@ -185,6 +195,7 @@ def _object_snapshot(
         font_size=float(getattr(obj, "font_size", 0.0)),
         text_layout_size=layout_size,
         text_natural_size=natural_size,
+        text_block=text_block,
         label=obj.label if has_text else "",
         label_font_size=float(getattr(obj, "label_font_size", 0.0)) if labeled else 0.0,
         label_color=getattr(obj, "label_color", None) if labeled else None,
@@ -197,6 +208,20 @@ def _object_snapshot(
         route_box=route_box,
         moved_route_box=moved_route_box,
     )
+
+
+def _needs_font_dpi(document: Document, enabled: set[str]) -> bool:
+    return bool(enabled & _CHECKS_NEEDING_FONT_DPI) and any(
+        obj.type in _TEXTUAL_TYPES or obj.type in _LINE_LABEL_TYPES for obj in document.objects
+    )
+
+
+def _font_dpi() -> float:
+    """font_size(pt) を px に直す DPI。`font_for` と同じ解決結果を 72pt で測る。"""
+    from app.model.objects import TextObject
+    from app.scene.items.text_item import font_for
+
+    return float(font_for(TextObject(id=0, font_size=72.0)).pixelSize())
 
 
 def build_snapshot(
@@ -243,6 +268,7 @@ def build_snapshot(
         ),
         doc_uid=document.uid,
         revision=document.revision,
+        font_dpi=_font_dpi() if _needs_font_dpi(document, enabled) else legibility.DEFAULT_FONT_DPI,
     )
 
 
@@ -445,6 +471,8 @@ def suggest_fix(
             host = _object(snapshot, finding.get("host_id"))
             if host is None:
                 return None
+            if host.type == "ellipse":
+                return _suggest_ellipse_label_fix(obj, host, snapshot)
             host_x, host_y, host_w, host_h = host.box
             _tx, _ty, text_w, text_h = obj.box
             if text_w <= 0.0 or text_h <= 0.0:
@@ -498,8 +526,6 @@ def suggest_fix(
             "note": "箱を変えずに収めるならフォントを小さくします",
         }
     if code == "low_contrast":
-        from app.graphics import legibility
-
         background = finding["background"]
         color = legibility.readable_color(background)
         if obj.opacity < 1.0 and (
@@ -526,7 +552,7 @@ def suggest_fix(
             "note": "背景に対してコントラストの取れる文字色にします",
         }
     if code == "small_text":
-        font_size = _readable_font_size(obj.font_size, artboard)
+        font_size = _readable_font_size(obj.type, obj.font_size, snapshot)
         if font_size is None:
             return None
         return {
@@ -560,10 +586,75 @@ def _suggest_connector_move(
     }
 
 
-def _readable_font_size(current: float, artboard: diagnostics.ArtboardSnapshot) -> float | None:
-    """出力実寸で下限の pt 以上になる font_size(px)。換算できなければ None。"""
-    from app.graphics import legibility
+def _suggest_ellipse_label_fix(
+    obj: diagnostics.ObjectSnapshot,
+    host: diagnostics.ObjectSnapshot,
+    snapshot: diagnostics.DocumentSnapshot,
+) -> dict[str, Any] | None:
+    """楕円からはみ出した文字: 描かれる矩形の中心を楕円の中心へ。入らなければ縮める。"""
+    corners = diagnostics.drawn_text_corners(obj)
+    center = bx.box_center(bx.normalized(host.box))
+    cx = sum(p[0] for p in corners) / 4.0
+    cy = sum(p[1] for p in corners) / 4.0
+    dx, dy = center[0] - cx, center[1] - cy
+    centered = [(px + dx, py + dy) for px, py in corners]
+    if 0.0 < bx.ellipse_reach(centered, host.box, host.rotation) <= 1.0:
+        return {
+            "tool": "move_objects",
+            "arguments": {"items": [{"id": obj.id, "dx": round(dx, 1), "dy": round(dy, 1)}]},
+            "note": "文字をラベル先の楕円の中央へ移します",
+        }
+    # 縮めた後の採寸の誤差を吸収するため、1px 内側の楕円に収める。
+    reach = bx.ellipse_reach(centered, bx.inflate(host.box, -1.0), host.rotation)
+    if reach <= 0.0:
+        return None
+    # これより縮めると small_text になり、大きくする案と小さくする案で往復する。
+    smallest = diagnostics.smallest_readable_px(snapshot.artboard) or 1
+    item: dict[str, Any] = {"id": obj.id}
+    if obj.type == "math":
+        scale = 1.0 / reach
+        font_size = math.floor(obj.font_size * scale * 10.0) / 10.0
+        if font_size < smallest:
+            return None
+    else:
+        # 文字の px は整数なので、切り捨てた px の比で箱も縮める（折り返しを変えない）。
+        px = legibility.text_font_px(obj.font_size, snapshot.font_dpi)
+        new_px = math.floor(px / reach)
+        if new_px < smallest:
+            return None
+        scale = new_px / px
+        font_size = legibility.font_size_for_px(new_px, snapshot.font_dpi)
+    # 箱は文字の矩形に合わせる（元の箱が広いと、縮めた文字の折り返しが変わって収まらない）。
+    # 字幅と行の高さは px に正確には比例しないので、少しだけ余裕を持たせる。
+    _x, _y, block_w, block_h = bx.normalized(obj.box if obj.text_block is None else obj.text_block)
+    # 背景なしなら箱は見えないので幅の余裕を広めにとる（足りないと余計に折り返す）。
+    new_w = block_w * scale + (1.0 if obj.text_block is None else 3.0)
+    new_h = block_h * scale + 2.0
+    item.update(
+        x=round(center[0] - new_w / 2.0, 1),
+        y=round(center[1] - new_h / 2.0, 1),
+        width=round(new_w, 1),
+        height=round(new_h, 1),
+    )
+    if obj.font_size > 0.0:
+        item["font_size"] = max(font_size, 1.0)
+    return {
+        "tool": "update_objects",
+        "arguments": {"items": [item]},
+        "note": "ラベル先の楕円に入らないので、箱とフォントを縮めて中央に収めます",
+    }
 
+
+def _readable_font_size(
+    type_name: str, current: float, snapshot: diagnostics.DocumentSnapshot
+) -> float | None:
+    """出力実寸で下限の pt 以上になる font_size。換算できなければ None。"""
+    artboard = snapshot.artboard
+    if type_name != "math":
+        px = diagnostics.smallest_readable_px(artboard)
+        if px is None:
+            return None
+        return max(legibility.font_size_for_px(px, snapshot.font_dpi), current)
     target_px = legibility.point_size_to_px(
         diagnostics.MIN_EFFECTIVE_PT, artboard.width_px, artboard.width_mm
     )
@@ -572,6 +663,13 @@ def _readable_font_size(current: float, artboard: diagnostics.ArtboardSnapshot) 
     # 切り上げる。丸めで下振れすると、修正案を送っても同じ警告がもう一度出る
     # （エージェントが往復し続ける最悪の失敗モード）。
     return math.ceil(max(target_px, current) * 10.0) / 10.0
+
+
+def _label_scale(obj: diagnostics.ObjectSnapshot, font_size: float, dpi: float) -> float:
+    """ラベルの font_size を変えたときの、描かれる文字の拡大率（px は整数に丸まる）。"""
+    return legibility.text_font_px(font_size, dpi) / legibility.text_font_px(
+        obj.label_font_size, dpi
+    )
 
 
 def _suggest_label_fix(
@@ -596,12 +694,12 @@ def _suggest_label_fix(
         # 図形への重なりは、図形を欠かない位置が無ければ直らないので案を出さない。
         return planner.move(obj, max_tier=1 if code == "overlap" else 2)
     if code == "small_text":
-        font_size = _readable_font_size(obj.label_font_size, planner.snapshot.artboard)
+        font_size = _readable_font_size(obj.type, obj.label_font_size, planner.snapshot)
         if font_size is None:
             return None
         item: dict[str, Any] = {"id": obj.id, "label_font_size": font_size}
         note = f"出力実寸で {diagnostics.MIN_EFFECTIVE_PT}pt になる label_font_size にします"
-        scale = font_size / obj.label_font_size if obj.label_font_size > 0 else 1.0
+        scale = _label_scale(obj, font_size, planner.snapshot.font_dpi)
         # 置き場の無い文字の拡大は、図形や線を潰すので案にしない。
         if not planner.enlarge(obj, scale):
             return None
@@ -613,8 +711,6 @@ def _suggest_label_fix(
             item["label_offset"] = list(offset)
             note += "（大きくした箱に合わせて位置も直します）"
     elif code == "low_contrast" and obj.label_background is not None:
-        from app.graphics import legibility
-
         item = {"id": obj.id, "label_color": legibility.readable_color(obj.label_background)}
         note = "ラベルの背景に対してコントラストの取れる文字色にします"
     else:
@@ -1107,9 +1203,9 @@ def with_suggestions(
         obj = _object(snapshot, finding.get("id"))
         if obj is None or obj.label_font_size <= 0.0:
             continue
-        font_size = _readable_font_size(obj.label_font_size, snapshot.artboard)
+        font_size = _readable_font_size(obj.type, obj.label_font_size, snapshot)
         if font_size is not None:
-            enlarging.append((obj, font_size / obj.label_font_size))
+            enlarging.append((obj, _label_scale(obj, font_size, snapshot.font_dpi)))
     for obj, scale in enlarging:
         planner.reserve(obj, scale)
     for obj, scale in enlarging:

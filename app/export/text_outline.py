@@ -334,6 +334,24 @@ def measure_text(text: str, font: QFont, wrap_width: float) -> tuple[float, floa
     return (width, total)
 
 
+def text_block_rect(
+    text: str, font: QFont, width: float, height: float, align: str, valign: str
+) -> QRectF:
+    """箱 (0, 0, width, height) の中で文字が実際に描かれる矩形（箱からはみ出しうる）。
+
+    x は `draw_text_block` の最も長い行と、y は `valign_offset` と同じ式。
+    """
+    wrap_width = max(width, 1.0)
+    block_w, block_h = measure_text(text, font, wrap_width)
+    if align == "center":
+        x = (wrap_width - block_w) / 2.0
+    elif align == "right":
+        x = wrap_width - block_w
+    else:
+        x = 0.0
+    return QRectF(x, (height - block_h) * _VALIGN_FACTOR.get(valign, 0.0), block_w, block_h)
+
+
 def wrapped_lines(
     text: str, font: QFont, wrap_width: float
 ) -> list[tuple[str, float, float, float]]:

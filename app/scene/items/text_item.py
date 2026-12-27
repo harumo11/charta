@@ -31,6 +31,7 @@ from app.export.text_outline import (
     _VALIGN_FACTOR,
     draw_text_block,
     measure_text,
+    text_block_rect,
     text_to_path,
     wrapped_lines,
 )
@@ -336,23 +337,7 @@ class TextItem(BoxItem):
         cached = self._layout_rect_cache
         if cached is not None and cached[0] == key:
             return cached[1]
-        font = font_for(obj)
-        wrap_width = max(self._w, 1.0)
-        # 採寸は描画と同一の QTextLayout エンジン（text_outline.measure_text）。
-        # 整列によるブロックの x は draw_text_block の行 x 計算（min 側）と一致させる。
-        block_w, block_h = measure_text(obj.text, font, wrap_width)
-        if obj.align == "center":
-            x = (wrap_width - block_w) / 2.0
-        elif obj.align == "right":
-            x = wrap_width - block_w
-        else:
-            x = 0.0
-        rect = QRectF(x, 0.0, block_w, block_h)
-        # valign_offset() を呼ぶと同じテキストをもう一度レイアウトするため、
-        # 既に得ている block_h から直接計算する（式は valign_offset と同一）。
-        offset = (self._h - block_h) * _VALIGN_FACTOR.get(obj.valign, 0.0)
-        if offset:
-            rect = rect.translated(0.0, offset)
+        rect = text_block_rect(obj.text, font_for(obj), self._w, self._h, obj.align, obj.valign)
         self._layout_rect_cache = (key, rect)
         return rect
 

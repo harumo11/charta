@@ -65,6 +65,8 @@ CHECK_NAMES: tuple[str, ...] = (
 OVERLAP_MIN_RATIO = 0.10
 #: 出力実寸でこれを下回る文字を警告する（pt）。
 MIN_EFFECTIVE_PT = 6.0
+#: 下限をこの pt 未満だけ下回るなら黙る（表示は小数 1 桁なので「6.0pt が 6.0pt を下回る」になる）。
+SMALL_TEXT_TOLERANCE_PT = 0.05
 #: 不透明とみなす opacity の下限。
 OPAQUE_THRESHOLD = 0.99
 #: 文字あふれをこの px 未満なら黙る（採寸の丸め誤差を警告にしない）。
@@ -143,6 +145,8 @@ class ObjectSnapshot:
     text_layout_size: tuple[float, float] | None = None
     #: 内容にちょうど合う既定寸法 (w, h)。修正案の width/height に使う。
     text_natural_size: tuple[float, float] | None = None
+    #: 実際に文字が描かれる矩形（回転前。中心は `box` の中心）。背景つき・math は None。
+    text_block: Box | None = None
     #: line / arrow / connector のラベル。空ならラベルなし。
     label: str = ""
     label_font_size: float = 0.0
@@ -225,6 +229,8 @@ class DocumentSnapshot:
     artboard: ArtboardSnapshot
     objects: tuple[ObjectSnapshot, ...] = field(default_factory=tuple)
     doc_uid: str = ""
+    #: 文字の font_size(pt) を px に直す DPI（`diagnose.build_snapshot` が実測する）。
+    font_dpi: float = legibility.DEFAULT_FONT_DPI
     revision: int = 0
 
 
@@ -972,6 +978,58 @@ def find_host_shape(snapshot: DocumentSnapshot, obj: ObjectSnapshot) -> ObjectSn
     return None
 
 
+def drawn_font_px(type_name: str, font_size: float, font_dpi: float) -> float:
+    """font_size が描かれる px。math だけは font_size がそのまま px（箱に合わせた拡縮は別）。"""
+    if type_name == "math":
+        return font_size
+    return float(legibility.text_font_px(font_size, font_dpi))
+
+
+def _effective_pt(snapshot: DocumentSnapshot, type_name: str, font_size: float) -> float:
+    return legibility.effective_point_size(
+        drawn_font_px(type_name, font_size, snapshot.font_dpi),
+        snapshot.artboard.width_px,
+        snapshot.artboard.width_mm,
+    )
+
+
+def is_small_text(effective_pt: float) -> bool:
+    """出力実寸 `effective_pt` が小さすぎるか。0 以下（換算不能）は False。"""
+    return 0.0 < effective_pt < MIN_EFFECTIVE_PT - SMALL_TEXT_TOLERANCE_PT
+
+
+def smallest_readable_px(artboard: ArtboardSnapshot) -> int | None:
+    """`is_small_text` にならない最小の整数 px。換算できなければ None。"""
+    target = legibility.point_size_to_px(
+        MIN_EFFECTIVE_PT - SMALL_TEXT_TOLERANCE_PT, artboard.width_px, artboard.width_mm
+    )
+    if target <= 0.0:
+        return None
+    px = max(math.floor(target), 1)
+    while is_small_text(legibility.effective_point_size(px, artboard.width_px, artboard.width_mm)):
+        px += 1
+    return px
+
+
+def drawn_text_corners(obj: ObjectSnapshot) -> list[bx.Point]:
+    """文字が実際に描かれる矩形の 4 隅（回転後）。背景つき・採寸なし・math は箱の 4 隅。"""
+    center = bx.box_center(bx.normalized(obj.box))
+    block = obj.box if obj.text_block is None else obj.text_block
+    return [bx.rotate_point(p, center, obj.rotation) for p in bx.corners(block)]
+
+
+def _inside_host(obj: ObjectSnapshot, host: ObjectSnapshot) -> bool:
+    """文字がラベル先の実形状に収まっているか。
+
+    楕円は、箱ではなく描かれる文字の矩形で見る（楕円と同じ箱に置いて中央揃えにすると、
+    箱の 4 隅は必ず楕円の外に出るため）。
+    """
+    if host.type != "ellipse":
+        return bx.covers(host.type, host.box, host.rotation, obj.box, obj.rotation)
+    grown = bx.inflate(host.box, OVERFLOW_TOLERANCE_PX)
+    return all(bx.point_in_ellipse(p, grown, host.rotation) for p in drawn_text_corners(obj))
+
+
 def check_text(
     snapshot: DocumentSnapshot,
     *,
@@ -1003,10 +1061,8 @@ def check_text(
         if text_overflow:
             findings.extend(_text_overflow_findings(snapshot, obj))
         if small_text and obj.font_size > 0.0:
-            effective_pt = legibility.effective_point_size(
-                obj.font_size, artboard.width_px, artboard.width_mm
-            )
-            if 0.0 < effective_pt < MIN_EFFECTIVE_PT:
+            effective_pt = _effective_pt(snapshot, obj.type, obj.font_size)
+            if is_small_text(effective_pt):
                 findings.append(
                     _finding(
                         "small_text",
@@ -1015,7 +1071,8 @@ def check_text(
                         f" {effective_pt:.1f}pt になり、{MIN_EFFECTIVE_PT}pt を下回ります",
                         effective_pt=round(effective_pt, 2),
                         threshold_pt=MIN_EFFECTIVE_PT,
-                        font_size_px=obj.font_size,
+                        font_size=obj.font_size,
+                        font_size_px=drawn_font_px(obj.type, obj.font_size, snapshot.font_dpi),
                         px_per_mm=round(
                             legibility.px_per_mm(artboard.width_px, artboard.width_mm), 4
                         ),
@@ -1037,11 +1094,9 @@ def _line_label_findings(
     ラベルは下地（線や図形）が分からないので黙る。
     """
     artboard = snapshot.artboard
-    effective_pt = legibility.effective_point_size(
-        obj.label_font_size, artboard.width_px, artboard.width_mm
-    )
+    effective_pt = _effective_pt(snapshot, obj.type, obj.label_font_size)
     findings: list[dict[str, Any]] = []
-    if small_text and obj.label_font_size > 0.0 and 0.0 < effective_pt < MIN_EFFECTIVE_PT:
+    if small_text and obj.label_font_size > 0.0 and is_small_text(effective_pt):
         findings.append(
             _finding(
                 "small_text",
@@ -1051,7 +1106,8 @@ def _line_label_findings(
                 part="label",
                 effective_pt=round(effective_pt, 2),
                 threshold_pt=MIN_EFFECTIVE_PT,
-                font_size_px=obj.label_font_size,
+                font_size=obj.label_font_size,
+                font_size_px=drawn_font_px(obj.type, obj.label_font_size, snapshot.font_dpi),
                 px_per_mm=round(legibility.px_per_mm(artboard.width_px, artboard.width_mm), 4),
                 approximate=False,
             )
@@ -1108,9 +1164,8 @@ def _text_overflow_findings(
             )
             return findings
     host = find_host_shape(snapshot, obj)
-    if host is not None and not bx.covers(
-        host.type, host.box, host.rotation, obj.box, obj.rotation
-    ):
+    if host is not None and not _inside_host(obj, host):
+        shown = obj.box if host.type != "ellipse" or obj.text_block is None else obj.text_block
         findings.append(
             _finding(
                 "text_overflow",
@@ -1119,7 +1174,7 @@ def _text_overflow_findings(
                 f" {host.id} ({host.type}) からはみ出しています",
                 kind="host_shape",
                 host_id=host.id,
-                text_bbox=list(bx.normalized(obj.box)),
+                text_bbox=[round(v, 2) for v in bx.normalized(shown)],
             )
         )
     return findings
@@ -1185,9 +1240,7 @@ def _contrast_findings(snapshot: DocumentSnapshot, obj: ObjectSnapshot) -> list[
         ratio = legibility.contrast_ratio(foreground, background)
     except ValueError:
         return []  # 色が壊れている。値の検証は validate.py の仕事
-    effective_pt = legibility.effective_point_size(
-        obj.font_size, snapshot.artboard.width_px, snapshot.artboard.width_mm
-    )
+    effective_pt = _effective_pt(snapshot, obj.type, obj.font_size)
     required = legibility.required_ratio(effective_pt if effective_pt > 0.0 else obj.font_size)
     if ratio >= required:
         return []

@@ -88,8 +88,8 @@ def test_suggested_offset_survives_a_one_pixel_move(api: AgentAPI) -> None:
     _apply(api, finding["corrected_call"])
     for y in (400, 401, 399):
         api.update_objects([{"id": b, "y": y}])
-        # small_text は位置と無関係（既定の文字サイズが既定のアートボードに対して小さい）。
-        assert [f["code"] for f in _label_findings(api) if f["code"] != "small_text"] == [], y
+        # 既定の 18pt は 24px で描かれ約 6.02pt。small_text を除かなくても所見なしになる。
+        assert _label_findings(api) == [], y
 
 
 # -- R2-1: ラベルは接続先にしない -----------------------------------------

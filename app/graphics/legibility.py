@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import math
+
 # px↔mm 換算の定数は `app/model/document.py` の `MM_PER_INCH` に一本化する
 # （レビュー所見対応: 私物の同値定数を持つと「唯一の真実源」という document.py 側の
 # docstring の主張が事実と食い違う。`app/graphics/` は `app/model/` に依存してよい
@@ -25,6 +27,24 @@ WCAG_AA_LARGE = 3.0
 LARGE_TEXT_PT = 14.0
 
 _PT_PER_INCH = 72.0
+
+#: 文字の font_size（ポイント）を px に直すときの DPI の既定値。
+DEFAULT_FONT_DPI = 96.0
+
+
+def text_font_px(font_size: float, dpi: float = DEFAULT_FONT_DPI) -> int:
+    """text / 線のラベルの font_size(ポイント) -> 実際に描かれる文字の px（整数）。
+
+    `text_item.font_for`（`QFontInfo(font).pixelSize()`）と同じ値。Qt は px を小数 2 桁に
+    丸めてから整数に丸める。math の font_size には使わない（あちらは px のまま描かれる）。
+    """
+    px = math.floor(max(font_size, 1.0) * dpi / _PT_PER_INCH * 100.0 + 0.5) / 100.0
+    return max(math.floor(px + 0.5), 1)
+
+
+def font_size_for_px(px: int, dpi: float = DEFAULT_FONT_DPI) -> float:
+    """`text_font_px` がちょうど `px` になる font_size（0.1 刻み）。"""
+    return math.ceil(px * _PT_PER_INCH / dpi * 10.0 - 1e-9) / 10.0
 
 
 def _srgb_channel(value: int) -> float:
