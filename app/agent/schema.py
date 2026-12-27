@@ -20,7 +20,7 @@ from typing import Any
 
 from app.model import styles
 from app.model.document import Document, px_from_mm
-from app.model.objects import OBJECT_REGISTRY, BaseObject
+from app.model.objects import MAX_WAYPOINTS, OBJECT_REGISTRY, BaseObject, new_object
 from app.model.properties import PROPERTIES, PropSpec
 
 #: このスキーマ自体の版。互換性のない変更を入れたら上げる。
@@ -66,6 +66,7 @@ GEOMETRY_TRUTH_KEYS: dict[str, tuple[str, ...]] = {
         "target_id",
         "target_anchor",
         "target_point",
+        "waypoints",
     ),
 }
 
@@ -118,6 +119,19 @@ _ORTHOGONAL_ANCHOR_NOTE = (
     "その箱から出入りする線がまっすぐ横切る（背景を付けた text・見出しは避ける）"
 )
 
+#: 経由点の説明（methods.py はこれを参照し、tools/charta_mcp.py は同じ文面を持つ）。
+_WAYPOINTS_NOTE = (
+    "waypoints は線が通る点 [[x, y], ...]（絶対アートボード px、始点側から順、最大 32 点）。"
+    "自動の経路が意図と違うとき・線どうしが重なるときに使う。"
+    "曲がり角にしたい座標を渡すと確実"
+    "（例: 上へ出て y=896 で右へ、x=755 で下へ → [[755, 896]]）。"
+    "orthogonal は点と点の間を直角に折れ、straight は直線で結ぶ。"
+    "経由点を指定した線は間の図形を避けない（critique も言わない）。"
+    "接続先の片方だけを動かしても経由点は動かない"
+    "（両端の図形を同じ量だけ動かすと一緒に動く）。"
+    "[] で解除して自動の経路に戻す"
+)
+
 #: 個別に補うキー注記（エージェントが最も間違えやすい箇所）。
 _KEY_NOTES: dict[str, str] = {
     "fill": "null = 塗りなし",
@@ -125,7 +139,9 @@ _KEY_NOTES: dict[str, str] = {
     "stroke_width": "0 = 線なし（画面・SVG ともに描かない）",
     "mask_color": "null = 透明 = 対象外領域を切り抜く",
     "crop": "[x, y, w, h]（元画像座標）または null",
-    "points": "[[x, y], ...] 絶対アートボード px",
+    "points": "[[x, y], ...] 箱（x / y / width / height）に対する 0〜1 の正規化座標"
+    "（[0, 0] = 左上、[1, 1] = 右下）。アートボード px ではない",
+    "waypoints": _WAYPOINTS_NOTE,
     "z": "配列順から導出される派生キャッシュ。書いてはいけない（order_objects を使う）",
     "source_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
     "target_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
@@ -162,7 +178,8 @@ _KEY_NOTES: dict[str, str] = {
 #: 幾何が endpoints/connector の型で、box 系キーを書こうとしたときの誘導先。
 _UNUSED_GEOMETRY_NOTE = {
     "endpoints": "この型では未使用。幾何の真実源は p1/p2（move_objects を使う）",
-    "connector": "この型では未使用。幾何は source_id/target_id + アンカーから導出される",
+    "connector": "この型では未使用。幾何は source_id/target_id + アンカーから導出される。"
+    "通る点は waypoints",
 }
 
 #: 各型で「作成ツールが別にある」もの。
@@ -243,6 +260,8 @@ def _field_to_property(key: str, annotation: str, default: Any, geometry: str) -
         prop["tool"] = tool
     if kind.endswith("_opt") or kind in ("object_ref", "rect4"):
         prop["nullable"] = True
+    if key == "waypoints":
+        prop["max_items"] = MAX_WAYPOINTS
     note = _note_for(key, geometry)
     if note:
         prop["note"] = note
@@ -260,6 +279,17 @@ def properties_for(type_name: str) -> list[dict[str, Any]]:
     cls = OBJECT_REGISTRY[type_name]
     geometry = cls.GEOMETRY
     field_map = {f.name: f for f in fields(cls) if not f.name.startswith("_")}
+    # 型名から作るときの既定は dataclass の既定と違うことがある（同じクラスを使う
+    # "arrow" の arrow_end）。実際に作って読む。
+    try:
+        created = new_object(type_name, 0)
+    except TypeError:  # 既定の無いフィールドを持つ型
+        created = None
+
+    def default_of(f: Any) -> Any:
+        if created is None or f.name == "id":
+            return _default_of(f)
+        return getattr(created, f.name)
 
     props: list[dict[str, Any]] = []
     covered: set[str] = set()
@@ -270,13 +300,13 @@ def properties_for(type_name: str) -> list[dict[str, Any]]:
             props.append(_spec_to_property(spec, None, geometry))
             covered.add(spec.key)
             continue
-        props.append(_spec_to_property(spec, _default_of(f), geometry))
+        props.append(_spec_to_property(spec, default_of(f), geometry))
         covered.add(spec.key)
 
     for name, f in field_map.items():
         if name in covered:
             continue
-        props.append(_field_to_property(name, str(f.type), _default_of(f), geometry))
+        props.append(_field_to_property(name, str(f.type), default_of(f), geometry))
     return props
 
 
@@ -332,8 +362,8 @@ def artboard_info(document: Document) -> dict[str, Any]:
 
 TRAPS: list[str] = [
     "line / arrow の幾何は p1 / p2。x / y / width / height は存在しない（move_objects を使う）",
-    "connector は座標を持たない。source_id / target_id + アンカーで追従する"
-    "（connect_objects で作る）",
+    "connector の端は座標ではなく source_id / target_id + アンカーで決まる"
+    "（connect_objects で作る）。途中で通る点だけは waypoints（絶対座標）で指定できる",
     "z 順は get_scene の配列順。z フィールドは派生キャッシュで書いてはいけない",
     "色は厳密に '#rrggbb'（7文字）。rect/ellipse/curve の fill・stroke、text の "
     "background、image の mask_color は null 可（null の mask_color は対象外を切り抜く。"

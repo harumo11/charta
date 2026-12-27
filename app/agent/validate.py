@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent import schema
-from app.model.objects import OBJECT_REGISTRY
+from app.model.objects import MAX_WAYPOINTS, OBJECT_REGISTRY
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -114,7 +114,10 @@ def _is_number(value: Any) -> bool:
 
 
 def _finite(value: float) -> bool:
-    return math.isfinite(value)
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # float に収まらない巨大な int
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -160,7 +163,7 @@ def _coerce_point(key: str, value: Any) -> tuple[Any, FieldError | None]:
         )
     out: list[float] = []
     for component in value:
-        if not _is_number(component) or not _finite(float(component)):
+        if not _is_number(component) or not _finite(component):
             return None, _err(
                 "type_mismatch", key, f"{key} の各要素は有限の数値である必要があります"
             )
@@ -181,15 +184,17 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
     if kind in ("number",):
         if not _is_number(value):
             return None, _err("type_mismatch", key, f"{key} は数値である必要があります")
-        num = float(value)
-        if not _finite(num):
+        if not _finite(value):
             return None, _err("type_mismatch", key, f"{key} は有限の数値である必要があります")
+        num = float(value)
         range_error = _check_range(key, num, prop)
         return (None, range_error) if range_error else (num, None)
 
     if kind in ("int", "int_opt", "object_ref"):
         if isinstance(value, bool) or not isinstance(value, int):
             return None, _err("type_mismatch", key, f"{key} は整数である必要があります")
+        if not _finite(value):
+            return None, _err("type_mismatch", key, f"{key} が大きすぎます")
         range_error = _check_range(key, float(value), prop)
         return (None, range_error) if range_error else (int(value), None)
 
@@ -232,6 +237,14 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
     if kind == "points":
         if not isinstance(value, list):
             return None, _err("type_mismatch", key, f"{key} は [[x, y], ...] である必要があります")
+        limit = prop.get("max_items")
+        if limit is not None and len(value) > limit:
+            return None, _err(
+                "too_many_items",
+                key,
+                f"{key} は {limit} 点までです（{len(value)} 点）",
+                maximum=limit,
+            )
         out: list[list[float]] = []
         for point in value:
             coerced, error = _coerce_point(key, point)
@@ -245,7 +258,7 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
             return None, _err(
                 "type_mismatch", key, f"{key} は [x, y, w, h] の 4 要素配列（または null）です"
             )
-        if not all(_is_number(v) and _finite(float(v)) for v in value):
+        if not all(_is_number(v) and _finite(v) for v in value):
             return None, _err(
                 "type_mismatch", key, f"{key} の各要素は有限の数値である必要があります"
             )
@@ -291,7 +304,7 @@ def _wrong_geometry_error(type_name: str, key: str, obj_id: int | None) -> Field
     elif geometry == "connector":
         error.extra["corrected_call"] = {
             "tool": "connect_objects",
-            "note": "コネクタの位置は接続先とアンカーで決まります",
+            "note": "コネクタの位置は接続先とアンカーで決まります。通る点は waypoints",
         }
     return error
 
@@ -328,6 +341,105 @@ def _scalar_label_offset_error(type_name: str, value: float, obj_id: int | None)
     return error
 
 
+#: connector に書かれがちな、経由点の別名。
+_WAYPOINT_ALIASES = frozenset(
+    {"points", "via", "path", "vertices", "bends", "bend_points", "control_points", "waypoint"}
+)
+
+
+def _repair_points(value: Any) -> list[list[float]] | None:
+    """意図が 1 通りに決まる誤形だけ `[[x, y], ...]` に直す。決まらなければ None。"""
+
+    def pair(v: Any) -> list[float] | None:
+        if isinstance(v, dict) and set(v) == {"x", "y"}:
+            v = [v["x"], v["y"]]
+        if (
+            isinstance(v, list | tuple)
+            and len(v) == 2
+            and all(_is_number(c) and _finite(c) for c in v)
+        ):
+            return [float(c) for c in v]
+        return None
+
+    if value is None:
+        return []
+    single = pair(value)
+    if single is not None:
+        return [single]
+    if not isinstance(value, list | tuple):
+        return None
+    out = [p for p in (pair(v) for v in value) if p is not None]
+    return out if len(out) == len(value) else None
+
+
+def _waypoints_error(value: Any, error: FieldError, obj_id: int | None) -> FieldError:
+    """経由点の誤り（値の形・別名のキー）に、直した値を添える。"""
+    fixed = _repair_points(value)
+    renamed = error.key != "waypoints"
+    if renamed:
+        error.extra["suggestion"] = "waypoints"
+    if fixed is None or len(fixed) > MAX_WAYPOINTS:
+        return error
+    if not renamed:
+        error.extra["suggestion"] = fixed
+    if obj_id is not None:
+        error.extra["corrected_call"] = {
+            "tool": "update_objects",
+            "arguments": {"items": [{"id": obj_id, "waypoints": fixed}]},
+            "note": (
+                "waypoints に [[x, y], ...] の形で渡します"
+                if fixed
+                else "[] は解除（自動の経路に戻る）"
+            ),
+        }
+    return error
+
+
+def _line_waypoints_error(
+    type_name: str,
+    values: dict[str, Any],
+    owners: list[str],
+    allowed: list[str],
+    obj_id: int | None,
+) -> FieldError:
+    """line / arrow に `waypoints` を書いた。作成中で両端が分かればコネクタの形を示す。"""
+    error = _err(
+        "key_not_on_type",
+        "waypoints",
+        f"{type_name} に 'waypoints' はありません。折れ線は connector で作ります"
+        "（接続先が無くても source_point / target_point の固定点で引けます）",
+        available_on=owners,
+        allowed=allowed,
+    )
+    points = _repair_points(values.get("waypoints"))
+    ends = _repair_points([values.get("p1"), values.get("p2")])
+    bound = values.get("p1_id") is not None or values.get("p2_id") is not None
+    # 既存の線には案を出さない（コネクタを作ると元の線と二重になる）。
+    if obj_id is not None or bound or not points or not ends or len(points) > MAX_WAYPOINTS:
+        return error
+    conn: dict[str, Any] = {
+        "source_point": ends[0],
+        "target_point": ends[1],
+        "waypoints": points,
+        "routing": "straight",
+        "arrow_end": "triangle" if type_name == "arrow" else "none",
+    }
+    # 線の見た目・ラベルのキーは connector にもある。正しい値だけ引き継ぐ。
+    keys = schema.editable_keys("connector")
+    for key, value in values.items():
+        if key in ("p1", "p2", "waypoints", "routing") or key not in keys:
+            continue
+        coerced, value_error = coerce(key, value, keys[key])
+        if value_error is None:
+            conn[key] = coerced
+    error.extra["corrected_call"] = {
+        "tool": "create_objects",
+        "arguments": {"items": [], "connections": [conn]},
+        "note": "折れ線は connector の固定点と waypoints で作ります",
+    }
+    return error
+
+
 def validate_values(
     type_name: str,
     values: dict[str, Any],
@@ -348,7 +460,19 @@ def validate_values(
         if prop is None:
             owners = schema.types_with_key(key)
             label_key = _LINE_LABEL_KEYS.get(key)
-            if owners and label_key in keys:
+            if "waypoints" in keys and key in _WAYPOINT_ALIASES:
+                error = _err(
+                    "key_not_on_type" if owners else "unknown_key",
+                    key,
+                    f"{type_name} に {key!r} はありません。線が通る点は waypoints に書きます",
+                    allowed=sorted(editable),
+                )
+                errors.append(_waypoints_error(value, error, obj_id))
+            elif key == "waypoints" and type_name in ("line", "arrow"):
+                errors.append(
+                    _line_waypoints_error(type_name, values, owners, sorted(editable), obj_id)
+                )
+            elif owners and label_key in keys:
                 # 曖昧一致ではなく確定した対応。text を重ねる方向へ誘導しない。
                 hint = "（線の色は stroke）" if key == "color" else ""
                 errors.append(
@@ -408,11 +532,13 @@ def validate_values(
                 )
             )
             continue
-        if key == "label_offset" and _is_number(value) and _finite(float(value)):
+        if key == "label_offset" and _is_number(value) and _finite(value):
             errors.append(_scalar_label_offset_error(type_name, float(value), obj_id))
             continue
         value_out, error = coerce(key, value, prop)
         if error is not None:
+            if key == "waypoints" and error.code == "type_mismatch":
+                error = _waypoints_error(value, error, obj_id)
             errors.append(error)
             continue
         coerced[key] = value_out

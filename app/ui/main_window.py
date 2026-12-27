@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.commands.commands import SetPropertyCommand, SetStylesCommand
+from app.commands.commands import SetGeometryCommand, SetPropertyCommand, SetStylesCommand
 from app.math.mathtext_render import set_math_fontset
 from app.model.document import Artboard, Document, Physical
 from app.model.objects import BaseObject
@@ -852,12 +852,40 @@ class MainWindow(QMainWindow):
             item = owner_item if owner_item is not None else item.parentItem()
         return None
 
-    def _build_canvas_context_menu(self, *, hit_obj: BaseObject | None = None) -> QMenu:
+    def _waypoint_at(self, scene_pos: QPointF) -> int | None:
+        """`scene_pos` の最前面が経由点ハンドルなら、その経由点の番号。"""
+        item = topmost_item_at(self.scene, scene_pos, button=None)
+        name, _, index = str(getattr(item, "role", "")).partition(":")
+        return int(index) if name == "waypoint" else None
+
+    def _set_waypoints(self, obj: BaseObject, waypoints: list[list[float]], text: str) -> None:
+        old = [list(p) for p in obj.waypoints]
+        self.undo_stack.push(
+            SetGeometryCommand(
+                self.scene.document, obj, {"waypoints": waypoints}, {"waypoints": old}, text=text
+            )
+        )
+
+    def _add_waypoint_actions(self, menu: QMenu, obj: BaseObject, index: int | None) -> None:
+        if index is not None and index < len(obj.waypoints):
+            rest = [list(p) for i, p in enumerate(obj.waypoints) if i != index]
+            menu.addAction(
+                "この経由点を削除", lambda: self._set_waypoints(obj, rest, "経由点を削除")
+            )
+        menu.addAction(
+            "経由点をすべて削除",
+            lambda: self._set_waypoints(obj, [], "経由点をすべて削除"),
+        )
+        menu.addSeparator()
+
+    def _build_canvas_context_menu(
+        self, *, hit_obj: BaseObject | None = None, waypoint: int | None = None
+    ) -> QMenu:
         """右クリックメニューを exec 直前まで組み立てて返す（ヘッドレス検証のため分離）。
 
         `hit_obj` は右クリック位置の最上位オブジェクト。ロック済みのときだけ
         ロック項目が「ロック解除」になる（ロック中は選択できないため、選択では
-        なく当たった対象で決める）。
+        なく当たった対象で決める）。`waypoint` は右クリックした経由点の番号。
         """
         selected = self.scene.selected_objects()
         n = len(selected)
@@ -865,6 +893,8 @@ class MainWindow(QMainWindow):
         has_clipboard = bool(self._clipboard)
 
         menu = QMenu(self)
+        if n == 1 and getattr(selected[0], "waypoints", None):
+            self._add_waypoint_actions(menu, selected[0], waypoint)
         menu.addAction("コピー", self.copy_selection).setEnabled(n >= 1)
         menu.addAction("貼付", self.paste_clipboard).setEnabled(has_clipboard)
         menu.addAction("複製", self.duplicate_selection).setEnabled(n >= 1)
@@ -952,7 +982,10 @@ class MainWindow(QMainWindow):
                     if item is not None:
                         item.setSelected(True)
         # hit_obj はロック済みのときだけ渡す（引数なしでビルダーを差し替えるテストがある）。
-        if obj is not None and obj.locked:
+        waypoint = self._waypoint_at(scene_pos)
+        if waypoint is not None:
+            menu = self._build_canvas_context_menu(waypoint=waypoint)
+        elif obj is not None and obj.locked:
             menu = self._build_canvas_context_menu(hit_obj=obj)
         else:
             menu = self._build_canvas_context_menu()

@@ -31,8 +31,10 @@ from app.graphics import boxes as bx
 from app.graphics import diagnostics, legibility
 from app.graphics.avoid import collect_obstacles
 from app.graphics.polyline import label_anchor, project_onto_polyline
-from app.graphics.routing import connector_route
+from app.graphics.routing import _model_anchor_sets, connector_path, connector_route
 from app.graphics.strokes import FILL_TYPES, is_stroked
+from app.model.geometry import translate_geom
+from app.model.objects import MAX_WAYPOINTS
 
 if TYPE_CHECKING:
     from app.export.line_label import RouteMemo
@@ -69,6 +71,9 @@ _LABEL_SEARCH_BUDGET = 30_000_000
 #: 移し先の候補をまとめて判定する数。多くは最初の数個で決まるので小さく始めて 4 倍ずつ増やす。
 _LABEL_FIRST_CHUNK = 32
 _LABEL_MAX_CHUNK = 256
+
+#: 紙の外の経由点を寄せるときに、アートボードの端との間に空ける余裕(px)。
+_WAYPOINT_MARGIN_PX = 12.0
 
 _TEXTUAL_TYPES = frozenset({"text", "math"})
 #: 線に付いて動くラベルを持てる型。
@@ -118,17 +123,65 @@ def _moved_route_box(document: Document, obj: BaseObject) -> Callable[[float, fl
     obstacles = collect_obstacles(document, obj) if obj.routing == "orthogonal" else []
 
     def solve(dx: float, dy: float) -> tuple[float, float, float, float]:
-        moved = dataclasses.replace(
-            conn,
-            source_point=[conn.source_point[0] + dx, conn.source_point[1] + dy],
-            target_point=[conn.target_point[0] + dx, conn.target_point[1] + dy],
-        )
-        points = connector_route(moved, None, None, obstacles)
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-        return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        # `move_objects` と同じ平行移動（経由点も一緒に動く）。
+        moved = dataclasses.replace(conn, **translate_geom(conn, dx, dy)[1])
+        return _extent(connector_route(moved, None, None, obstacles))
 
     return solve
+
+
+def _extent(points: list[tuple[float, float]]) -> diagnostics.Box:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+class _WaypointRoute:
+    """経由点を差し替えたときの経路。`Document` を参照せず、写した値だけで解く。
+
+    GUI スレッドで作り、`critique(async_=True)` のワーカースレッドからも呼ばれる。
+    """
+
+    def __init__(self, document: Document, obj: BaseObject) -> None:
+        self._conn = dataclasses.replace(
+            obj,
+            source_point=[float(v) for v in obj.source_point],
+            target_point=[float(v) for v in obj.target_point],
+        )
+        self._sets = _model_anchor_sets(document, obj)
+        # 経由点を書き換える案が通るか。ロック済みと上限超え（接続先の削除の焼き込み）は
+        # update_objects が拒む。
+        self.editable = not obj.locked and len(obj.waypoints) <= MAX_WAYPOINTS
+        # 経由点つきの経路は障害物を見ないので、ここで集める箱は「新しく図形を通るか」の
+        # 判定だけに使う。自分の接続先も数える（`collect_obstacles` は除くので足す）。
+        boxes = collect_obstacles(document, obj, padding=0.0)
+        bodies = [*boxes, *boxes.attached]
+        for end_id in (obj.source_id, obj.target_id):
+            end = document.object_by_id(end_id) if end_id is not None else None
+            if end is not None and end.visible and end.GEOMETRY == "box":
+                bodies.append(
+                    bx.rotated_aabb((end.x, end.y, end.width, end.height), float(end.rotation))
+                )
+        # 縁をかすめるだけは数えない。
+        self._bodies = [b for b in (bx.inflate(b, -1.0) for b in bodies) if b[2] > 0 and b[3] > 0]
+
+    def solve(self, waypoints: list[list[float]]) -> list[tuple[float, float]]:
+        return connector_path(self._conn, *self._sets, [], live_waypoints=waypoints).points
+
+    def moved(self, dx: float, dy: float) -> list[tuple[float, float]]:
+        """`move_objects` で平行移動した後の経路。"""
+        conn = dataclasses.replace(self._conn, **translate_geom(self._conn, dx, dy)[1])
+        return connector_path(conn, *self._sets, []).points
+
+    def crossed(self, points: list[tuple[float, float]]) -> set[int]:
+        return {
+            i
+            for i, body in enumerate(self._bodies)
+            if any(
+                bx.segment_intersects_box(p, q, body)
+                for p, q in zip(points, points[1:], strict=False)
+            )
+        }
 
 
 def _object_snapshot(
@@ -167,9 +220,16 @@ def _object_snapshot(
             label_box = (tobj.x, tobj.y, tobj.width, tobj.height)
     route_box = None
     moved_route_box = None
+    waypoints: tuple[tuple[float, float], ...] = ()
+    waypoint_route = None
+    if obj.type == "connector":
+        waypoints = tuple((float(p[0]), float(p[1])) for p in obj.waypoints)
     if measure_routes and obj.type == "connector":
         route_box = memo_route_bounding_box(document, obj, routes)
         moved_route_box = _moved_route_box(document, obj)
+        # ロック済みは update_objects が拒むので、経由点の案を作らない。
+        if waypoints:
+            waypoint_route = _WaypointRoute(document, obj)
     # 経路を使う検査が無く、呼び出し側も解いていなければ、端点だけを解く。
     use_route = measure_labels or measure_routes or obj.id in routes
     return diagnostics.ObjectSnapshot(
@@ -209,6 +269,8 @@ def _object_snapshot(
         line_stroked=is_stroked(obj) if labeled else True,
         route_box=route_box,
         moved_route_box=moved_route_box,
+        waypoints=waypoints,
+        waypoint_route=waypoint_route,
     )
 
 
@@ -358,7 +420,7 @@ def suggest_fix(
         return _suggest_label_fix(finding, obj, planner or _LabelPlanner(snapshot))
 
     if code in ("offscreen", "clipped") and obj.type == "connector":
-        return _suggest_connector_move(obj, artboard)
+        return _suggest_connector_move(obj, artboard) or _suggest_waypoint_clamp(obj, artboard)
 
     if code == "offscreen":
         x, y, w, h = obj.box
@@ -542,10 +604,49 @@ def _suggest_connector_move(
     moved = obj.moved_route_box(dx, dy)
     if not diagnostics.box_inside_artboard(moved, artboard.width_px, artboard.height_px):
         return None
+    # 経由点つきは図形を避けないので、平行移動で新しく図形を通るなら案にしない。
+    route = obj.waypoint_route
+    if route is not None and route.crossed(route.moved(dx, dy)) - route.crossed(route.moved(0, 0)):
+        return None
     return {
         "tool": "move_objects",
         "arguments": {"items": [{"id": obj.id, "dx": dx, "dy": dy}]},
         "note": "経路全体がアートボードに収まる位置へずらします",
+    }
+
+
+def _suggest_waypoint_clamp(
+    obj: diagnostics.ObjectSnapshot, artboard: diagnostics.ArtboardSnapshot
+) -> dict[str, Any] | None:
+    """紙の外の経由点を内側へ寄せる案（接続ありでも出せる）。
+
+    解き直して所見が消え、かつ元の経路が通っていなかった図形を新しく通らない場合だけ返す
+    （コネクタの貫通は critique が言わないので、黙った破綻になる）。
+    """
+    route = obj.waypoint_route
+    if route is None or not route.editable:
+        return None
+    width, height = artboard.width_px, artboard.height_px
+
+    def clamp(value: float, extent: float) -> float:
+        if 0.0 <= value <= extent:
+            return value
+        margin = min(_WAYPOINT_MARGIN_PX, extent / 2.0)
+        return float(min(max(value, margin), extent - margin))
+
+    old = [[x, y] for x, y in obj.waypoints]
+    new = [[clamp(x, width), clamp(y, height)] for x, y in old]
+    if new == old:
+        return None
+    points = route.solve(new)
+    if not diagnostics.box_inside_artboard(_extent(points), width, height):
+        return None
+    if route.crossed(points) - route.crossed(route.solve(old)):
+        return None
+    return {
+        "tool": "update_objects",
+        "arguments": {"items": [{"id": obj.id, "waypoints": new}]},
+        "note": "紙の外にある経由点をアートボードの内側へ寄せます",
     }
 
 

@@ -256,10 +256,28 @@ def test_corrected_calls_bind_to_the_real_signature(api: AgentAPI) -> None:
     # 10) critique が返す修正案（診断コードごとに 1 種類）
     corrected_calls.extend(_critique_corrected_calls())
 
+    # 11) 経由点: 値の形の誤り・別名のキー・line に書いた・to で置こうとした・紙の外
+    made = api.connect_objects(
+        [{"source_id": oid, "target_point": [300, 300], "waypoints": [[-40, 100]]}]
+    )
+    cid = made["created"][0]["id"]
+    for items in ([{"id": cid, "waypoints": [5, 6]}], [{"id": cid, "via": [[5, 6]]}]):
+        with pytest.raises(AgentError) as excinfo:
+            api.update_objects(items)
+        corrected_calls.append(excinfo.value.to_dict()["errors"][0]["corrected_call"])
+    with pytest.raises(AgentError) as excinfo:
+        api.create_objects([{"type": "line", "p1": [0, 0], "p2": [9, 9], "waypoints": [[9, 0]]}])
+    corrected_calls.append(excinfo.value.to_dict()["errors"][0]["corrected_call"])
+    with pytest.raises(AgentError) as excinfo:
+        api.move_objects([{"id": cid, "to": [0, 0]}])
+    corrected_calls.append(excinfo.value.to_dict()["corrected_call"])
+    findings = api.critique(checks=["clipped"], ids=[cid])["findings"]
+    corrected_calls.append(findings[0]["corrected_call"])
+
     # 2026-09-25: `invisible` 診断コードの追加で 1 件、レビュー所見#2 で curve 用の
     # `invisible` サンプルをもう 1 件増やしたので、21 + 2 = 23 件。ラベルに他の線が
-    # 掛かる所見の 1 件を足して 24 件。
-    assert len(corrected_calls) == 24
+    # 掛かる所見の 1 件を足して 24 件。経由点の 5 件を足して 29 件。
+    assert len(corrected_calls) == 29
     for corrected in corrected_calls:
         _assert_corrected_call_is_valid(corrected)
 

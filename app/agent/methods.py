@@ -188,7 +188,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "corrected_call が付かない。"
             "手前に塗りのある図形や画像が重なっている範囲へは移さない"
             "（そこにあるラベルにも案が付かないことがある）。相手の線のアンカーや"
-            "経路を変える・相手のラベルを動かす・label を短くする・図形の間隔を広げる、の"
+            "waypoints を変える・相手のラベルを動かす・label を短くする・図形の間隔を広げる、の"
             "どれかで直す",
             "ラベル先（楕円・矩形・画像）に収まらない文字は、縮めると出力で 6pt を下回るとき、"
             "または中央に置くとアートボードからはみ出すときは corrected_call が付かない"
@@ -251,6 +251,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "（空白だけはラベルなし。label_position は 0〜1、label_offset は [dx, dy](px)・"
             "+y が下で、線の上側に離すなら dy を負に。label_bold / label_italic は bool、"
             "label_background の null は背景なし）",
+            "connections の線が通る点は waypoints（[[x, y], ...]）で指定できる。"
+            + schema._WAYPOINTS_NOTE,
         ),
     ),
     "place_image": MethodSpec(
@@ -291,6 +293,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "接続先の箱のすぐ上・下（12px 以内）に置いた背景なしの text（キャプション）は、"
             "その箱から出入りする線がまっすぐ横切る"
             "（背景を付けた text・見出しは避ける）",
+            schema._WAYPOINTS_NOTE,
             "矢じり arrow_start（既定 none）/ arrow_end（既定 triangle）は "
             "none / triangle / open / circle / bar（bar は抑制を表す T 字）",
             "corner_radius は orthogonal の折れ角を丸める半径（既定 0 = 直角。straight では無効）。"
@@ -314,7 +317,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         ),
         example={"items": [{"id": 7, "fill": "#ff0000"}]},
         deprecated_aliases={"updates": "items"},
-        notes=("位置を変えたいなら move_objects のほうが確実（line/arrow でも正しく動く）",),
+        notes=(
+            "位置を変えたいなら move_objects のほうが確実（line/arrow でも正しく動く）",
+            "x / y（line は p1 / p2）を書き換えてもコネクタの経由点は運ばない。"
+            "取り残されたコネクタは waypoints_left に出る",
+        ),
     ),
     "move_objects": MethodSpec(
         summary="オブジェクトを移動する（幾何種別を問わず動く唯一の移動手段）。",
@@ -335,6 +342,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "要素は配列順に解決するので、同じ呼び出しの中で先に動かした相手も"
             "relative の基準にできる（A の下に B、B の下に C が 1 往復）",
             "基準側は解決済み bbox を見るのでコネクタも基準にできる",
+            "connector は固定端点と経由点を動かす（図形につながった端は動かない）。"
+            "両端の図形を同じ量だけ動かすと経由点も一緒に動き（carried）、"
+            "取り残されたコネクタは waypoints_left に出る",
+            "図形につながっていて経由点があるコネクタは to / relative で動かせない"
+            "（dx / dy か update_objects の waypoints を使う）",
         ),
     ),
     "delete_objects": MethodSpec(

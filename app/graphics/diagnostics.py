@@ -171,6 +171,11 @@ class ObjectSnapshot:
     #: 両端が固定点のコネクタを (dx, dy) 平行移動して経路を解き直した外接矩形。
     #: 移動の修正案が所見を消すかを確かめるのに使う。それ以外の型・接続ありは None。
     moved_route_box: Callable[[float, float], Box] | None = field(default=None, compare=False)
+    #: コネクタの経由点。
+    waypoints: tuple[tuple[float, float], ...] = ()
+    #: 経由点を動かして経路を解き直すもの（`diagnose._WaypointRoute`）。はみ出しの検査を
+    #: するときの、経由点を持つコネクタだけ。
+    waypoint_route: Any = field(default=None, compare=False)
 
     @property
     def drawn_box(self) -> Box:

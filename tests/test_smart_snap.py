@@ -625,7 +625,8 @@ def test_solo_connector_body_drag_moves_by_raw_delta_without_a_session(window: A
     scene.item_for(conn).setSelected(True)
 
     tm.set_tool("select")
-    press_pos = QPointF(60.0, 10.0)  # connector 本体上付近。
+    # connector 本体上。真ん中 (60, 10) には経由点の中点ハンドルがあるので外す。
+    press_pos = QPointF(45.0, 10.0)
     tm.handle_mouse_press(_FakeEvent(), press_pos)
     assert tm._move_session is None
 

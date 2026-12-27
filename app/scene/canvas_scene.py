@@ -93,6 +93,7 @@ DRAG_GEOMETRY_KEYS = frozenset(
         "p2",
         "source_point",
         "target_point",
+        "waypoints",
         "label_position",
         "label_offset",
     }

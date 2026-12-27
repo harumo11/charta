@@ -24,12 +24,12 @@ from app.graphics.routing import (
     Box,
     LiveEnd,
     Point,
-    connector_route,
+    connector_path,
     nearest_anchor_name,
     resolve_anchor,
 )
 from app.graphics.strokes import stroke_margin
-from app.model.objects import BaseObject
+from app.model.objects import BaseObject, normalize_waypoints
 from app.scene.anchor_snap import (
     SNAP_SCREEN_PX,
     connectable_items,
@@ -91,6 +91,11 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         # 非 None の間は `commit_endpoint_drop` がドロップ位置のヒットテストより
         # 優先してこの (obj_id, anchor_name) へ直接接続する。
         self._snap_target: tuple[int, str] | None = None
+        # 経由点のドラッグ中の一時値。非 None の間はモデルの `waypoints` より優先する。
+        self._live_waypoints: list[Point] | None = None
+        # いまの経路を解いたときの経由点と、区間ごとの点列（len = 経由点 + 1）。
+        self._route_waypoints: list[Point] = []
+        self._legs: list[list[Point]] = [self._points]
         self._recompute_points()
 
     # ------------------------------------------------------------------
@@ -99,6 +104,7 @@ class ConnectorItem(LineLabelMixin, BaseItem):
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
         self._clear_live_label()
+        self._live_waypoints = None
         super().sync_from_model()
         self._syncing = True
         try:
@@ -188,19 +194,29 @@ class ConnectorItem(LineLabelMixin, BaseItem):
             obstacles = collect_obstacles(
                 self._document, effective, live_boxes=self._live_obstacle_boxes()
             )
-        points = connector_route(
+        path = connector_path(
             conn,
             self._anchor_set_for("source"),
             self._anchor_set_for("target"),
             obstacles,
             live_source=self._live_source,
             live_target=self._live_target,
+            live_waypoints=self._live_waypoints,
         )
-        if points != self._points:
-            # 経路＝boundingRect。どの呼び出し元（`bind_endpoints` を含む）からでも
-            # 矩形を変える前に必ず通知する（BSP の古い参照・取りこぼしを防ぐ）。
+        waypoints = self._effective_waypoints()
+        # 経路と経由点の有無（`_style_margin`）が boundingRect を決める。どの呼び出し元
+        # （`bind_endpoints` を含む）からでも、変える前に必ず通知する（BSP の古い参照・
+        # 取りこぼしを防ぐ）。
+        if path.points != self._points or bool(waypoints) != bool(self._route_waypoints):
             self.prepareGeometryChange()
-            self._points = points
+            self._points = path.points
+        self._route_waypoints = waypoints
+        self._legs = path.legs
+
+    def _effective_waypoints(self) -> list[Point]:
+        if self._live_waypoints is not None:
+            return list(self._live_waypoints)
+        return [(x, y) for x, y in normalize_waypoints(getattr(self.obj, "waypoints", ()))]
 
     def _live_obstacle_boxes(self) -> dict[int, tuple[Box, float]]:
         """シーン上のアイテムから見た各オブジェクトの (box, rotation)。
@@ -282,8 +298,8 @@ class ConnectorItem(LineLabelMixin, BaseItem):
             self._handles.update_positions()
 
     def set_live_body_offset(self, dx: float, dy: float = 0.0) -> None:
-        """本体ドラッグ用: 固定端点（`source_id`/`target_id` が `None` の側）のみ
-        `(dx, dy)` 平行移動したライブ点を設定する。接続端はオーバーライドしない
+        """本体ドラッグ用: 固定端点（`source_id`/`target_id` が `None` の側）と経由点を
+        `(dx, dy)` 平行移動したライブ値を設定する。接続端はオーバーライドしない
         （図形追従を維持するため）。`(dx, dy) == (0, 0)` で実質的な解除になる。
         """
         conn = self.obj
@@ -299,6 +315,9 @@ class ConnectorItem(LineLabelMixin, BaseItem):
             self._live_target = LiveEnd((base_x + dx, base_y + dy))
         else:
             self._live_target = None
+        self._live_waypoints = None
+        if conn.waypoints:
+            self.shift_live_waypoints(dx, dy)
         self.prepareGeometryChange()
         self._recompute_points()
         self.update()
@@ -311,11 +330,67 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         self._live_target = None
         self._live_source_id = None
         self._live_target_id = None
+        self._live_waypoints = None
         self.prepareGeometryChange()
         self._recompute_points()
         self.update()
         if self._handles is not None:
             self._handles.update_positions()
+
+    # ------------------------------------------------------------------
+    # 経由点のライブ値
+    # ------------------------------------------------------------------
+    def set_live_waypoints(self, waypoints: list[Point] | None) -> None:
+        """経由点ドラッグ中の一時値。None で解除。モデルは変えない。"""
+        self._live_waypoints = None if waypoints is None else [(p[0], p[1]) for p in waypoints]
+        self.refresh_route()
+
+    def shift_live_waypoints(self, dx: float, dy: float) -> None:
+        """モデルの経由点を平行移動した一時値を置くだけで、経路は解かない。
+
+        両端の接続先と一緒に動く間に使う。解き直しは接続先の `geometryChanged` が
+        行うので、接続先を動かす前に呼び、最後に `ensure_waypoints_solved` を呼ぶ。
+        """
+        self._live_waypoints = [(p[0] + dx, p[1] + dy) for p in self.obj.waypoints]
+
+    def ensure_waypoints_solved(self) -> None:
+        if self._effective_waypoints() != self._route_waypoints:
+            self.refresh_route()
+
+    def live_waypoints(self) -> list[Point] | None:
+        return self._live_waypoints
+
+    def route_legs(self) -> tuple[list[Point], list[list[Point]]]:
+        """いまの経路の (経由点, 区間の点列)。区間は必ず経由点の数 + 1 個。"""
+        return self._route_waypoints, self._legs
+
+    def solve_waypoints(self, waypoints: list[Point]) -> list[Point]:
+        """経由点を仮に置いたときの経路（表示は変えない）。`waypoints` は 1 点以上。"""
+        # 経由点のある経路は障害物を見ない。
+        return connector_path(
+            self.obj,
+            self._anchor_set_for("source"),
+            self._anchor_set_for("target"),
+            [],
+            live_source=self._live_source,
+            live_target=self._live_target,
+            live_waypoints=waypoints,
+        ).points
+
+    def end_snap_lines(self, which: str) -> tuple[list[float], list[float]]:
+        """`which` の端に経由点をそろえる x / y。経由点の位置で変わらない値を返す。
+
+        箱型へ nearest でつないだ端は、経由点を動かすと出る辺が変わる。いまの端点に
+        吸着させると、吸着した結果で吸着先が動くので、4 辺の中点の座標を使う。
+        """
+        anchors = self._anchor_set_for(which)
+        if self.current_anchor(which) == "nearest" and anchors and "top" in anchors:
+            return (
+                [anchors["top"][0], anchors["bottom"][0]],
+                [anchors["left"][1], anchors["right"][1]],
+            )
+        point = self._points[0] if which == "source" else self._points[-1]
+        return [point[0]], [point[1]]
 
     # ------------------------------------------------------------------
     # 端点/アンカーの解決ヘルパ（ハンドル配置用）
@@ -642,6 +717,9 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         # 既定 cap に揃ったので boundingRect もそれを内包する）。角丸は折れ線の内側にしか
         # 来ないので余白は要らない。
         margin = stroke_margin(self.obj) * math.sqrt(2.0) + 1.0
+        if self.obj.routing == "straight" and self._route_waypoints:
+            # 経由点で鋭角に折れる。miterLimit 2 の角は、頂点から線幅ぶん外へ出る。
+            margin = stroke_margin(self.obj) * 2.0 + 1.0
         if self._has_start_head() or self._has_end_head():
             margin += self._arrow_size()
         return margin

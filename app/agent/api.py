@@ -53,6 +53,7 @@ from app.export.line_label import (
     has_label,
     memo_bounding_box,
     memo_connector_endpoints,
+    memo_route,
     memo_route_bounding_box,
     model_label_box,
     visual_bounding_box,
@@ -68,8 +69,14 @@ from app.graphics.routing import (
 )
 from app.model import styles
 from app.model.document import Artboard, Document, Physical
-from app.model.geometry import bounding_box, translate_geom
-from app.model.objects import OBJECT_REGISTRY, BaseObject, binding_slots, new_object
+from app.model.geometry import bounding_box, carried_waypoints, translate_geom
+from app.model.objects import (
+    MAX_WAYPOINTS,
+    OBJECT_REGISTRY,
+    BaseObject,
+    binding_slots,
+    new_object,
+)
 from app.model.serialize import PROJECT_JSON_NAME, load_document, resolve_asset_path
 from app.scene import arrange
 from app.scene.items.box_follow import box_follow_geometry
@@ -367,6 +374,7 @@ class AgentAPI:
             limits={
                 "create_batch_max": CREATE_BATCH_MAX,
                 "update_batch_max": UPDATE_BATCH_MAX,
+                "connector_waypoints_max": MAX_WAYPOINTS,
                 "render_max_edge": render.MAX_MAX_EDGE,
                 "svg_max_bytes": SVG_MAX_BYTES,
             },
@@ -467,6 +475,9 @@ class AgentAPI:
                 sp, tp = memo_connector_endpoints(document, obj, routes)
                 full["source_point"] = list(sp)
                 full["target_point"] = list(tp)
+            if obj.GEOMETRY == "connector":
+                full.setdefault("waypoints", [])
+                entry["route"] = [list(p) for p in memo_route(document, obj, routes)]
             entry["properties"] = full
         else:
             for key in ("text", "latex", "src", "fill", "stroke", "stroke_width", "font_size"):
@@ -488,6 +499,8 @@ class AgentAPI:
                 entry["source_anchor"] = obj.source_anchor
                 entry["target_anchor"] = obj.target_anchor
                 entry["routing"] = obj.routing
+                if obj.waypoints:
+                    entry["waypoints"] = [list(p) for p in obj.waypoints]
         return entry
 
     def get_scene(
@@ -691,7 +704,7 @@ class AgentAPI:
         `corrected_call` が付かない。
         手前に塗りのある図形や画像が重なっている範囲へは移さない
         （そこにあるラベルにも案が付かないことがある）。相手の線のアンカーや
-        経路を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
+        waypoints を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
         どれかで直す。密な図では `ids` / `checks` で絞る。
 
         ラベル先（楕円・矩形・画像）に収まらない文字は、縮めると出力で 6pt を下回るとき、または
@@ -932,7 +945,8 @@ class AgentAPI:
             ]
         )
         if planned_conns:
-            result["connectors"] = [self._connector_entry(o) for o in connectors]
+            routes: RouteMemo = {}
+            result["connectors"] = [self._connector_entry(o, routes) for o in connectors]
         if ref_to_id:
             result["refs"] = ref_to_id
         return result
@@ -1194,13 +1208,16 @@ class AgentAPI:
             created.append(obj)
         return created
 
-    def _connector_entry(self, obj: BaseObject) -> dict[str, Any]:
+    def _connector_entry(self, obj: BaseObject, routes: RouteMemo) -> dict[str, Any]:
+        document = self._document
         return {
             "id": obj.id,
             "type": "connector",
             "source_id": obj.source_id,
             "target_id": obj.target_id,
-            "bbox": list(resolved_bounding_box(self._document, obj)),
+            "bbox": list(memo_bounding_box(document, obj, routes)),
+            # 解いた経路の点列。どこを通るかを描画せずに確かめ、経由点を決めるため。
+            "route": [list(p) for p in memo_route(document, obj, routes)],
         }
 
     def connect_objects(
@@ -1229,7 +1246,8 @@ class AgentAPI:
         with self._macro(self._label(undo_label, f"コネクタ {len(planned)} 本")) as macro:
             created = self._apply_connections(macro, planned, {})
         self._scene.rebind_connectors()
-        return self._ok(created=[self._connector_entry(o) for o in created])
+        routes: RouteMemo = {}
+        return self._ok(created=[self._connector_entry(o, routes) for o in created])
 
     # ------------------------------------------------------------------
     # 編集
@@ -1347,6 +1365,7 @@ class AgentAPI:
         document = self._document
         geometry_keys = set(schema.GEOMETRY_TRUTH_KEYS["box"]) | {"p1", "p2"}
         applied: list[dict[str, Any]] = []
+        before = _positions([obj for obj, _ in planned])
         with self._macro(self._label(undo_label, f"プロパティ変更 ({len(planned)} 件)")) as macro:
             for obj, values in planned:
                 geom = {k: v for k, v in values.items() if k in geometry_keys}
@@ -1371,8 +1390,41 @@ class AgentAPI:
                             document, obj, key, value, _copy_value(getattr(obj, key))
                         )
                     )
-                applied.append({"id": obj.id, "changed": sorted(values)})
-        return self._ok(updated=applied)
+                entry: dict[str, Any] = {"id": obj.id, "changed": sorted(values)}
+                # 接続先や経路の形式を変えても経由点は残す。残っていることを知らせる。
+                if (
+                    obj.type == "connector"
+                    and "waypoints" not in values
+                    and _ROUTE_SHAPING_KEYS & set(values)
+                    and obj.waypoints
+                ):
+                    entry["waypoints"] = [list(p) for p in obj.waypoints]
+                applied.append(entry)
+        # x/y（線は p1/p2）を書き換えた場合は経由点を運ばない。取り残しを報告する。
+        deltas = _position_deltas(
+            [
+                (obj, before[obj.id])
+                for obj, values in planned
+                if _POSITION_KEYS & set(values) and obj.GEOMETRY != "connector"
+            ]
+        )
+        # この呼び出しで経由点を書いたコネクタは、取り残しではない。
+        deltas.update({obj.id: (0.0, 0.0) for obj, values in planned if "waypoints" in values})
+        return self._ok(updated=applied, **self._waypoints_left(deltas, carried_too=True))
+
+    def _waypoints_left(
+        self, deltas: dict[int, tuple[float, float]], *, carried_too: bool = False
+    ) -> dict[str, list[int]]:
+        """`deltas` の移動で経由点が取り残されたコネクタ（`waypoints_left`。無ければ空）。
+
+        `carried_too` は、呼び出し側が経由点を運んでいないとき。
+        """
+        if not deltas:
+            return {}
+        carried, left = carried_waypoints(self._document, deltas)
+        if carried_too:
+            left = left + [conn.id for conn, _, _ in carried]
+        return {"waypoints_left": sorted(left)} if left else {}
 
     def _relative_delta(
         self,
@@ -1447,7 +1499,9 @@ class AgentAPI:
     ) -> dict[str, Any]:
         """オブジェクトを移動する。**幾何種別を問わず動く**唯一の移動手段。
 
-        box 型は x/y、line/arrow は p1 と p2 を一緒に、コネクタは固定端点を動かす。
+        box 型は x/y、line/arrow は p1 と p2 を一緒に、コネクタは固定端点と経由点を動かす
+        （図形につながった端は動かない）。両端の図形を同じ量だけ動かすと経由点も一緒に動き
+        （`carried`）、取り残されたコネクタは `waypoints_left` に出る。
         各要素はフラットで、3 つの形のいずれか:
 
         - `{"id": 5, "dx": 10, "dy": 0}` — 相対移動量
@@ -1470,6 +1524,8 @@ class AgentAPI:
         # 同じ呼び出しの中で先に動かした結果を、後の要素が基準にできるようにする。
         # 「A の下に B、B の下に C」を 1 往復で書けるかどうかがここで決まる。
         planned_boxes: dict[int, tuple[float, float, float, float]] = {}
+        # id -> 移動量。経由点を運ぶかは、全部の移動量をそろえて 1 回で決める。
+        deltas: dict[int, tuple[float, float]] = {}
         for index, spec in enumerate(items):
             if not isinstance(spec, dict) or "id" not in spec:
                 raise AgentError(
@@ -1481,6 +1537,8 @@ class AgentAPI:
             # ここは意図的に生の bbox を使う（`translate_geom` が動かすのと同じ
             # フィールドを基準にしないと `to` の計算がずれるため）。
             box = bounding_box(obj)
+            if spec.get("to") is not None or spec.get("relative") is not None:
+                _reject_placing_waypoint_connector(obj, index)
             if spec.get("relative") is not None:
                 if spec.get("to") is not None or "dx" in spec or "dy" in spec:
                     raise AgentError(
@@ -1513,20 +1571,34 @@ class AgentAPI:
                 dy = float(spec.get("dy", 0.0))
             planned_boxes[obj.id] = (box[0] + dx, box[1] + dy, box[2], box[3])
             if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+                deltas.setdefault(obj.id, (0.0, 0.0))
                 continue
+            deltas[obj.id] = (dx, dy)
             old_geom, new_geom = translate_geom(obj, dx, dy)
             planned.append((obj, new_geom, old_geom))
 
+        # 両端の図形が同じ量だけ動くコネクタは、経由点も同じマクロで運ぶ。
+        carried, left = carried_waypoints(document, deltas)
         with self._macro(self._label(undo_label, f"{len(planned)} 個を移動")) as macro:
             for obj, new_geom, old_geom in planned:
                 macro.push(
                     SetGeometryCommand(document, obj, new_geom, old_geom, text=UNDO_PREFIX + "移動")
                 )
+            for conn, old, new in carried:
+                macro.push(
+                    SetGeometryCommand(document, conn, new, old, text=UNDO_PREFIX + "経由点を移動")
+                )
+        extra: dict[str, list[int]] = {}
+        if carried:
+            extra["carried"] = sorted(conn.id for conn, _, _ in carried)
+        if left:
+            extra["waypoints_left"] = sorted(left)
         return self._ok(
             moved=[
                 {"id": o.id, "bbox": list(resolved_bounding_box(document, o))}
                 for o, _, _ in planned
-            ]
+            ],
+            **extra,
         )
 
     def delete_objects(self, ids: list[int], undo_label: str | None = None) -> dict[str, Any]:
@@ -1611,6 +1683,7 @@ class AgentAPI:
                     "connector は独立した位置の真実源を持たないため relative_to に指定できません",
                     id=relative_to,
                 )
+        before = _positions(objs)
         if action.startswith("distribute_"):
             axis = action.split("_", 1)[1]
             moved = self._edit.distribute_objects(
@@ -1635,6 +1708,7 @@ class AgentAPI:
                 if moved
                 else f"対象が {required} 個未満か、既に整列済みのため何も動きませんでした"
             ),
+            **self._waypoints_left(_position_deltas([(o, before[o.id]) for o in moved])),
         )
 
     def _resolve_style_bundle(
@@ -1925,6 +1999,7 @@ class AgentAPI:
             raise AgentError("type_mismatch", "origin は [x, y] です")
 
         objs = self._resolve_many(ids)
+        before = _positions(objs)
         moved = self._edit.layout_objects(
             objs,
             mode,
@@ -1945,6 +2020,7 @@ class AgentAPI:
                 if moved
                 else "対象が無いか（コネクタ・ロック済みは除外）、既にその配置になっています"
             ),
+            **self._waypoints_left(_position_deltas([(o, before[o.id]) for o in moved])),
         )
 
     def order_objects(self, ids: list[int], action: str, force: bool = False) -> dict[str, Any]:
@@ -2308,6 +2384,76 @@ class AgentAPI:
 # --------------------------------------------------------------------------
 
 
+#: 経由点つきのコネクタで書き換えても経由点が残る、経路の形を決めるキー。
+_ROUTE_SHAPING_KEYS = frozenset(
+    {
+        "source_id",
+        "target_id",
+        "source_anchor",
+        "target_anchor",
+        "source_point",
+        "target_point",
+        "routing",
+    }
+)
+#: `update_objects` でオブジェクトの位置を動かすキー。
+_POSITION_KEYS = frozenset({"x", "y", "p1", "p2"})
+
+
+def _positions(objs: list[BaseObject]) -> dict[int, list[tuple[float, float]]]:
+    """移動量を後で求めるための位置の控え（箱は左上、線は両端）。コネクタは空。"""
+    result: dict[int, list[tuple[float, float]]] = {}
+    for obj in objs:
+        if obj.GEOMETRY == "connector":
+            points: list[Any] = []
+        elif obj.GEOMETRY == "endpoints":
+            points = [obj.p1, obj.p2]
+        else:
+            points = [(obj.x, obj.y)]
+        result[obj.id] = [(float(p[0]), float(p[1])) for p in points]
+    return result
+
+
+def _position_deltas(
+    moved: list[tuple[BaseObject, list[tuple[float, float]]]],
+) -> dict[int, tuple[float, float]]:
+    """`(obj, 移動前の控え)` から id -> 移動量を作る（線は動いた方の端の量）。"""
+    deltas: dict[int, tuple[float, float]] = {}
+    for obj, old in moved:
+        for (ox, oy), (nx, ny) in zip(old, _positions([obj])[obj.id], strict=True):
+            if (nx, ny) != (ox, oy):
+                deltas[obj.id] = (nx - ox, ny - oy)
+                break
+    return deltas
+
+
+def _reject_placing_waypoint_connector(obj: BaseObject, index: int) -> None:
+    """経由点と接続端の両方があるコネクタは `to` / `relative` で置けない。
+
+    基準になる矩形が接続端の古いキャッシュなので、経由点が意味の無い量だけ動く。
+    """
+    if obj.type != "connector" or not obj.waypoints:
+        return
+    if obj.source_id is None and obj.target_id is None:
+        return
+    extra: dict[str, Any] = {}
+    # ロック済み・上限超え（焼き込みで起きる）は update_objects が拒むので、案を付けない。
+    if not obj.locked and len(obj.waypoints) <= MAX_WAYPOINTS:
+        extra["corrected_call"] = {
+            "tool": "update_objects",
+            "arguments": {"items": [{"id": obj.id, "waypoints": [list(p) for p in obj.waypoints]}]},
+            "note": "座標を通したい点に書き換えて送ってください（いまの値が入っています）",
+        }
+    raise AgentError(
+        "invalid_value",
+        f"コネクタ {obj.id} は図形につながっているので to / relative では動かせません。"
+        "経由点と固定端をずらすなら dx / dy、通る点を決め直すなら update_objects の waypoints です",
+        index=index,
+        id=obj.id,
+        **extra,
+    )
+
+
 def _unselectable_reason(obj: BaseObject) -> str:
     if obj.locked:
         return "locked"
@@ -2394,6 +2540,10 @@ def _new_document() -> Document:
     return _default_document()
 
 
+#: outline の 1 行に出す経由点の数。
+_OUTLINE_WAYPOINTS = 4
+
+
 def _format_outline(document: Document, entries: list[dict[str, Any]]) -> str:
     """大きなドキュメントを 1 オブジェクト 1 行で読ませるためのテキスト表。"""
     info = schema.artboard_info(document)
@@ -2412,6 +2562,11 @@ def _format_outline(document: Document, entries: list[dict[str, Any]]) -> str:
         elif "source_id" in entry:
             geom = f"{entry['source_id']} -> {entry['target_id']} ({entry['routing']})"
         obj = document.object_by_id(entry["id"])
+        if obj.GEOMETRY == "connector" and obj.waypoints:
+            points = [f"({x:g},{y:g})" for x, y in obj.waypoints[:_OUTLINE_WAYPOINTS]]
+            if len(obj.waypoints) > _OUTLINE_WAYPOINTS:
+                points.append("…")
+            geom += f" via=[{', '.join(points)}]"
         if has_label(obj):
             label = obj.label
             short = label if len(label) <= 24 else label[:23] + "…"

@@ -122,8 +122,9 @@ charta は研究図用の単ページ・ベクター作図アプリ（ローカ�
 ## 落とし穴
 - **line / arrow に x / y / width / height は無い。** 幾何の真実源は `p1` / `p2`（絶対座標）。
   移動は `move_objects` を使えばどの幾何種別でも正しく動く。
-- **connector も座標を持たない。** `source_id` / `target_id` ＋ アンカーで図形に追従する。
-  作成は `connect_objects`。box のアンカーは tl top tr left center right bl bottom br、
+- **connector の端は座標ではなく `source_id` / `target_id` ＋ アンカーで決まる。**
+  途中で通る点だけは `waypoints`（絶対座標）で指定できる。作成は `connect_objects`。
+  box のアンカーは tl top tr left center right bl bottom br、
   line のアンカーは start center end、共通で nearest。
 - **z 順は `get_scene` の配列順**（後ろほど前面）。`z` フィールドは派生キャッシュなので
   書いてはいけない。`order_objects` を使う。
@@ -491,7 +492,7 @@ def critique(
     `corrected_call` が付かない。
     手前に塗りのある図形や画像が重なっている範囲へは移さない
     （そこにあるラベルにも案が付かないことがある）。相手の線のアンカーや
-    経路を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
+    waypoints を変える・相手のラベルを動かす・`label` を短くする・図形の間隔を広げる、の
     どれかで直す。密な図では `ids` / `checks` で絞る。
 
     ラベル先（楕円・矩形・画像）に収まらない文字は、縮めると出力で 6pt を下回るとき、または
@@ -556,6 +557,8 @@ def create_objects(
     ラベルなし）。`label_position` は 0〜1、`label_offset` は `[dx, dy]`(px)・+y が下
     （線の上側は dy が負）、`label_bold` / `label_italic` は bool、`label_background` の
     null は背景なし。
+    `connections` の線が通る点は `waypoints`（`[[x, y], ...]`）で指定できる
+    （指定した線は間の図形を避けない。詳しくは `connect_objects`）。
     有効なキーは `describe_schema` で確認すること。items も connections も
     1 件でも不正なら**何も適用されない**。"""
     return _call(
@@ -608,7 +611,10 @@ def move_objects(
       `align`: start/center/end、`gap` 既定 24）。呼び出し側で bbox を取って
       算術する往復が要らなくなる。
 
-    box 型は x/y、line/arrow は p1 と p2 を一緒に、connector は固定端点を動かす。
+    box 型は x/y、line/arrow は p1 と p2 を一緒に、connector は固定端点と経由点を動かす
+    （図形につながった端は動かない）。両端の図形を同じ量だけ動かすと経由点も一緒に動き
+    （戻り値の `carried`）、取り残されたコネクタは `waypoints_left` に出る。
+    図形につながっていて経由点があるコネクタは `to` / `relative` で動かせない。
     要素は**配列順に解決する**ので、同じ呼び出しの中で先に動かした相手を後の
     要素の `relative.to` に指定できる（「A の下に B、B の下に C」が 1 往復）:
 
@@ -773,6 +779,14 @@ def connect_objects(
     "label": "yes"}`。空白だけはラベルなし。`label_position` は 0〜1、`label_offset` は
     `[dx, dy]`(px)・+y が下（線の上側は dy が負）、`label_bold` / `label_italic` は bool、
     `label_background` の null は背景なし）。
+
+    `waypoints` は線が通る点 `[[x, y], ...]`（絶対アートボード px、始点側から順、最大 32 点）。
+    自動の経路が意図と違うとき・線どうしが重なるときに使う。曲がり角にしたい座標を渡すと確実
+    （例: 上へ出て y=896 で右へ、x=755 で下へ → `[[755, 896]]`）。
+    orthogonal は点と点の間を直角に折れ、straight は直線で結ぶ。
+    経由点を指定した線は間の図形を避けない（critique も言わない）。
+    接続先の片方だけを動かしても経由点は動かない（両端の図形を同じ量だけ動かすと一緒に動く）。
+    `[]` で解除して自動の経路に戻す。
 
     これから作る図形も一緒に結ぶなら `create_objects` の `items`（`ref` 付き）+
     `connections` のほうが 1 往復で済む。"""

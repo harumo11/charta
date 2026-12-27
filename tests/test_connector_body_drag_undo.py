@@ -68,8 +68,8 @@ def test_two_consecutive_half_bound_connector_body_drags_are_two_undo_entries(
 
     idx_before = stack.index()
 
-    # 1回目のドラッグ。
-    press_pos = QPointF(60.0, 10.0)
+    # 1回目のドラッグ。線の真ん中 (60, 10) には経由点を作る中点ハンドルがあるので外して掴む。
+    press_pos = QPointF(45.0, 10.0)
     tm.handle_mouse_press(_FakeEvent(), press_pos)
     move_pos1 = QPointF(press_pos.x() + 10.0, press_pos.y())
     tm.handle_mouse_move(_FakeEvent(), move_pos1)

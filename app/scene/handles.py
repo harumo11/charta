@@ -21,9 +21,11 @@ from PySide6.QtGui import QBrush, QColor, QPen
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
 
 from app.export.line_label import has_label
+from app.graphics import waypoint_edit
 from app.graphics.constraints import constrain_to_axis_or_diagonal
 from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import Point
+from app.model.objects import MAX_WAYPOINTS
 from app.scene.anchor_snap import scene_threshold
 from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, guides_active, snap_edge
 
@@ -403,6 +405,44 @@ class _LabelGrabItem(_HandleItem):
             note(self)
         else:
             self.set_hovered(True)
+        super().mousePressEvent(event)
+
+
+class _WaypointHandleItem(_HandleItem):
+    """経由点（role "waypoint:<i>"）と、経由点を作る中点（role "midpoint:<k>"）の丸。"""
+
+    _PAINT_SIZE = 8.0
+    kind = ""
+
+    def __init__(self, owner: Any, parent_item: QGraphicsItem) -> None:
+        super().__init__(owner, "midpoint:0", parent_item, shape="circle", size=10.0)
+
+    def become(self, kind: str, index: int) -> None:
+        self.role = f"{kind}:{index}"
+        self.kind = kind
+        solid = kind == "waypoint"
+        self._brush_color = self._pen_color if solid else _HANDLE_DEFAULT_BRUSH
+        self.setOpacity(1.0 if solid else 0.7)
+        # 端点（+1）> 経由点 > アンカードット（+0）> 中点。
+        self.setZValue(HANDLE_LAYER_Z + (0.5 if solid else -0.5))
+        self.update()
+
+    def set_cursor_shape(self, shape: Qt.CursorShape) -> None:
+        if self.cursor().shape() != shape:
+            self.setCursor(shape)
+
+    def paint(self, painter: Any, option: Any, widget: Any = None) -> None:
+        painter.setPen(QPen(QColor(self._pen_color)))
+        painter.setBrush(QBrush(QColor(self._brush_color)))
+        h = self._PAINT_SIZE
+        painter.drawEllipse(QRectF(-h / 2.0, -h / 2.0, h, h))
+
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if event.modifiers() & (
+            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        ):
+            event.ignore()  # 選択操作。下の線の item へ渡す
+            return
         super().mousePressEvent(event)
 
 
@@ -1206,6 +1246,272 @@ class _LabelHandle:
         undo_stack.push(SetGeometryCommand(item._document, obj, new, old, text="move label"))
 
 
+_WAYPOINT_DRAG_START_SCREEN_PX = 3.0  # これ未満の揺れはクリック扱い。
+_MIDPOINT_MIN_RUN_SCREEN_PX = 32.0  # これより短い直線には中点を出さない。
+_MIDPOINT_LABEL_PAD_SCREEN_PX = 6.0  # 中点がラベルの箱から空ける距離。
+_RUN_INSET = 24.0  # 端につながる直線をずらすとき、端点の手前に残す長さ（シーン px）。
+
+
+class _WaypointHandles:
+    """コネクタの経由点と中点のハンドル。`ConnectorHandleSet` が持つ。
+
+    コネクタが単独で選択されている間だけ存在する（ラベルの掴みと同じ条件）。
+    orthogonal の中点は経路の直線 1 本ごとに置き、その直線を法線方向へずらす。
+    straight の中点は区間ごとに置き、その位置に経由点を 1 つ作る。
+    """
+
+    _destroyed = False
+
+    def __init__(self, parent_item: Any, owner: Any) -> None:
+        self.parent_item = parent_item
+        self.owner = owner
+        self.points: list[_WaypointHandleItem] = []
+        self.mids: list[_WaypointHandleItem] = []
+        # ドラッグ中だけ非 None（`begin_drag` が作る）。
+        self._drag: dict[str, Any] | None = None
+        self._moved = False
+
+    # -- 表示
+    def sync(self) -> None:
+        if self._destroyed:
+            return  # 破棄後に作り直すと孤児ハンドルになる（R5-1）
+        parent = self.parent_item
+        scene = parent.scene()
+        if not parent.label_group_open() or (
+            scene is not None and any(o is not parent for o in scene.selectedItems())
+        ):
+            self._remove()
+            return
+        if self._drag is not None:
+            # ドラッグ中は item を増減しない（掴んでいる item を外すと release が届かない）。
+            grabbed = self._drag["item"]
+            others = self.mids if "run" not in self._drag else [*self.mids, *self.points]
+            for handle in others:
+                handle.setVisible(handle is grabbed)
+            grabbed.place(QPointF(*self._drag["at"]))
+            return
+        waypoints, legs = parent.route_legs()
+        runs = self._runs()
+        self._fit(self.points, len(waypoints), "waypoint")
+        self._fit(self.mids, len(runs), "midpoint")
+        for handle, p in zip(self.points, waypoints, strict=True):
+            handle.set_cursor_shape(Qt.CursorShape.SizeAllCursor)
+            handle.place(QPointF(*p))
+        pad = scene_threshold(scene, _MIDPOINT_LABEL_PAD_SCREEN_PX)
+        label = parent.label_rect()
+        box = None if label is None else label.adjusted(-pad, -pad, pad, pad).getRect()
+        room = scene_threshold(scene, _MIDPOINT_MIN_RUN_SCREEN_PX)
+        # 直線を 1 本ずらすと最大で角の分だけ点が増える。
+        full = len(waypoints) + 4 > MAX_WAYPOINTS
+        for handle, (points, info) in zip(self.mids, runs, strict=True):
+            clear = waypoint_edit.longest_clear_run(points, box)
+            if full or clear is None or math.dist(*clear) < room:
+                handle.setVisible(False)
+                continue
+            shape = Qt.CursorShape.SizeAllCursor
+            if isinstance(info, tuple):
+                horizontal = info[1].horizontal
+                shape = Qt.CursorShape.SizeVerCursor if horizontal else Qt.CursorShape.SizeHorCursor
+            handle.set_cursor_shape(shape)
+            (ax, ay), (bx, by) = clear
+            handle.place(QPointF((ax + bx) / 2.0, (ay + by) / 2.0))
+
+    def _runs(self) -> list[tuple[list[Point], Any]]:
+        """中点を置く直線の (点列, ドラッグに要る情報)。"""
+        _waypoints, legs = self.parent_item.route_legs()
+        if self.parent_item.obj.routing == "straight":
+            return [(list(leg), k) for k, leg in enumerate(legs)]
+        vertices = waypoint_edit.route_vertices(legs)
+        return [
+            ([vertices[r.first][0], vertices[r.last][0]], (vertices, r))
+            for r in waypoint_edit.straight_runs(vertices)
+        ]
+
+    def _fit(self, pool: list[_WaypointHandleItem], count: int, kind: str) -> None:
+        if len(pool) != count:
+            scene = self.parent_item.scene()
+            active = getattr(scene, "active_handle_owner", None)
+            while len(pool) > count:
+                pool.pop().detach()
+            while len(pool) < count:
+                pool.append(_WaypointHandleItem(self.owner, self.parent_item))
+            if active is self.owner:
+                # `detach()` が消した端点ドラッグの登録を戻す（`_AnchorDotSet._rebuild` と同じ）。
+                scene.active_handle_owner = active
+        for i, handle in enumerate(pool):
+            if handle.role != f"{kind}:{i}" or handle.kind != kind:
+                handle.become(kind, i)
+
+    def _detach_all(self) -> None:
+        for handle in (*self.points, *self.mids):
+            handle.detach()
+        self.points, self.mids = [], []
+
+    def _remove(self) -> None:
+        """item だけを外す（セットは生きている）。"""
+        if not self.points and not self.mids:
+            return
+        scene = self.parent_item.scene()
+        active = getattr(scene, "active_handle_owner", None)
+        self._detach_all()
+        if self._drag is not None:
+            # ドラッグ中に消えた（選択の追加等）。release は届かない。
+            self.cancel()
+        elif active is self.owner:
+            scene.active_handle_owner = active
+
+    def destroy(self) -> None:
+        self._destroyed = True
+        self._detach_all()
+        self.cancel()
+
+    def cancel(self) -> None:
+        """ドラッグ中ならモデル変更なし・undo なしで捨てる。"""
+        if self._drag is None:
+            return
+        self._drag = None
+        self._moved = False
+        item = self.parent_item
+        if shiboken6.isValid(item):
+            _clear_snap_guides(item.scene())
+            self._restore()
+
+    def _restore(self) -> None:
+        item = self.parent_item
+        if item.live_waypoints() is not None:
+            item.set_live_waypoints(None)
+        elif item._handles is not None:
+            item._handles.update_positions()
+
+    # -- ドラッグ
+    def begin_drag(self, role: str, scene_pos: QPointF) -> None:
+        name, _, text = role.partition(":")
+        index = int(text)
+        pool = self.mids if name == "midpoint" else self.points
+        if index >= len(pool):
+            return
+        item = pool[index]
+        base = list(self.parent_item.route_legs()[0])
+        at = (item.scenePos().x(), item.scenePos().y())
+        drag: dict[str, Any] = {"item": item, "press": QPointF(scene_pos), "at": at}
+        if name == "waypoint":
+            drag |= {"origin": base[index], "before": base[:index], "after": base[index + 1 :]}
+        else:
+            info = self._runs()[index][1]
+            if isinstance(info, tuple):
+                drag |= {"origin": at, "vertices": info[0], "run": info[1], "shift": None}
+            else:
+                drag |= {"origin": at, "before": base[:info], "after": base[info:]}
+        self._drag = drag
+        self._moved = False
+
+    def drag_to(self, scene_pos: QPointF) -> None:
+        drag = self._drag
+        if drag is None:
+            return
+        scene = self.parent_item.scene()
+        dx = scene_pos.x() - drag["press"].x()
+        dy = scene_pos.y() - drag["press"].y()
+        if not self._moved:
+            if math.hypot(dx, dy) < scene_threshold(scene, _WAYPOINT_DRAG_START_SCREEN_PX):
+                return
+            self._moved = True
+        ox, oy = drag["origin"]
+        x, y = ox + dx, oy + dy
+        run = drag.get("run")
+        if run is not None:
+            x, y = (ox, y) if run.horizontal else (x, oy)
+        guides: list[tuple[str, float]] = []
+        if guides_active(scene):
+            xs, ys = self._snap_lines(drag)
+            grid = _grid_size_for_snap(scene)
+            limit = scene_threshold(scene, ALIGN_SNAP_SCREEN_PX)
+            if run is None or not run.horizontal:
+                x, hit = snap_edge(x, xs, grid, limit)
+                if hit:
+                    guides.append(("v", x))
+            if run is None or run.horizontal:
+                y, hit = snap_edge(y, ys, grid, limit)
+                if hit:
+                    guides.append(("h", y))
+        set_guides = getattr(scene, "set_snap_guides", None)
+        if callable(set_guides):
+            set_guides(guides)
+        drag["at"] = (x, y)
+        if run is None:
+            self.parent_item.set_live_waypoints([*drag["before"], (x, y), *drag["after"]])
+            return
+        delta = y - oy if run.horizontal else x - ox
+        if abs(delta) < 1e-6:
+            drag["shift"] = None
+            self.parent_item.set_live_waypoints(None)
+            return
+        drag["shift"] = waypoint_edit.shift_run(drag["vertices"], run, delta, _RUN_INSET)
+        self.parent_item.set_live_waypoints(drag["shift"][0])
+
+    def _snap_lines(self, drag: dict[str, Any]) -> tuple[list[float], list[float]]:
+        """そろえる x / y。動かしている点に依存しない値だけを使う。"""
+        run = drag.get("run")
+        if run is not None:
+            vertices = drag["vertices"]
+            near = [vertices[i][0] for i in (run.first - 1, run.last + 1) if 0 <= i < len(vertices)]
+            return [p[0] for p in near], [p[1] for p in near]
+        xs: list[float] = []
+        ys: list[float] = []
+        for points, index, which in ((drag["before"], -1, "source"), (drag["after"], 0, "target")):
+            if points:
+                lines = ([points[index][0]], [points[index][1]])
+            else:
+                lines = self.parent_item.end_snap_lines(which)
+            xs += lines[0]
+            ys += lines[1]
+        return xs, ys
+
+    def end_drag(self) -> None:
+        """見えていた経路を 1 undo で確定する。"""
+        drag = self._drag
+        if drag is None:
+            return
+        self._drag = None
+        self._moved = False
+        item = self.parent_item
+        _clear_snap_guides(item.scene())
+        # 一度も動かしていない、または途中のモデル同期で解除されていれば None。
+        live = item.live_waypoints()
+        if live is not None and drag.get("run") is not None:
+            live = waypoint_edit.prune(item.solve_waypoints, *drag["shift"])
+        obj = item.obj
+        old = [list(p) for p in obj.waypoints]
+        new = None if live is None else [[float(x), float(y)] for x, y in live]
+        undo_stack = getattr(item.scene(), "undo_stack", None)
+        if (
+            new is None
+            or undo_stack is None
+            or obj.locked
+            or not obj.visible
+            or len(new) > max(MAX_WAYPOINTS, len(old))
+            or (
+                len(new) == len(old)
+                and all(math.dist(p, q) <= 1e-6 for p, q in zip(new, old, strict=True))
+            )
+        ):
+            self._restore()
+            return
+        # 数が減るときは後ろから外すので、掴んでいる item を先頭へ寄せて残す
+        # （自分の release の処理中に外さない）。
+        pool = self.mids if drag["item"] in self.mids else self.points
+        pool.insert(0, pool.pop(pool.index(drag["item"])))
+        from app.commands.commands import SetGeometryCommand
+
+        # live は残したまま push する（`sync_from_model` が消すので解くのは 1 回）。
+        text = "経由点を追加" if len(new) > len(old) else "経由点を移動"
+        undo_stack.push(
+            SetGeometryCommand(
+                item._document, obj, {"waypoints": new}, {"waypoints": old}, text=text
+            )
+        )
+
+
 class EndpointHandleSet:
     """line/arrow 用: p1/p2 の2端点ハンドル + アンカードット（B-3）。
 
@@ -1407,6 +1713,7 @@ class ConnectorHandleSet:
         }
         self._dot_set = _AnchorDotSet(parent_item, self, sides=("source", "target"))
         self._label = _LabelHandle(parent_item, self)
+        self._waypoints = _WaypointHandles(parent_item, self)
         # 端点ドラッグで `drag_to` が一度でも呼ばれたか（`EndpointHandleSet._drag_moved` と
         # 同型）。クリックだけで `commit_endpoint_drop` を呼ぶと、Alt 押下中は胴体
         # ドロップの再接続が止まっているため、接着済み端点がクリック 1 つで外れる。
@@ -1431,6 +1738,7 @@ class ConnectorHandleSet:
             handle.detach()
         self._dot_set.destroy()
         self._label.destroy()
+        self._waypoints.destroy()
         if dragging:
             self._discard_drag()
 
@@ -1448,6 +1756,7 @@ class ConnectorHandleSet:
         self._endpoint_handles["target"].place(QPointF(*p2))
         self._dot_set.sync()
         self._label.sync()
+        self._waypoints.sync()
 
     def _auto_dot_offset(self) -> float:
         """自動ドットのオフセット（画面上で一定距離）。`_AnchorDotSet.auto_dot_offset`
@@ -1465,6 +1774,9 @@ class ConnectorHandleSet:
         if role == "label":
             self._label.begin_drag(scene_pos)
             return
+        if role.startswith(("waypoint:", "midpoint:")):
+            self._waypoints.begin_drag(role, scene_pos)
+            return
         if role in ("source", "target"):
             # 新しいドラッグセッションの開始。前回セッションのスナップ先を持ち
             # 越さないようリセットする（コネクタ端点スナップ契約 §4）。
@@ -1480,6 +1792,9 @@ class ConnectorHandleSet:
     ) -> None:
         if role == "label":
             self._label.drag_to(scene_pos)
+            return
+        if role.startswith(("waypoint:", "midpoint:")):
+            self._waypoints.drag_to(scene_pos)
             return
         if role in ("source", "target"):
             if not self._dragging:
@@ -1500,6 +1815,7 @@ class ConnectorHandleSet:
         if self._destroyed:
             return  # 破棄済み（後始末は `destroy()` が済ませている）
         self._label.cancel()
+        self._waypoints.cancel()
         self._discard_drag()
 
     def _discard_drag(self) -> None:
@@ -1518,6 +1834,9 @@ class ConnectorHandleSet:
     def end_drag(self, role: str) -> None:
         if role == "label":
             self._label.end_drag()
+            return
+        if role.startswith(("waypoint:", "midpoint:")):
+            self._waypoints.end_drag()
             return
         if role not in ("source", "target"):
             return

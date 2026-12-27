@@ -1544,6 +1544,12 @@ class CanvasView(QGraphicsView):
             return False
         grab = self._label_grab_at(event)
         if grab is None:
+            # 経由点を作る中点は線の真ん中にある。未選択の線の 1 回目の押下で現れて
+            # 2 回目がここに当たるので、ラベル欄への移動を引き継ぐ。
+            top = press_target_item_at(scene, self.mapToScene(event.pos()), event)
+            if str(getattr(top, "role", "")).startswith("midpoint:"):
+                grab = top
+        if grab is None:
             return False
         signal.emit(grab.owner_item.obj)
         return True

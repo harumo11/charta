@@ -27,6 +27,7 @@ from app.graphics import curves
 from app.graphics.constraints import constrain_to_axis_or_diagonal
 from app.graphics.routing import Point
 from app.graphics.strokes import FILL_TYPES, is_stroked
+from app.model.geometry import carried_waypoints
 from app.model.objects import (
     BaseObject,
     ConnectorObject,
@@ -904,6 +905,13 @@ class ToolManager(QObject):
         # 非表示になった」と区別するために開始時の表示状態を別に持つ（`starts` の
         # 値はそのまま undo の旧幾何になるので混ぜない）。
         self._select_visible_ids = {t.id for t in targets if t.visible}
+        # 接続先が両端とも一緒に動くコネクタは、経由点も運ぶ。誰を運ぶかは量に依存しない
+        # ので、仮の量（全員同じ 0 でない値）で調べる。実際の量は release で渡し直す。
+        moving = {t.id: (1.0, 1.0) for t in targets if not getattr(t, "locked", False)}
+        for conn, old_geom, _new in carried_waypoints(self.scene.document, moving)[0]:
+            starts[conn.id] = {"_follower": True, **old_geom}
+            if conn.visible:
+                self._select_visible_ids.add(conn.id)
         for target in targets:
             if getattr(target, "locked", False):
                 continue
@@ -913,6 +921,7 @@ class ToolManager(QObject):
                     "_connector": True,
                     "source_point": list(target.source_point),
                     "target_point": list(target.target_point),
+                    "waypoints": [list(p) for p in target.waypoints],
                 }
             elif geometry_kind(target.type) == "endpoints":
                 starts[target.id] = {"p1": list(target.p1), "p2": list(target.p2)}
@@ -1098,6 +1107,14 @@ class ToolManager(QObject):
                 self._clear_snap_guides()
         # `object_by_id` は線形探索なので、毎 move の対象ごとには呼ばない。
         by_id = {o.id: o for o in self.scene.document.objects}
+        # 運ぶコネクタは、接続先を動かす前に経由点だけ置く（接続先の移動のたびに解き直される）。
+        followers = [
+            self.scene.item_for(by_id[oid])
+            for oid, geom in self._select_start.items()
+            if geom.get("_follower") and oid in by_id
+        ]
+        for item in followers:
+            item.shift_live_waypoints(snap_dx, snap_dy)
         # box系(x/y)の移動はここの `setPos` だけが行う（`BaseItem.mouseMoveEvent` は
         # Qt の既定ドラッグをしない）。`setPos` は `BaseItem._maybe_snap_position` を
         # 通るので、セッションがあれば union box 吸着後の同じ delta になる。
@@ -1116,7 +1133,7 @@ class ToolManager(QObject):
             target_item.setPos(geom["x"] + snap_dx, geom["y"] + snap_dy)
         for oid, geom in self._select_start.items():
             obj = by_id.get(oid)
-            if obj is None:
+            if obj is None or geom.get("_follower"):
                 continue
             item = self.scene.item_for(obj)
             if geom.get("_connector"):
@@ -1158,6 +1175,8 @@ class ToolManager(QObject):
                 live_kwargs["p2"] = [p2[0] + line_dx, p2[1] + line_dy]
             if live_kwargs:
                 set_live_points(**live_kwargs)
+        for item in followers:
+            item.ensure_waypoints_solved()
         return False
 
     def _discard_uneditable_select_drag(self) -> None:
@@ -1176,7 +1195,7 @@ class ToolManager(QObject):
             if any(
                 (list(getattr(obj, key)) if isinstance(value, list) else getattr(obj, key)) != value
                 for key, value in start.items()
-                if key != "_connector"
+                if not key.startswith("_")
             ):
                 break
         else:
@@ -1334,13 +1353,20 @@ class ToolManager(QObject):
             self._reroute_after_unchanged_drag()
         document = self.scene.document
         undo_stack = self.scene.undo_stack
+        followers = [oid for oid, geom in old_geoms.items() if geom.get("_follower")]
         if undo_stack is None:
+            self._clear_follower_live(followers)
             return False
         commands: list[QUndoCommand] = []
+        deltas: dict[int, tuple[float, float]] = {}  # 経由点を運ぶ判定に渡す移動量
         for oid, old_geom in old_geoms.items():
             obj = document.object_by_id(oid)
             if obj is None:
                 continue
+            if old_geom.get("_follower"):
+                continue  # 経由点は下の `carried_waypoints` が実際の移動量で決める
+            if is_drag and move_dx is not None and "x" not in old_geom:
+                deltas[oid] = (move_dx, move_dy)
             if old_geom.get("_connector"):
                 # 本体ドラッグ: 固定端点(source_id/target_id が None の側)のみを
                 # 平行移動する。両端接続なら変化なし(コネクタUX契約 §3)。
@@ -1351,6 +1377,27 @@ class ToolManager(QObject):
                 # が崩れていた。
                 item = self.scene.item_for(obj)
                 if is_drag and dx is not None and math.hypot(move_dx, move_dy) >= _GEOM_NOOP_EPS:
+                    if old_geom["waypoints"]:
+                        # 経由点と固定端点を 1 コマンドで平行移動する。
+                        old_part = {
+                            key: [list(p) for p in value] if key == "waypoints" else list(value)
+                            for key, value in old_geom.items()
+                            if key == "waypoints"
+                            or (key == "source_point" and obj.source_id is None)
+                            or (key == "target_point" and obj.target_id is None)
+                        }
+                        new_part = {
+                            key: (
+                                [[x + move_dx, y + move_dy] for x, y in value]
+                                if key == "waypoints"
+                                else [value[0] + move_dx, value[1] + move_dy]
+                            )
+                            for key, value in old_part.items()
+                        }
+                        commands.append(SetGeometryCommand(document, obj, new_part, old_part))
+                        if item is not None:
+                            item.clear_live()
+                        continue
                     if obj.source_id is None:
                         old_sp = old_geom["source_point"]
                         new_sp = [old_sp[0] + move_dx, old_sp[1] + move_dy]
@@ -1464,8 +1511,13 @@ class ToolManager(QObject):
                 if math.hypot(new_x - old_geom["x"], new_y - old_geom["y"]) < _GEOM_NOOP_EPS:
                     continue
                 new_geom = {"x": new_x, "y": new_y}
+                deltas[oid] = (new_x - old_geom["x"], new_y - old_geom["y"])
             commands.append(SetGeometryCommand(document, obj, new_geom, old_geom))
+        if deltas:
+            for conn, old_geom, new_geom in carried_waypoints(document, deltas)[0]:
+                commands.append(SetGeometryCommand(document, conn, new_geom, old_geom))
         if not commands:
+            self._clear_follower_live(followers)
             return False
         if len(commands) == 1:
             undo_stack.push(commands[0])
@@ -1474,7 +1526,16 @@ class ToolManager(QObject):
             for command in commands:
                 undo_stack.push(command)
             undo_stack.endMacro()
+        # push で同期されなかった（運ばないことになった）コネクタのライブ値を消す。
+        self._clear_follower_live(followers)
         return False
+
+    def _clear_follower_live(self, ids: list[int]) -> None:
+        for oid in ids:
+            obj = self.scene.document.object_by_id(oid)
+            item = self.scene.item_for(obj) if obj is not None else None
+            if item is not None and item.live_waypoints() is not None:
+                item.clear_live()
 
     # ------------------------------------------------------------------
     # rect/ellipse/line: press で開始点記録、move でプレビュー、release で
