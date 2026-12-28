@@ -1863,19 +1863,24 @@ class PropertyPanel(QWidget):
 
         全員が同じ量だけ動けば運べるコネクタは、運ばない回も new == old で入れる
         （メンバー集合が変わると、スピンの連打が 1 エントリに統合されない）。
-        `nominal` は相対ステップの量で、表示桁への丸めの差しか無い対象はこの量とみなす
-        （端数のある座標でも、経由点が置き去りにならない）。
+        経由点は各対象が実際に動いた量で運ぶ。`nominal` は相対ステップの量で、実際の量が
+        そろわないのが表示桁への丸めの差だけのコネクタは、この量で運ぶ（端数のある座標
+        でも、経由点が置き去りにならない）。
         """
         axis = 0 if key == "x" else 1
-        deltas: dict[int, tuple[float, float]] = {}
-        for o, new, old in entries:
-            delta = float(new[key]) - float(old[key])
-            if nominal is not None and abs(delta - nominal) <= 10.0**-_NUMBER_DECIMALS:
-                delta = nominal
-            deltas[o.id] = (delta, 0.0) if axis == 0 else (0.0, delta)
+        actual = {o.id: float(new[key]) - float(old[key]) for o, new, old in entries}
+        snapped = actual
+        if nominal is not None:
+            slack = 10.0**-_NUMBER_DECIMALS
+            snapped = {i: nominal if abs(d - nominal) <= slack else d for i, d in actual.items()}
         document = self.scene.document
-        candidates, _left = carried_waypoints(document, dict.fromkeys(deltas, (1.0, 1.0)))
-        moved = {conn.id: new for conn, _old, new in carried_waypoints(document, deltas)[0]}
+        candidates, _left = carried_waypoints(document, dict.fromkeys(actual, (1.0, 1.0)))
+        moved: dict[int, dict[str, Any]] = {}
+        for amounts in (snapped, actual):  # 実際の量で運べるコネクタは、そちらで上書きする
+            deltas = {i: (d, 0.0) if axis == 0 else (0.0, d) for i, d in amounts.items()}
+            moved.update(
+                (conn.id, new) for conn, _old, new in carried_waypoints(document, deltas)[0]
+            )
         return [(conn, moved.get(conn.id, old), old) for conn, old, _new in candidates]
 
     def _targets_alive(self, objs: list[BaseObject]) -> bool:

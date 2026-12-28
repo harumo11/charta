@@ -290,8 +290,17 @@ def test_random_properties(routing: str) -> None:
         assert len(route) >= 2, context
         source, target = rt.connector_ends(conn, *sets)
         assert (route[0], route[-1]) == (source.point, target.point), context
-        for waypoint in waypoints:
-            assert _distance_to_route(waypoint, route) < 1e-3, context
+        # 向きの無い端から 1px 未満の経由点は端と同じ点として飛ばすので、そこだけ 1px 許す。
+        slack = [1e-3] * len(waypoints)
+        if routing == "orthogonal":
+            for i, waypoint in enumerate(waypoints):
+                if any(
+                    e.direction is None and math.dist(waypoint, e.point) < 1.0
+                    for e in (source, target)
+                ):
+                    slack[i] = 1.0
+        for waypoint, limit in zip(waypoints, slack, strict=True):
+            assert _distance_to_route(waypoint, route) < limit, context
         if routing == "orthogonal":
             for p, q in zip(route, route[1:], strict=False):
                 assert abs(p[0] - q[0]) < 1e-6 or abs(p[1] - q[1]) < 1e-6, context
@@ -301,10 +310,11 @@ def test_random_properties(routing: str) -> None:
         assert len(path.legs) == len(waypoints) + 1, context
         for i, leg in enumerate(path.legs):
             assert len(leg) >= 2, context
-            assert math.dist(leg[0], points[i]) < 1e-3, context
-            assert math.dist(leg[-1], points[i + 1]) < 1e-3, context
+            assert math.dist(leg[0], points[i]) < ([1e-3, *slack][i]), context
+            assert math.dist(leg[-1], points[i + 1]) < ([*slack, 1e-3][i]), context
         if routing == "orthogonal":
-            joined = simplify_polyline([p for leg in path.legs for p in leg])
+            # 飛ばした経由点の区間 [w, w] は経路に入らない。
+            joined = simplify_polyline([p for leg in path.legs if len(set(leg)) > 1 for p in leg])
             assert joined == route or len(joined) < 2, context
             # 180° の折り返しは、手前か先の直線が 1px 未満のときだけ残る。
             for p, q, r in zip(route, route[1:], route[2:], strict=False):

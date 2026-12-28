@@ -41,6 +41,7 @@ from app.graphics.strokes import is_stroked
 from app.math.mathtext_render import MathRenderError, get_math_svg
 from app.model.document import Document
 from app.model.objects import BaseObject
+from app.model.properties import FONT_SIZE_LIMIT
 
 _SVG_NS = "http://www.w3.org/2000/svg"
 _XLINK_NS = "http://www.w3.org/1999/xlink"
@@ -416,7 +417,8 @@ def _build_text_font(obj: BaseObject) -> QFont:
     デバイス非依存の解決結果を焼き込む（理由は `text_item.font_for` の docstring）。
     """
     font = QFont(obj.font_family)
-    font.setPointSizeF(max(float(obj.font_size), 1.0))
+    # 上限は画面（`text_item.font_for`）と同じ。巨大な値は Qt の文字レイアウトが落ちる。
+    font.setPointSizeF(max(min(float(obj.font_size), FONT_SIZE_LIMIT), 1.0))
     font.setBold(bool(obj.bold))
     font.setItalic(bool(obj.italic))
     font.setPixelSize(QFontInfo(font).pixelSize())

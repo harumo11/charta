@@ -413,9 +413,10 @@ def suggest_fix(
 ) -> dict[str, Any] | None:
     """所見 1 件に対する `{tool, arguments, note}`。作れなければ None。
 
-    `move_objects` の案は、送っても直らないものを返さない: ロック済みを動かす案
-    （force が無いと拒否される）と、接続端がある線・コネクタのはみ出しの移動案
-    （接続端は動かないので、同じ所見が残る）。同期・非同期の両方がここを通る。
+    送っても直らない案は返さない: ロック済みを書き換える案（force が無いと、
+    `move_objects` / `update_objects` は拒否し、`order_objects` は黙って除く）と、
+    接続端がある線・コネクタのはみ出しの移動案（接続端は動かないので、同じ所見が
+    残る）。同期・非同期の両方がここを通る。
 
     ここで返すものは**そのまま送れる呼び出し**であること。`tests/test_agent_methods.py`
     の `test_corrected_calls_bind_to_the_real_signature` が実シグネチャに束縛できる
@@ -425,12 +426,15 @@ def suggest_fix(
     if obj is None:
         return None
     corrected = _raw_fix(finding, obj, snapshot, planner)
-    if corrected is None or corrected["tool"] != "move_objects":
-        return corrected
-    if finding.get("code") in ("clipped", "offscreen") and obj.bound:
+    if corrected is None:
         return None
-    for item in corrected["arguments"]["items"]:
-        target = _object(snapshot, item["id"])
+    moves = corrected["tool"] == "move_objects"
+    if moves and finding.get("code") in ("clipped", "offscreen") and obj.bound:
+        return None
+    arguments = corrected["arguments"]
+    written = [item["id"] for item in arguments.get("items", ())] + list(arguments.get("ids", ()))
+    for oid in written:
+        target = _object(snapshot, oid)
         if target is not None and target.locked:
             return None
     return corrected
@@ -846,10 +850,10 @@ def _suggest_label_fix(
             front = _object(planner.snapshot, finding["other_id"])
             fix = None if front is None else planner.move(front, max_tier=0)
             if fix is not None:
-                fix["note"] += (
-                    f"（{obj.id} のラベルには置き場が無いので、手前の {front.id} のラベルを"
-                    "動かします）"
-                )
+                why = "はロックされている" if obj.locked else "には置き場が無い"
+                fix[
+                    "note"
+                ] += f"（{obj.id} のラベル{why}ので、手前の {front.id} のラベルを動かします）"
         return fix
     if code in ("offscreen", "clipped", "occluded", "overlap"):
         # 図形への重なりは、図形を欠かない位置が無ければ直らないので案を出さない。
@@ -1015,7 +1019,7 @@ class _LabelPlanner:
 
         大きくする全ラベルを登録してから `enlarge` で 1 個ずつ決めること。
         """
-        if obj.label_box is None or obj.id in self._sizes or scale <= 1.0:
+        if obj.label_box is None or obj.id in self._sizes or scale <= 1.0 or obj.locked:
             return
         from app.export.line_label import LABEL_PAD_X, LABEL_PAD_Y
 
@@ -1034,6 +1038,8 @@ class _LabelPlanner:
         その場で何にも掛からないか、大きくした寸法で段 0（`place` を参照）の移し先が
         あるときだけ大きくする。大きくしないラベルは、以後いまの寸法で扱う。
         """
+        if obj.locked:
+            return False
         if obj.id not in self._decided:
             self.reserve(obj, scale)
             self._decided[obj.id] = obj.id not in self._sizes or self._decide(obj)
@@ -1129,6 +1135,8 @@ class _LabelPlanner:
         def usable(placement: tuple[int, float, tuple[float, float]] | None) -> bool:
             return placement is not None and placement[0] <= max_tier
 
+        if obj.locked:
+            return None
         placement = self.place(obj)
         if placement is None or not usable(placement):
             return None

@@ -357,6 +357,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "delete_objects": MethodSpec(
         summary="オブジェクトを削除する（接続していたコネクタの端点は自動で固定化される）。",
+        notes=("ロック済みも削除する（force は無い）。消す前に locked を確かめる",),
     ),
     "duplicate_objects": MethodSpec(
         summary="オブジェクトを少しずらして複製する。",
@@ -368,6 +369,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "relative_to に id を渡すと、その辺・中心を基準に ids を揃える"
             "（基準自身は動かない）。distribute_* との併用はエラー",
             "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
+            "ロック済みは force=true が無ければ除いて続行する（除いた id は返らない）",
         ),
     ),
     "apply_style": MethodSpec(
@@ -401,6 +403,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "order_objects": MethodSpec(
         summary="z 順の変更（front/back/forward/backward）とグループ化/解除。",
+        notes=(
+            "z 順と group は、force=true が無ければロック済みを除いて続行する"
+            "（除いた id は返らない）",
+            "ungroup はロックを見ずに解除する",
+        ),
     ),
     "set_artboard": MethodSpec(
         summary="アートボード（キャンバス）の設定を変える。指定した項目だけ更新される。",

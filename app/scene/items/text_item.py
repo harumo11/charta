@@ -36,6 +36,7 @@ from app.export.text_outline import (
     wrapped_lines,
 )
 from app.model.objects import BaseObject
+from app.model.properties import FONT_SIZE_LIMIT
 from app.scene.items.box_item import BoxItem
 from app.scene.items.registry import register_item
 
@@ -82,7 +83,8 @@ def font_for(obj: BaseObject) -> QFont:
     参照したりするより仮定が少なく壊れにくい。
     """
     font = QFont(obj.font_family)
-    font.setPointSizeF(max(float(obj.font_size), 1.0))
+    # 手書き・古い project.json の巨大値は、ここで頭打ちにする（5 万で segfault する）。
+    font.setPointSizeF(max(min(float(obj.font_size), FONT_SIZE_LIMIT), 1.0))
     font.setBold(bool(obj.bold))
     font.setItalic(bool(obj.italic))
     font.setUnderline(bool(obj.underline))

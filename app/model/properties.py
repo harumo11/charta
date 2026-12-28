@@ -8,6 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+#: 文字サイズ（font_size / label_font_size）の上限。Qt は描く px が約 65000 を超えると
+#: segfault する（pt では約 49000）。アートボードの最大 20000px の図でも足りる値。
+FONT_SIZE_LIMIT = 5000.0
+
 
 @dataclass(frozen=True)
 class PropSpec:
@@ -194,6 +198,7 @@ _LABEL_PROPS: list[PropSpec] = [
         label="サイズ",
         kind="number",
         minimum=0.01,
+        maximum=FONT_SIZE_LIMIT,
         widget="stepper",
         requires="label",
         group=GROUP_LABEL,
@@ -361,6 +366,7 @@ _TEXT_PROPS = _compose(
             label="サイズ",
             kind="number",
             minimum=0.01,
+            maximum=FONT_SIZE_LIMIT,
             group=GROUP_CONTENT,
             widget="stepper",
         ),
@@ -419,6 +425,7 @@ _MATH_PROPS = _compose(
             label="サイズ",
             kind="number",
             minimum=0.01,
+            maximum=FONT_SIZE_LIMIT,
             group=GROUP_CONTENT,
             widget="stepper",
         ),

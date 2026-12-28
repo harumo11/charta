@@ -157,6 +157,8 @@ def layout_positions(
     if mode == "grid":
         if columns is None or columns < 1:
             raise ValueError("layout_positions(mode='grid') requires columns >= 1")
+        # 対象より多い列は空なので、配置は変わらない（巨大値で列をループしない）。
+        columns = max(1, min(columns, len(ordered_ids)))
     else:
         columns = len(ordered_ids) if mode == "row" else 1
 

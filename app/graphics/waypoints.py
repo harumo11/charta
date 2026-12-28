@@ -49,10 +49,11 @@ def solve_waypoint_legs(
 
     `starts` / `stops` は端の候補で先頭が既定（2 個以上は nearest の辺を選ぶとき）。
     直前の点と同じ経由点と、終点と同じ末尾の経由点は飛ばし、その区間は `[w, w]`。
-    例外を投げない。
+    向きの無い端（center・固定点など）では、端から `HAIR_LENGTH` 未満の経由点も
+    同じ点とみなして飛ばす。例外を投げない。
     """
     source, target = starts[0], stops[0]
-    used = _used(waypoints, source.point, target.point)
+    used, final = _used(waypoints, source, target)
     if used:
         source, target, solved = _solve(starts, [waypoints[i] for i in used], stops, stub, heads)
     else:
@@ -72,29 +73,30 @@ def solve_waypoint_legs(
     legs.append([target.point, target.point])
     for index, leg in zip(used, solved, strict=False):
         legs[index] = leg
-    # 終点への区間は、最後に使った点と重ならない次の点の所に置く。
-    last_index = used[-1] if used else -1
-    last = waypoints[last_index] if used else source.point
-    final = last_index + 1
-    while final < len(waypoints) and math.dist(waypoints[final], last) < EPS:
-        final += 1
     legs[final] = solved[-1]
     for index in range(final + 1, len(legs)):
         legs[index] = [target.point, target.point]
     return (source, target, legs)
 
 
-def _used(waypoints: Sequence[Point], p1: Point, p2: Point) -> list[int]:
-    """経路が通る経由点の番号。"""
+def _used(
+    waypoints: Sequence[Point], source: ConnectorEnd, target: ConnectorEnd
+) -> tuple[list[int], int]:
+    """(経路が通る経由点の番号, 終点への区間を置く番号)。"""
+    # 向きの無い端のすぐそばの点を通ると、1px 未満の区間が矢じりの向きを決めてしまう。
+    near_source = HAIR_LENGTH if source.direction is None else EPS
+    near_target = HAIR_LENGTH if target.direction is None else EPS
     used: list[int] = []
-    last = p1
+    last, near = source.point, near_source
     for index, point in enumerate(waypoints):
-        if math.dist(point, last) >= EPS:
+        if math.dist(point, last) >= near:
             used.append(index)
-            last = point
-    while used and math.dist(waypoints[used[-1]], p2) < EPS:
-        used.pop()
-    return used
+            last, near = point, EPS
+    final = len(waypoints)
+    while used and math.dist(waypoints[used[-1]], target.point) < near_target:
+        final = used.pop()
+    # 終点への区間は、最後に使った点と重ならない次の点の所に置く（無ければ末尾の区間）。
+    return (used, final)
 
 
 def _solve(

@@ -32,11 +32,13 @@ from PySide6.QtGui import QFont, QUndoCommand
 from app.agent import diagnose, exec_env, paths, render, schema
 from app.agent import methods as agent_methods
 from app.agent.validate import (
+    COORDINATE_LIMIT,
     AgentError,
     FieldError,
     batch_error,
     check_coordinate,
     check_locked,
+    check_number,
     check_type_name,
     renamed_argument,
 )
@@ -79,11 +81,20 @@ from app.model.objects import (
     new_object,
 )
 from app.model.serialize import PROJECT_JSON_NAME, load_document, resolve_asset_path
+from app.prefs import (
+    ARTBOARD_DPI_MAX,
+    ARTBOARD_DPI_MIN,
+    ARTBOARD_PX_MAX,
+    ARTBOARD_PX_MIN,
+)
 from app.scene import arrange
 from app.scene.items.box_follow import box_follow_geometry
 
 if TYPE_CHECKING:
     from app.ui.main_window import MainWindow
+
+#: set_artboard の width_mm の上限。px の最大値を dpi の最小値で割った約 7056mm を含む。
+_ARTBOARD_MM_LIMIT = 10000.0
 
 #: 1 回のバッチで扱える上限（レイテンシではなく暴走の歯止め）。
 CREATE_BATCH_MAX = 200
@@ -341,6 +352,7 @@ class AgentAPI:
                 "create_batch_max": CREATE_BATCH_MAX,
                 "update_batch_max": UPDATE_BATCH_MAX,
                 "connector_waypoints_max": MAX_WAYPOINTS,
+                "coordinate_abs_max": COORDINATE_LIMIT,
                 "render_max_edge": render.MAX_MAX_EDGE,
                 "svg_max_bytes": SVG_MAX_BYTES,
             },
@@ -977,12 +989,17 @@ class AgentAPI:
                 "file_not_found", f"画像を読み込めません: {resolved}（{exc}）"
             ) from exc
 
-        importer = self._window._image_import
-        importer._ensure_base_dir_for_import()
-
         for key, value in (("x", x), ("y", y), ("width", width)):
             if value is not None:
                 _coordinate(key, value)
+        if width is not None and not width > 0:
+            raise AgentError(
+                "out_of_range",
+                f"width は正の値である必要があります（{width} が指定されました）",
+                key="width",
+            )
+        importer = self._window._image_import
+        importer._ensure_base_dir_for_import()
         center = None
         if x is not None and y is not None:
             center = (float(x), float(y))
@@ -2009,7 +2026,13 @@ class AgentAPI:
                 allowed=list(arrange.LAYOUT_ALIGNS),
                 suggestion=_suggest(align, arrange.LAYOUT_ALIGNS),
             )
-        if mode == "grid" and (columns is None or int(columns) < 1):
+        if columns is not None:
+            column_error = check_number("columns", columns)
+            if column_error is None and columns != int(columns):
+                column_error = FieldError("type_mismatch", "columns は整数です", key="columns")
+            if column_error is not None:
+                raise AgentError(column_error.code, column_error.message, key="columns")
+        if mode == "grid" and (columns is None or columns < 1):
             raise AgentError(
                 "invalid_value",
                 "mode='grid' には 1 以上の columns が必要です",
@@ -2086,6 +2109,21 @@ class AgentAPI:
         background: str | None = None,
     ) -> dict[str, Any]:
         current = self._document.artboard
+        # 適用の前に、渡された引数を全部検証する（合成後の値は見ない。範囲外の値を持つ
+        # 古い図でも、他の項目は変えられる）。
+        for key, value, low, high in (
+            ("width_px", width_px, ARTBOARD_PX_MIN, ARTBOARD_PX_MAX),
+            ("height_px", height_px, ARTBOARD_PX_MIN, ARTBOARD_PX_MAX),
+            ("width_mm", width_mm, 0.0, _ARTBOARD_MM_LIMIT),
+            ("target_dpi", target_dpi, ARTBOARD_DPI_MIN, ARTBOARD_DPI_MAX),
+        ):
+            if value is None:
+                continue
+            number_error = check_number(key, value, low, high, exclusive_minimum=key == "width_mm")
+            if number_error is not None:
+                raise AgentError(
+                    number_error.code, number_error.message, key=key, **number_error.extra
+                )
         if background is not None:
             from app.agent.validate import coerce
 
@@ -2103,8 +2141,6 @@ class AgentAPI:
             ),
             background=background if background is not None else current.background,
         )
-        if new.width_px <= 0 or new.height_px <= 0:
-            raise AgentError("out_of_range", "アートボードの幅・高さは正の値である必要があります")
         self._undo.push(
             SetArtboardCommand(self._document, new, current, text=UNDO_PREFIX + "アートボード設定")
         )
@@ -2461,6 +2497,7 @@ def _coordinate(key: str, value: Any, index: int | None = None) -> float:
     error = check_coordinate(key, value)
     if error is not None:
         extra = dict(error.extra)
+        extra["key"] = error.key
         if index is not None:
             extra["index"] = index
         raise AgentError(error.code, error.message, **extra)

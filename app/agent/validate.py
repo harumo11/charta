@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import numbers
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -115,7 +116,8 @@ def _suggest(value: str, candidates: list[str]) -> str | None:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+    """実数か（NumPy の整数・浮動小数も含む）。通した値は呼び出し側が float() にして使う。"""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool)
 
 
 def _finite(value: float) -> bool:
@@ -169,6 +171,34 @@ def check_coordinate(key: str, value: Any) -> FieldError | None:
         return _err("type_mismatch", key, f"{key} は有限の数値（{span}）です", **limits)
     if abs(value) > COORDINATE_LIMIT:
         return _err("out_of_range", key, f"{key} は {span} の範囲で指定してください", **limits)
+    return None
+
+
+def check_number(
+    key: str,
+    value: Any,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    *,
+    exclusive_minimum: bool = False,
+) -> FieldError | None:
+    """引数 1 個が有限の数で、指定があれば `minimum`〜`maximum` の範囲内かを確かめる。"""
+    if not _is_number(value) or not _finite(value):
+        return _err("type_mismatch", key, f"{key} は有限の数値である必要があります")
+    below = minimum is not None and (value < minimum or (exclusive_minimum and value == minimum))
+    if below or (maximum is not None and value > maximum):
+        limits = []
+        if minimum is not None:
+            limits.append(f"{minimum:g} {'より大きく' if exclusive_minimum else '以上'}")
+        if maximum is not None:
+            limits.append(f"{maximum:g} 以下")
+        return _err(
+            "out_of_range",
+            key,
+            f"{key} は {' '.join(limits)}で指定してください（{value} が指定されました）",
+            minimum=minimum,
+            maximum=maximum,
+        )
     return None
 
 
@@ -408,24 +438,33 @@ def _waypoints_error(
 ) -> FieldError:
     """経由点の誤り（値の形・別名のキー）に、直した値を添える。"""
     fixed = _repair_points(value)
+    is_route = error.key == "route"
+    if is_route:  # get_scene などが返す route は両端を含む。
+        error.message += "。route の最初と最後は線の両端なので除いて渡します"
     renamed = error.key != "waypoints"
     if renamed:
         error.extra["suggestion"] = "waypoints"
         if value is None:  # null の意図は分からない（案を送ると既存の経由点が消える）
             return error
-    if error.key == "route" and fixed is not None:
-        # get_scene などが返す route は両端を含む。残りが無ければ案にしない。
+    if is_route and fixed is not None:
+        # 両端を除いて残りが無ければ案にしない。
         fixed = fixed[1:-1] or None
     if fixed is None or len(fixed) > limit:
         return error
     if not renamed:
         error.extra["suggestion"] = fixed
+    if is_route and fixed:  # 作成中の線には corrected_call が無いので、値をここで返す。
+        error.extra["waypoints"] = fixed
     if obj_id is not None:
         error.extra["corrected_call"] = {
             "tool": "update_objects",
             "arguments": {"items": [{"id": obj_id, "waypoints": fixed}]},
             "note": (
-                "waypoints に [[x, y], ...] の形で渡します"
+                (
+                    "route の両端の点を除いて waypoints に渡します"
+                    if is_route
+                    else "waypoints に [[x, y], ...] の形で渡します"
+                )
                 if fixed
                 else "[] は解除（自動の経路に戻る）"
             ),

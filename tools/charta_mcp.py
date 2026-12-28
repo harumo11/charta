@@ -633,14 +633,16 @@ def move_objects(
         items=items,
         undo_label=undo_label,
         expect_revision=expect_revision,
-        force=force,
+        # 指定が無ければ送らない（`force` を知らない起動中の古い charta でも動くように）。
+        force=force or None,
     )
 
 
 @mcp.tool()
 def delete_objects(ids: list[int], undo_label: str | None = None) -> dict[str, Any]:
     """オブジェクトを削除する（1 undo エントリ）。
-    削除対象に繋がっていたコネクタは孤立せず、その端点が最後の座標で固定化される。"""
+    削除対象に繋がっていたコネクタは孤立せず、その端点が最後の座標で固定化される。
+    **ロック済みも削除する**（`force` は無い）。消す前に `locked` を確かめること。"""
     return _call("delete_objects", ids=ids, undo_label=undo_label)
 
 
@@ -667,6 +669,7 @@ def arrange_objects(
     成立する。例: ラベル 7 を矩形 6 の中心に置く →
     `arrange_objects(ids=[7], action="center_v", relative_to=6)` と `center_h` の 2 回。
     分布 (distribute_*) との併用はエラー。
+    ロック済みは `force=true` が無ければ除いて残りを揃える（除いた id は返らない）。
     経由点が取り残されたコネクタは戻り値の `waypoints_left` に出る。"""
     return _call("arrange_objects", ids=ids, action=action, force=force, relative_to=relative_to)
 
@@ -716,7 +719,9 @@ def order_objects(ids: list[int], action: str, force: bool = False) -> dict[str,
     """重なり順の変更とグループ化。
 
     `action`: front | back | forward | backward | group | ungroup。
-    z 順は `get_scene` の配列順が真実源で、`z` フィールドを直接書いてはいけない。"""
+    z 順は `get_scene` の配列順が真実源で、`z` フィールドを直接書いてはいけない。
+    ロック済みは、z 順と group では `force=true` が無ければ除いて続行する（除いた id は
+    返らない）。ungroup はロックを見ずに解除する。"""
     return _call("order_objects", ids=ids, action=action, force=force)
 
 
@@ -801,6 +806,7 @@ def connect_objects(
     接続先の片方だけを動かしても経由点は動かない
     （move_objects などで両端の図形を同じ量だけ動かすと一緒に動く。
     ロック済みのコネクタは動かない）。
+    `get_scene` などが返す `route` を書き戻すときは、両端の点を除く。
     `[]` で解除して自動の経路に戻す。
 
     これから作る図形も一緒に結ぶなら `create_objects` の `items`（`ref` 付き）+

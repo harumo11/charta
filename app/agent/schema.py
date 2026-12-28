@@ -130,6 +130,7 @@ _WAYPOINTS_NOTE = (
     "接続先の片方だけを動かしても経由点は動かない"
     "（move_objects などで両端の図形を同じ量だけ動かすと一緒に動く。"
     "ロック済みのコネクタは動かない）。"
+    "get_scene などが返す route を書き戻すときは、両端の点を除く。"
     "[] で解除して自動の経路に戻す"
 )
 
@@ -377,7 +378,11 @@ TRAPS: list[str] = [
     "かつ線も無い（stroke が null または stroke_width<=0）状態にすると完全に不可視になる"
     "（エラーにはならないが critique の invisible が検出する）。"
     "width > 0 かつ height > 0 でないと不可視になるのも同様（エラーにはならない）",
-    "locked=true は人間がロックしたもの。force=true を付けない限り書き込みは拒否される",
+    "locked=true は人間がロックしたもの。force=true が無いときの扱いはメソッドで違う: "
+    "update_objects・apply_style・move_objects は拒否して何も適用しない。"
+    "arrange_objects・layout_objects・order_objects（z 順と group）はロック済みを除いて"
+    "続行する（ok が返り、除いた id は返らない）。delete_objects と order_objects の "
+    "ungroup はロックを見ずに実行する（delete_objects に force は無い）",
     "キーは型ごとに違う。例えば arrow_size は line / arrow / connector にあるが "
     "rect には無い。この型に無いキーを送ると key_not_on_type で「持っている型」が返る",
     "矩形の中にラベルを置くときは、text を矩形と同じ box（x/y/width/height）に置いて "
