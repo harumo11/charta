@@ -515,14 +515,14 @@ def test_remeasured_label_with_center_and_one_undo(api, window):
     assert window.undo_stack.index() == index + 1
 
 
-def test_hand_sized_and_multi_line_boxes_keep_their_width(api):
+def test_hand_sized_boxes_keep_their_width_and_auto_multi_line_is_remeasured(api):
     wide = _text(api, width=200)
     api.update_objects([{"id": wide, "text": "Attention"}])
     assert _obj(api, wide).width == 200
     multi = _text(api, text="ab\ncd")
     width = _obj(api, multi).width
     api.update_objects([{"id": multi, "text": "Attention"}])
-    assert _obj(api, multi).width == width
+    assert _obj(api, multi).width > width
 
 
 # ---------------------------------------------------------------- BLIND-2

@@ -1042,8 +1042,9 @@ def test_connector_type_in_items_points_at_the_connections_list(api: AgentAPI) -
         api.create_objects([{"type": "connector"}])
     error = excinfo.value.to_dict()["errors"][0]
     corrected = error["corrected_call"]
+    # 端の id が無いので、送れる引数は作らない（雛形の A / B を送ると空の図形ができる）。
     assert corrected["tool"] == "create_objects"
-    assert "connections" in corrected["arguments"]
+    assert "connections" in corrected["note"] and "arguments" not in corrected
 
 
 def test_batch_validation_aborts_without_applying_anything(api: AgentAPI, window: Any) -> None:

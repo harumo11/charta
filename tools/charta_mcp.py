@@ -98,7 +98,8 @@ charta は研究図用の単ページ・ベクター作図アプリ（ローカ�
 - `result_unknown` が返ったら、その変更は**適用済みかもしれない**。送り直す前に
   `get_scene` で状態を確かめる。
 - 応答の `revision` が呼び出しの間で飛んでいたら人間が編集したので、`get_scene` で読み直す。
-  前提が崩れると困る変更には `expect_revision` を渡す。
+  前提が崩れると困る変更には `expect_revision` を渡す（create_objects / update_objects /
+  move_objects / connect_objects / delete_objects / order_objects）。
 
 ## 画像と座標
 - `render_canvas` は PNG の**ファイルパス**を返す。組込みのファイル読み取りツールで開く
@@ -318,15 +319,54 @@ def _call(_rpc_method: str, /, **params: Any) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
-#: ツールの引数名の取り違え（本体のメソッドの引数名など）-> ブリッジの引数名。
-_ARGUMENT_ALIASES = {"async_": "run_async", "async": "run_async"}
+#: ツールの引数名の取り違え（本体のメソッドの引数名・廃止された名前など）-> ブリッジの引数名。
+#: 行き先の引数を持つツールでだけ効く。
+_ARGUMENT_ALIASES = {
+    "async_": "run_async",
+    "async": "run_async",
+    "objects": "items",
+    "updates": "items",
+    "moves": "items",
+    "connections": "items",
+    "format": "kind",
+    "fmt": "kind",
+    "id": "object_id",
+}
+
+#: ツールの引数ではなく items の要素に書くキー（ツールごと）。
+_ITEM_KEYS = {
+    "create_objects": {"group", "ref", "type", "center", "at", "points_px", "anchor"},
+    "update_objects": {"center", "at", "points_px", "anchor"},
+    "move_objects": {"anchor"},
+}
+
+#: MCP ツールを無くしたメソッド（`methods.API_ONLY_METHODS` と同じ。一致はテストで固定）。
+_MOVED_TOOLS = frozenset(
+    {"apply_style", "arrange_objects", "duplicate_objects", "get_svg", "layout_objects"}
+)
 
 
-def _compact(structured: dict[str, Any]) -> CallToolResult:
+def _compact(structured: dict[str, Any], *, error: bool = False) -> CallToolResult:
     text = json.dumps(structured, ensure_ascii=False, separators=(",", ":"))
     return CallToolResult(
-        content=[TextContent(type="text", text=text)], structuredContent=structured
+        content=[TextContent(type="text", text=text)],
+        structuredContent=structured,
+        isError=error,
     )
+
+
+def _tool_moved(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    # JSON ではなく repr にする（true / null を Python の True / None にする）。
+    return {
+        "ok": False,
+        "code": "tool_moved",
+        "message": f"MCP ツール {name} はありません。charta_exec の中で api.{name}(...) "
+        "として呼びます。何も実行していません",
+        "corrected_call": {
+            "tool": "charta_exec",
+            "arguments": {"source": f"print(api.{name}(**{arguments!r}))"},
+        },
+    }
 
 
 class _CompactMCP(FastMCP):
@@ -345,15 +385,21 @@ class _CompactMCP(FastMCP):
         if not unknown:
             return None
         hints = {}
+        item_keys = [k for k in unknown if k in _ITEM_KEYS.get(name, ())]
         for key in unknown:
+            if key in item_keys:
+                continue
             alias = _ARGUMENT_ALIASES.get(key)
             near = [alias] if alias in allowed else difflib.get_close_matches(key, allowed, n=1)
             if near:
                 hints[key] = near[0]
+        message = f"{name} に {unknown} という引数はありません。何も実行していません"
+        if item_keys:
+            message += f"。{item_keys} は items の各要素の中に書きます"
         error: dict[str, Any] = {
             "ok": False,
             "code": "unknown_argument",
-            "message": f"{name} に {unknown} という引数はありません。何も実行していません",
+            "message": message,
             "unknown": unknown,
             "allowed": allowed,
         }
@@ -362,9 +408,11 @@ class _CompactMCP(FastMCP):
         return error
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name in _MOVED_TOOLS:
+            return _compact(_tool_moved(name, arguments or {}), error=True)
         error = self._unknown_arguments(name, arguments)
         if error is not None:
-            return _compact(error)
+            return _compact(error, error=True)
         result = await super().call_tool(name, arguments)
         if not (isinstance(result, tuple) and isinstance(result[1], dict)):
             return result
@@ -396,7 +444,8 @@ def describe_schema(
     **メソッドの引数形が分からなくなったら**
     `describe_schema(method="create_objects")` のように呼ぶこと
     （`charta_exec` を含む全 RPC メソッドがここで引ける）。両方省略すると
-    全型 + 全メソッド + 落とし穴一覧が返る。"""
+    全型 + 全メソッド + 落とし穴一覧が返る
+    （`type` / `method` を指定した応答に落とし穴の全一覧は入らない）。"""
     return _call("describe_schema", type=type, method=method)
 
 
@@ -490,18 +539,31 @@ def critique(
 
     塗りなし（fill=null）の rect / ellipse と、塗ったセルの無い grid は、線だけとして扱う。
     強調の枠を他の図形・画像の上に重ねても overlap は出ない。出るのは、線が文字の上を通るとき、
-    塗りのある図形や画像が手前から線を隠すとき、太い線（奥のものの短辺の半分以上）が
-    奥の塗りの半分以上を覆うとき。枠どうしの衝突も出ないので、塗りなしの箱を並べた図は
-    render_canvas でも確かめる。意図して重ねたものは order_objects(action='group') で
-    1 つのグループにすると overlap も occluded も出ない
-    （線のラベルの重なり part='label' は同じグループでも報告する）。
+    塗りのある図形や画像が手前から線を隠すとき、
+    太い線（8px 以上で、奥のものの短辺の半分以上。半透明の線は除く）が
+    奥の塗りの半分以上を覆うとき。
+    太い線の外側の半分の下にだけ隠れた小さい図形や文字は、overlap に出ないことがある。
+    枠どうしの衝突も出ないので、塗りなしの箱を並べた図は render_canvas でも確かめる。
+    curve / freehand（多角形を含む）は、図形どうしの重なりと、中に置いた文字のはみ出しを
+    調べないので、
+    これも render_canvas で確かめる。
+    意図して重ねたものは order_objects(action='group') で 1 つのグループにすると
+    overlap も occluded も出ない（線のラベルの重なり part='label' は同じグループでも報告する）。
     グループの外との重なりと、はみ出し（clipped / offscreen）では、
-    グループの一員だけの位置を変える案は出さない。案があれば、グループの動かせる全員を
-    同じ量だけ動かす move_objects で、1 回の critique で同じグループには 1 件だけ付く。
+    グループの一員だけの位置を変える案は出さない。案があれば、グループの全員を
+    同じ量だけ動かす move_objects で、1 回の critique で
+    同じグループには 1 件だけ付く
+    （ロック済みを含むグループには案を付けない）。
     同じグループの 2 件目以降と、全員を安全に動かせない所見は、
     corrected_call が無く hint が付く。
+    ラベル以外の overlap の移動案は、相手の下・上・右・左の順に、紙に収まり、
+    塗りのあるものに新しく掛からず、枠線が入らない側を選ぶ
+    （note に側を書く。グループは下だけ）。
+    そういう側が無く下が枠線に掛かるときは corrected_call を付けない。
     送ったらもう一度 critique を呼ぶ。図形どうしの overlap の hint には、
-    意図した重なりをグループにする order_objects の呼び出しが入る。
+    意図した重なりをグループにする order_objects の呼び出しが入る
+    （別々の 2 グループの間、ロック済みを含むとき、グループ内の文字が相手に重なるときは
+    入らない）。
     checks=['overlap'] だけで呼ぶと、完全に覆われた text / math も overlap として出る
     （全件の検査では occluded）。
 
@@ -647,11 +709,15 @@ def update_objects(
 
     `points_px` / `center` / `at` + `anchor` もここで書ける（書き方は `create_objects` の
     説明と同じ。image の center / at はここでだけ使える）。
-    text の本文を変えると、width を指定せず箱が内容ちょうどの 1 行ラベルなら幅も測り直す
-    （align の辺を保ち、高さは valign を保つ。同じ undo）。手で大きさを変えた箱と
-    複数行の text は幅を保つ。
+    text の本文を変えると、width を指定せず箱が内容ちょうど（改行を含む複数行も）なら
+    幅も測り直す（align の辺を保ち、高さは valign を保つ。同じ undo）。手で広げた箱と、
+    狭めて折り返した箱は幅を保つ。回転した text は align / valign の基準点を保つ
+    （同じ要素で x / y / height を指定するか、回転を変える場合を除く）。
+    math は左上を保つ。中心を保つなら center も一緒に書く。
+    箱が追従した要素は、戻り値の `changed` に追従したキーが入り、`bbox` が付く。
 
-    経由点が取り残されたコネクタは戻り値の `waypoints_left` に出る。"""
+    経由点が取り残されたコネクタは戻り値の `waypoints_left` に、置いていかれたグループの
+    メンバーは `group_members_left` に出る。"""
     return _call(
         "update_objects",
         items=items,
@@ -686,8 +752,10 @@ def move_objects(
     座標と移動量は有限の数（絶対値 1e7 まで）。
     図形につながっていて経由点があるコネクタは `to` / `relative` で動かせない。
     要素のキーは id / dx / dy / to / anchor / relative だけ。他のキー、移動指定なし、
-    `to` の無い `anchor`、`to` と dx / dy の併用、`relative` の中の未知キーはエラー。
-    グループは一緒に動かない。指定しなかったメンバーは戻り値の `group_members_left` に出る。
+    `to` の無い `anchor`、`to` / `relative` と 0 でも null でもない dx / dy の併用、
+    `relative` の中の未知キーはエラー。
+    グループは一緒に動かない。指定しなかったメンバーは戻り値の `group_members_left` に出る
+    （両端の接続先がどちらも動くか指定されている、線と経由点の無いコネクタは数えない）。
     要素は**配列順に解決する**ので、同じ呼び出しの中で先に動かした相手を後の
     要素の `relative.to` に指定できる（「A の下に B、B の下に C」が 1 往復）:
 
@@ -706,15 +774,19 @@ def move_objects(
 
 
 @mcp.tool()
-def delete_objects(ids: list[int], undo_label: str | None = None) -> dict[str, Any]:
+def delete_objects(
+    ids: list[int], undo_label: str | None = None, expect_revision: int | None = None
+) -> dict[str, Any]:
     """オブジェクトを削除する（1 undo エントリ）。
     削除対象に繋がっていたコネクタは孤立せず、その端点が最後の座標で固定化される。
     **ロック済みも削除する**（`force` は無い）。消す前に `locked` を確かめること。"""
-    return _call("delete_objects", ids=ids, undo_label=undo_label)
+    return _call("delete_objects", ids=ids, undo_label=undo_label, expect_revision=expect_revision)
 
 
 @mcp.tool()
-def order_objects(ids: list[int], action: str, force: bool = False) -> dict[str, Any]:
+def order_objects(
+    ids: list[int], action: str, force: bool = False, expect_revision: int | None = None
+) -> dict[str, Any]:
     """重なり順の変更とグループ化。
 
     `action`: front | back | forward | backward | group | ungroup。
@@ -722,7 +794,9 @@ def order_objects(ids: list[int], action: str, force: bool = False) -> dict[str,
     ロック済みは、z 順と group では `force=true` が無ければ除いて続行する（除いた id は
     返らない）。ungroup はロックを見ずに解除する。
     これから作る図形は `create_objects` の `group` で作成時にグループ化できる。"""
-    return _call("order_objects", ids=ids, action=action, force=force)
+    return _call(
+        "order_objects", ids=ids, action=action, force=force, expect_revision=expect_revision
+    )
 
 
 @mcp.tool()
@@ -740,7 +814,7 @@ def connect_objects(
     表す T 字）。`corner_radius` は折れ角を丸める半径（0 = 直角。折れ角のある経路、
     つまり orthogonal と経由点つきの straight で効く）。
     アンカーは box 型が tl/top/tr/left/center/right/bl/bottom/br、line が start/center/end、
-    共通で "nearest"（既定）。
+    共通で "nearest"（既定）。ほかの名前と、接続先の型に無い名前は invalid_enum。
     orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りする。
     nearest は、箱型の図形では相手に向いた辺の中点を選ぶ
     （斜めに並んだ 2 つの箱は L 字。間の図形にふさがれていれば、同じ側の辺どうしなど別の辺に替える。

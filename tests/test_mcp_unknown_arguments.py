@@ -30,7 +30,9 @@ def bridge(monkeypatch):
 
 
 def _run(bridge, name, arguments):
-    return asyncio.run(bridge.mcp.call_tool(name, arguments)).structuredContent
+    result = asyncio.run(bridge.mcp.call_tool(name, arguments))
+    assert result.isError is (result.structuredContent.get("ok") is False)
+    return result.structuredContent
 
 
 def test_unknown_argument_is_rejected_before_the_rpc(bridge):

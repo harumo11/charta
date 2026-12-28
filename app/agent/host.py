@@ -280,8 +280,16 @@ class AgentHost(QObject):
                 self._send(socket, self.handle_line(line))
 
     def _send(self, socket: QLocalSocket, response: dict[str, Any]) -> None:
-        payload = json.dumps(response, ensure_ascii=False, default=str).encode("utf-8") + b"\n"
-        socket.write(payload)
+        try:
+            text = json.dumps(response, ensure_ascii=False, default=str)
+            # 対にならないサロゲートは送れないので置き換える。
+            payload = text.encode("utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001 - 応答を返さないと呼び出し側が待ち続ける
+            error = _error_response(
+                response.get("id"), _JSONRPC_APP_ERROR, f"応答を作れません: {exc!r}"
+            )
+            payload = json.dumps(error).encode("utf-8")
+        socket.write(payload + b"\n")
         socket.flush()
 
     # ------------------------------------------------------------------

@@ -86,6 +86,9 @@ myproject/
 
 - `project.json` は画像を `assets/<相対パス>` で参照する（Base64 埋め込みはしない。軽量・差し替え容易・Git 可搬）。
 - 画像取り込み時、元ファイルを `assets/` に複製し、以後はそのコピーを参照する（外部ファイルの移動・削除に影響されない）。
+- 読み込みでは、float のフィールドが有限の数でない値（null・文字列・NaN・真偽値）なら既定値にし、オブジェクトごとに
+  id とキー名を 1 回警告する（`BaseObject._from_dict_own`。2026-12-28。手で書き換えたファイルで PNG / SVG の書き出しが
+  例外になり、画面が壊れていた）。一覧のフィールド（`p1` / `points` など）とアートボードの数値は対象外。
 
 ### project.json スキーマ（トップレベル）
 ```json
@@ -116,7 +119,7 @@ myproject/
 | フィールド | 型 | 説明 |
 |---|---|---|
 | `id` | int | 一意 ID |
-| `type` | str | "image" / "rect" / "ellipse" / "line" / "arrow" / "freehand" / "text" / "math" / "connector" / "curve" |
+| `type` | str | "image" / "rect" / "ellipse" / "line" / "arrow" / "freehand" / "text" / "math" / "connector" / "curve" / "grid" |
 | `name` | str | レイヤーパネル表示名 |
 | `x`, `y` | float | アートボード座標（オブジェクト原点） |
 | `width`, `height` | float | バウンディングサイズ |
@@ -185,7 +188,7 @@ myproject/
 **freehand**
 | フィールド | 型 | 説明 |
 |---|---|---|
-| `points` | [[x,y],...] | 筆跡点列。**bbox に対する [0,1] の正規化座標**（curve と同じ規約）。描画は `QPainterPath` に委譲（Python でループ補間しない）。複製・貼付で値は変えない（2026-12-28 まで、複製のずれを points に足していて、複製した線が紙の外に描かれていた） |
+| `points` | [[x,y],...] | 筆跡点列。**bbox に対する [0,1] の正規化座標**（curve と同じ規約）。描画は `QPainterPath` に委譲（Python でループ補間しない）。複製・貼付で値は変えない（2026-12-28 まで、複製のずれを points に足していて、複製した線が紙の外に描かれていた）。エージェントは絶対アートボード px の `points_px` でも書ける（§15） |
 | `smoothing` | float | スムージング係数 |
 | `stroke`, `stroke_width` | — | 線プロパティ |
 
@@ -239,11 +242,32 @@ myproject/
 **curve**（Catmull-Rom 曲線・塗り可）
 | フィールド | 型 | 説明 |
 |---|---|---|
-| `points` | [[x,y],...] | bbox に対する [0,1] 正規化座標（freehand と同一規約）。接線ハンドルは持たず描画のたび `app/graphics/curves.py` で計算 |
+| `points` | [[x,y],...] | bbox に対する [0,1] 正規化座標（freehand と同一規約）。接線ハンドルは持たず描画のたび `app/graphics/curves.py` で計算。エージェントは絶対アートボード px の `points_px` で書ける（§15）。**多角形・台形という型は無く、`closed=true`・`tension=0` の curve で作る** |
 | `closed` | bool | 閉じるか（既定 False） |
 | `tension` | float | Catmull-Rom の張力 0.0–1.0（既定 0.5。0 で折れ線） |
 | `fill` | str or null | 塗り色 `#RRGGBB` / null=透明 |
 | `stroke`, `stroke_width`, `dash` | — | 線プロパティ（rect/ellipse と同型） |
+
+**grid**（色のついたセルの行列を 1 オブジェクトで描く。2026-12-28 追加。`GEOMETRY` は box）
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `cells` | [[str or null,...],...] | `cells[行][列]` の色。形が行数・列数を決める。null = 塗らない。既定は 3 × 3 の `DEFAULT_SHAPE_FILL` |
+| `cell_gap` | float | セルの間のすき間(px)。既定 2 |
+| `cell_radius` | float | セルの角丸(px)。既定 0。セルの半分で頭打ち |
+| `cell_stroke`, `cell_stroke_width` | str or null / float | 全セル（null のセルを含む）の線。既定は線なし・幅 1 |
+| `stroke`, `stroke_width` | str or null / float | **外枠**（rect の輪郭と同じ意味）。既定は線なし・幅 2。dash・fill・corner_radius は持たない |
+
+> 注釈（grid）: 行列・ヒートマップ・表の下地を、矩形を 1 個ずつ並べずに描くための型（Transformer の説明図で、マス 1 個 = rect 1 個に
+> していて 2,900 個のオブジェクトになっていた）。数値はセルに持たせず、text を重ねる（v1）。作成ツールは無く、エージェントの
+> `create_objects` と複製・貼付で作る。
+> - `cell_*` という名前は `label_*` と同じ理由（rect の `corner_radius` は外側を丸めるので、同じキー名だと複数選択や
+>   `apply_style` で意味が混ざる）。すき間は縦横で共通の 1 つの値。
+> - 大きさを省いて作るとセルは 24px 角（`grid.DEFAULT_CELL_PX`）、片方だけ省くとセルが正方形になる。リサイズするとセルが伸縮し、
+>   すき間・角丸・線幅は px のまま。大きすぎる `cell_gap` は、軸ごとにセルへ `長さ / n` の 1 割が残るところで頭打ちにする。
+> - `cells` は破壊的に書き換えず、新しいリストで差し替える（undo が旧値を持つ）。上限 `MAX_GRID_CELLS`（10000）は
+>   エージェントの検証だけが見る。読み込みは `normalize_grid_cells` で矩形にそろえ、切り詰めない。行列を読む入口は
+>   `app/graphics/grid.py::rows_of` だけ（検証を通らない値でも例外を出さない）。
+> - コネクタと吸着では普通の箱で、セルの辺はアンカーにならない。
 
 ---
 
@@ -282,6 +306,20 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
 - image → `<image>` に Base64 埋め込み。クロップ・補正を反映した最終ビットマップを埋める。
 - math → matplotlib が生成した数式 SVG を `<g transform=...>` として**そのまま入れ子挿入**（ベクター保持）。
 - z順は要素の出力順で表現。回転・不透明度は `transform` / `opacity` 属性。
+- grid → 画面・PNG・PDF・SVG はすべて `app/graphics/grid.py::grid_ops` の結果だけを描く（塗り → セルの線 → 外枠）。
+  セルの位置を別の式で計算しない（2026-12-28）。
+  - `cell_gap <= 0`・角丸 0・`opacity >= 1` のときは、行優先に描きながら、右と下の隣の下へ「半セルと 2px の小さい方」だけ
+    伸ばして塗る（はみ出し塗り。`_BLEED_PX`）。PDF の継ぎ目に背景の筋が出ないようにするためで、外すと rect を並べるより悪くなる。
+    右と下が塗りで斜めが null のセルは、右へ伸ばす矩形と下へ伸ばす矩形の 2 枚に分ける。null のセルの上と箱の外へは伸ばさない。
+    伸ばす量を半セルにしていた初版は、同じ色が並ぶ所（対角だけ黒い行列など）に隣のセルの色の細い筋が出た。
+  - `cell_gap <= 0`・角丸 0・回転が 90 度の倍数のときは、塗りのアンチエイリアスを切る（SVG は `shape-rendering="crispEdges"`）。
+  - SVG の外側の `<g>` は不透明度を持たず、要素ごとに `opacity` を出す（text の背景と同じ理由）。セルの線が重なり不透明度が
+    1 未満のときと角丸のときは、セルごとの `<rect>` にする。画面も、不透明度が 1 未満のときはセルの線（すき間 0）を輪郭にして
+    1 回で塗り、重なるセルの枠（すき間 < 線幅）は 1 個ずつ描く（画面・PNG・PDF・SVG の濃さがそろう）。
+  - **多数のセルを 1 つの `QPainterPath` にまとめない**（100 × 100 の角丸で 1 回の描画が数秒になる）。
+  - 既知の制約: すき間 0 の grid は、角のそば約 2px に下の色が透ける。縮小表示（約 1/4 以下）の PDF や斜めに回した grid では
+    継ぎ目がわずかに見えることがある。不透明度が 1 未満のすき間 0 は継ぎ目が出ることがある。すき間 0 の書き出しを
+    ベクターエディタで 1 セルだけ動かすと、隠れていたはみ出しが見える。
 - 線なし（`stroke=null` または `stroke_width=0`）は `stroke="none"` を明示出力する（`stroke-width`
   属性自体は省略する）。`QPen.setWidthF(0)` は画面では cosmetic 1px のヘアラインを描くが SVG は
   `stroke-width="0.000"` で線を消してしまう不一致があったため、画面/SVG 双方の判定を
@@ -444,6 +482,8 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
     `boundingRect` を直接実装すると保護が黙って外れるので、`tests/test_arrowheads_fixes.py` が
     登録済みの全 item クラスについて固定している。経路（＝矩形）を変える箇所は代入の前に
     `prepareGeometryChange()` を呼ぶ（`ConnectorItem._recompute_points`）。
+  - grid は、塗ったセルかセルの線が 1 つでもあれば箱全体、どちらも無ければ外周の帯（最小 8px）だけで掴む。
+  - critique の `overlap` も、塗りなしの図形を同じ「輪郭線だけ」として扱う（§15。`strokes.is_unfilled`）。
   - ラバーバンド選択（`IntersectsItemShape`）は**囲めば従来どおり選択できる**（帯に交差するため）。
     矩形の内部だけを通るマーキーでは選択されない。
   - **左クリック（選択ツール）と右クリック（コンテキストメニュー）の拾いは `app/scene/hit.py` に
@@ -490,6 +530,8 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
   判定は `Document.selectable_group_members`（ロックなし＋可視＝「選べる/入れる」）と
   `Document.movable_group_members`（ロックなし＝「動く」）の 2 つに一本化し、人間の操作経路は
   `CanvasScene.rigid_group_targets` を通す。吸着の幾何と破線枠は可視メンバーだけで作る。
+- エージェントが `create_objects` の `group` で作るグループも「単独メンバーのグループを作らない」規則に従う
+  （新しい名前は 2 要素以上。1 要素は `single_member_group`。§15）。
 - グループ全体（ちょうど 1 グループの全メンバー）を選んだときのパネルの X/Y はグループの外接矩形の
   左上を示し、編集すると全メンバーを同じ差分だけ平行移動する（`TranslateGroupCommand`、1 undo）。
   グループに**入っている間**は、ドラッグと同じく選択中のメンバーだけを動かす。
@@ -1067,6 +1109,10 @@ text オブジェクトの編集は旧 `QDialog` 方式（`TextItem.edit_text()`
   背景を最優先の背景色として扱う（白文字＋紺背景を誤警告しない）。
 - **空テキストのプレースホルダ破線**は画面だけに描き、書き出し（PNG/PDF/クリップボード/エージェントの
   render）には出さない（`paint` の `widget is None` で判定。`scene.render()` は常に None を渡す）。
+- **エージェントの `update_objects` で本文を変えるときだけ、内容ちょうどの 1 行ラベルは幅も測り直す**（2026-12-28。
+  `api._remeasured_label`）。幅の指定が無く、箱がいまの本文の自然な大きさ（幅 0.5px・高さ 1px 以内）のときに限る。align の辺と
+  valign の規則を保ち、同じ undo に入る。大きさを省いて作った「Q」を「Attention」に変えると、幅 19px のまま 1 文字ずつ
+  折り返していた。手で大きさを変えた箱・複数行・パネル・インライン編集は従来どおり幅を保つ。
 - 縦位置の既定は middle（§7.2）。作成直後は箱＝ブロックなので top と同じ見た目で、複数行を確定すると
   箱の垂直中心が保たれる（上下対称に伸びる）。
 
@@ -1329,7 +1375,7 @@ text オブジェクトの編集は旧 `QDialog` 方式（`TextItem.edit_text()`
 
 ## 14. 新オブジェクト型追加手順書
 
-新しいオブジェクト型の追加は各レイヤへの **加法的登録のみ** で完結する（すべて追記のみ・既存分岐の編集不要）。具体的な 5 ステップの手順はスキル `add-object-type`（`.claude/skills/add-object-type/SKILL.md`）を参照 — 型追加の作業時に自動ロードされる。
+新しいオブジェクト型の追加は各レイヤへの **加法的登録のみ** で完結する（すべて追記のみ・既存分岐の編集不要）。登録のほかに確認する表・集合（アイコン・診断の型集合・テストの表など。2026-12-28 の grid の追加で分かったもの）もスキルに書いてある。具体的な 5 ステップの手順はスキル `add-object-type`（`.claude/skills/add-object-type/SKILL.md`）を参照 — 型追加の作業時に自動ロードされる。
 
 ---
 
@@ -1460,6 +1506,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
 であることがこれを安全にしている）。
 
 **`layout_objects(ids, mode="row", gap=40.0, gap_y=None, columns=None, align="start", origin=None, force=False, undo_label=None, expect_revision=None)`**:
+（2026-12-28 から MCP ツールは無く、`charta_exec` の中で `api.layout_objects` と呼ぶ。`apply_style`・`arrange_objects` も同じ）
 行/列/グリッドに座標を**計算して**並べる（`arrange_objects` は既に置かれている箱を
 揃えるだけで座標を作らない）。並ぶ順は `ids` の配列順。`mode="grid"` には `columns`
 が必須で、列幅は各列の最大幅、行高は各行の最大高。サイズは変えず位置だけを変える。
@@ -1574,6 +1621,159 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
   互いに接着する（循環）と、画面と書き出しで端点が食い違う（画面の操作では作れない。`update_objects` に循環の検査が無い）。
   同じ値を書く `update_objects` / `apply_style` でも undo が 1 件増える。
 
+### 絶対座標の点・基準点での配置・作成時のグループ（2026-12-28 追加）
+
+Transformer の説明図をエージェントが描いたとき、(1) 多角形の頂点を自分で bbox の正規化座標に直し、(2) 数式を作ってから大きさを
+読んで中央へ動かし、(3) 行列のマスを 1 個ずつ rect で作り、(4) 意図した重ね描きが critique の `overlap` に出ていた。
+この節と次の 3 節がその対応。予約キーは `schema.RESERVED_KEYS`（create の要素: `type` / `ref` / `points_px` / `center` / `at` /
+`anchor` / `group`、update: `id` / `ids` / `points_px` / `center` / `at` / `anchor`、connections: `source_ref` / `target_ref` / `group`、
+move: `id` / `dx` / `dy` / `to` / `anchor` / `relative`）。要素の検証の入口は `validate.validate_item`
+（配置キーを処理してから `validate_values`）。
+
+- **`points_px`**（curve / freehand の create・update）: 絶対アートボード px の頂点。検証が `x / y / width / height / points` に変える
+  （`curves.fit_points`）。水平・垂直の点列はその辺を 1px にする。異なる点が 2 つ未満なら `degenerate_points`。閉じた曲線で始点を
+  末尾に繰り返した場合は 1 点落とす。`x / y / width / height / points / rotation / at / center` とは併用できない
+  （`conflicting_keys`）。すでに回転している図形に update で書いても、点は指定した位置に描かれる。freehand は `smoothing=0`
+  （既定）のときだけ点を通る。`get_scene(detail="full")` は `points_px` を返す（32 点超は省略の文字列）。
+  - 作図ツールとノード編集が使う `normalize_points` は 1px 未満の辺を潰すので、この経路では使わない。
+  - **多角形を型や別名にしない**（`polygon` を頼んだ相手に黙って `curve` を返さない）。`polygon` / `triangle` / `trapezoid` /
+    `parallelogram` / `diamond` / `hexagon` / `polyline` は `unknown_type` ＋ `suggestion: "curve"` ＋ `corrected_call`
+    （`heatmap` / `matrix` / `table` は `grid`）。`describe_schema(type=...)` も同じ型を案内する。
+  - 破壊的変更: [-1, 2] の外の `points` と、大きさなしの `points` での作成（`missing_size`）を拒否する。以前は見えない 0 × 0 の
+    曲線ができた。
+- **`center: [cx, cy]` と `at: [x, y]` ＋ `anchor`**（箱型の create・update）: `anchor` は箱の 9 点
+  （tl top tr left center right bl bottom br）で、**回転前の箱のその点**を `at` に置く。`center` は `anchor="center"` の短い形。
+  **採寸と箱の追従の後**で x / y を決めるので、大きさを省いた text / math も、同じ update で `latex` や `font_size` を変える場合も、
+  指定した点が合う（`api._place_at`。`explicit_keys` には入れないので大きさは内容に追従する）。`x` / `y` との併用・`anchor` の無い
+  `at`・`at` の無い `anchor` はエラー（黙って優先しない）。`move_objects` の `to` の `anchor` も同じ 9 個の名前を受ける
+  （`top_left` は既定で、tl の別名）。アンカー名の別名（`top_center` → `top` など）は `validate.anchor_alias` の表だけで、
+  曖昧一致はしない。math は `latex` だけを変えると左上を保つ（中心を保つなら `center` も書く）。
+- **`group`**（`create_objects` の items と connections）: 文字列は新しいグループ（同じ名前の要素が 1 つのグループ。戻り値の
+  `groups` に 名前 → group_id）、整数は既存のグループ（200 件を超えて呼び出しを分けるとき）。1 要素だけの名前は
+  `single_member_group`。`connect_objects` では `group_not_supported`、既存オブジェクトの `group` / `group_id` は
+  `order_objects` へ誘導する。同じグループの中の図形どうしの重なりと遮蔽は critique が報告しないので、パネル全体に付けると本当の
+  重なりも消える（線のラベルの所見は同じグループでも出る）。
+- **修正案は指定した位置を落とさない**: px を書いた `points`・型名の誤り・`points_px` と x / y の併記の `corrected_call` は、
+  位置を保てる形（`center` / `at` を引き継ぐ・点が絶対か相対かを x / y から判定する）で作り、2 通りに読めるときは `arguments` を
+  付けずに理由を書く。update で x か y の片方だけを書いた場合、もう片方はオブジェクトの現在値を使う。
+- **`update_objects` は同じ呼び出しの前の要素を見る**: 同じ id の `rotation` / `closed` を前の要素が変えていたら、その値で
+  `points_px` を解く（`pending`）。本文の変更で箱が追従した要素は、戻り値の `changed` に追従したキーと `bbox` が付く。
+- **tuple と NumPy を受ける**（`charta_exec` の中で普通に出る）: バッチの入口で `validate.plain` が素の値にする
+  （`validate.py` は NumPy を import しない。`tolist()` を持つものを変換する）。`np.bool_` は数値のキーでは引き続き拒否。
+  `charta_exec` の中の検証エラーは `error.detail` に `errors` / `allowed` / `suggestion` / `corrected_call` を返す。
+- **よくある書き間違いには確定した対応表で答える**（§15 冒頭の「曖昧候補を出さない」方針のまま）: 線の `x1 / y1 / x2 / y2`・
+  `start / end`・`from / to` は 1 件のエラーにして `p1 / p2`（コネクタは `source_point / target_point`）の案を付ける。線・コネクタの
+  `allowed` と候補から箱のキー（x / y / width / height / rotation）を除く。`cx / cy`（＋ `rx / ry`・`r`・`w / h`）→ `center`、
+  text の `fill` → `color` / `background`、math の `text` → `latex`、grid の `border` → `stroke`、curve の `vertices` などの
+  別名 → `points_px`、`align="middle"` → `"center"`、`valign="center"` → `"middle"`、`dash="dashed"` → `"dash"`。
+  connections の `from` / `to` や、`source_id` に書いた ref 名は `source_ref` / `target_ref` へ。`unknown_key` の `allowed` には
+  配置キーも並ぶ。案は、送って通るものだけを付ける。
+- **コネクタ・線のアンカー名を検証する**: `source_anchor` / `target_anchor` / `p1_anchor` / `p2_anchor` は 9 点・`start` / `end` /
+  `nearest` だけ（`validate.coerce`）。以前は任意の文字列が保存され、端が箱の中心に落ちて線が図形を貫き、critique も黙っていた。
+  接続先の種類との対応（箱に `start`、線に `left`）は、呼び出しに書かれたキーだけを見る（古い値が残る図も、他のキーは編集できる）。
+  読み込みでは検査しない。
+- 残り: `anchor` は回転後の見た目の点ではない。左寄せ・右寄せで後から伸びる text は `align` で辺を保つ。
+
+### grid とエージェント（2026-12-28 追加）
+
+- 行列・ヒートマップ・表の下地は、rect を並べずに grid 1 個で作る（§7.2）。数値は text を重ねる。説明は `schema._GRID_NOTE`
+  （セルの箱の式 `px = (width + cell_gap) / cols`、`[x + c*px, y + r*py, px - cell_gap, py - cell_gap]` を含む）で、
+  `methods.py` と `tools/charta_mcp.py` に同じ文面がある。
+- `cells` の検証は kind `cell_grid`（行列の形・1 行 1 列以上・10000 セル以下・行の長さ・色は `fullmatch`）。`fill` / `rows` / `gap` /
+  `radius` などの別名は正しいキーを `suggestion` で返す。`describe_state` の `limits.grid_cells_max` に上限が出る。
+- `get_scene` の summary は `grid: [行, 列]`、full は 400 セル以下なら `cells` をそのまま返し、超えたら省略文にする。
+  outline は `cells=RxC`。
+- 診断: grid は文字を載せる図形（`_LABELABLE_TYPES`）。`low_contrast` は文字の中心のセルの色で判定し、null のセルは下を見る。
+  **中心がすき間にあるときは、塗ったセルが文字の矩形の半分以上を覆えばそのうち最も広い色を背景とし、足りなければさらに下を見る**
+  （既定のすき間 2・偶数列の grid の中央に置いた題は、必ずすき間に中心が来る。1 点だけで見ると紙の白と比べて誤検出し、
+  修正案が正しい図の文字を読めない色にした）。下を隠すのは全セルが塗られ、すき間と角丸が 0 のときだけ。塗り・セルの線・外枠が
+  すべて無ければ `invisible`。grid の上の `text_overflow` には `corrected_call` を付けない。セル幅より広い数値は検出しない
+  （ラベル先が grid 全体のため）。
+- 計測（`create_objects`）: 16 × 24 の grid 1 個は 2.6 ms、同じ絵の rect 384 個は 242 ms。project.json は 384 セルで約 9 KB。
+  Transformer の説明図は 2,910 個 → 1,620 個、作図 約 20 秒 → 7.3 秒で、PNG は全画素一致。
+
+### 塗りなしの図形の `overlap` と、修正案の行き先（2026-12-28 追加）
+
+`overlap` は、**描かれるものが実際に損なわれるときだけ**出す。以前は強調の枠・破線の囲みを置くたびに所見が出た。
+「線だけの図形」は rect / ellipse / curve の `fill=None`（`strokes.is_unfilled`。§9.1 の当たり判定と同じ扱い）と、塗ったセルの無い
+grid（`diagnostics.only_lines`。grid は `FILL_TYPES` に入れない）。判定は `diagnostics.overlap_harms(front, back)` 1 つで、既存の
+免除（同じグループ・内包・`labels_shape`・面積比）の後に掛ける。
+
+| 重なる組（z 順が効く） | 結果 |
+|---|---|
+| どちらも線だけの図形でない | 従来どおり報告 |
+| 線だけの図形で、線も無い | 黙る（`invisible` が出る） |
+| 線だけの図形が、図形・画像の手前 | 黙る。**例外**: 線が不透明で 8px 以上かつ奥の箱の短辺の半分以上の太さがあり、奥の箱の半分以上を覆えば報告（`hidden_share`） |
+| 塗りのある図形・画像が、線だけの図形の手前 | 奥の輪郭線に掛かるときだけ報告（外接矩形の空いた隅にあるだけなら黙る） |
+| 線だけの図形と text / math（どちらが手前でも） | 線のインクが字面の矩形へ 1px を超えて入るときだけ報告。背景つきの text は箱へ入るときも報告 |
+
+- 線が矩形へ入るかは `outline_enters`（輪郭線を折れ線にする `outline_ink`。角丸・回転・grid のセルの線つき。線ごとの太さを持つ）。
+  楕円と角丸の分割数は半径に応じて増やす（下限 32 / 8、上限 512、弦と弧のずれ 0.25px）。回転の無い矩形の内側に収まる文字は
+  先に抜ける（文字 1000 個 × 枠 100 個で 4.4 秒 → 0.5 秒）。
+- `checks=["overlap"]` だけでも、線だけの図形がある文書では text を採寸する（`diagnose._needs_text_metrics`。無いと箱で代用して
+  全検査の結果と食い違う）。`occluded` と線のラベルの所見は変えていない。不透明度による規則は無い（半透明の帯の上の棒は、
+  グループにすると出ない）。
+- **移動案の行き先を確かめる**（`diagnose._overlap_side`）: 図形どうしの `overlap` の移動案は、相手の下 → 上 → 右 → 左の順に、
+  紙に収まり、塗りのあるものに新しく掛からず、線だけの図形の輪郭線が入らない側を選ぶ（note に側を書く）。そういう側が無いとき、
+  下が輪郭線に掛からなければ下、掛かるなら案を付けず `hint` だけを返す。常に「下」だった頃は、破線の枠の上へ箱を動かし、
+  規則の緩和で次の critique が黙った。
+- **グループの一員だけを動かす案は出さない**（`diagnose._group_move`。overlap・clipped・offscreen）。全員を同じ量だけ動かす
+  `move_objects` を、1 回の critique で同じグループには 1 件だけ付ける。ロック済みのメンバーがいる・紙に収まらない・新しく何かに
+  触れる（重なる面積が増える）・同じ critique で先に決めた他グループの移動先に重なるときは、案を付けず `hint` だけを返す。
+  棒グラフの棒を 1 本ずつ「相手の下」へ動かす案で、図がばらばらになっていた。
+- 図形どうしの `overlap` には、意図した重なりなら `order_objects(action="group")` でグループにする `hint` が付く。別々の
+  2 グループの間・グループ内の文字が相手に重なるとき・text / math が絡むとき・ロック済みがあるときは付けない（グループ化で
+  文字の衝突まで黙るため）。
+- 計測（変更前 d48e9c6 → 後の `overlap`。ラベルを除く）: 実際の図 13 枚 55 → 42、既存の図 49 枚 1 → 1、乱数 600 図 445 → 383、
+  線だけの図形を多くした 600 図 455 → 241。追加された所見 0、線だけの図形を含まない組の消えた所見 0、同期と非同期の差 0。
+- **受け入れた検出漏れ**: 線だけの箱（ラベル付き）どうしの衝突は、枠線が文字を横切るときしか出ない（160 × 60 の箱の模擬で 388 件中
+  100 件が無所見。塗りのある箱は 0 件）。強調の枠と枠だけのノードはモデルから区別できない。太い線の外側の半分の下にだけ隠れた
+  小さい図形・文字は、面積比の判定で先に落ちて出ないことがある。覆う割合の判定は破線を見ない。
+- 既知の制約: curve / freehand（多角形を含む）は、図形どうしの重なりと、中に置いた文字のはみ出しを調べない（外接矩形で見ると
+  台形や三角の空いた隅で誤検出する）。`checks=["overlap"]` だけだと、完全に隠れた text が `overlap` として出る（全検査では
+  `occluded`）。移動案の行き先の判定は線・矢印・コネクタ・曲線を見ない。グループでない図形の移動案は互いを見ないので、
+  複数の図形が同じ場所へ動くことがある。矢じりより短い最後の区間は所見にならない。
+- エージェント向けの説明は `schema._CRITIQUE_NOTE` が正で、`methods.py`・`api.py`・ブリッジの 3 か所が同じ文面（テストで固定）。
+
+### MCP ツールの整理と、黙って無視しない入口（2026-12-28 追加）
+
+MCP ツールは 21 個（26 個から）。`get_svg` / `duplicate_objects` / `arrange_objects` / `layout_objects` / `apply_style` の 5 個は
+ツールを持たず、`charta_exec` の中の `api.<名前>(...)` としてだけ呼ぶ（`AgentAPI` のメソッドと RPC は残っている。生のソケットからは
+従来どおり呼べる）。全セッションの履歴で一度も呼ばれていなかった 12 個のうち、消しても能力が残るものだけを消した。
+
+- **残す基準**: `--no-agent-exec` のとき、その能力への唯一の経路になるツールは残す（`undo_redo` / `set_selection` /
+  `highlight_objects` / `order_objects` / `get_job` / `place_image` / `mask_image`）。`undo_redo` は、`charta_exec` の中の
+  `api.history` が実行中の undo マクロのせいで何も戻さないためでもある。`--no-agent-exec` で失うのは、名前付きスタイルの登録
+  （`save_as`）・画像のマスクごとの複製・1 呼び出しの配置 / 整列 / 分布。
+- **名前の規則**: エージェントが読む文面では、MCP ツールの無いメソッドを必ず `api.<名前>` と書く。裸の名前は「呼べる MCP ツール」
+  （`tests/test_mcp_tool_names.py` が固定）。真実源は `MethodSpec.mcp_tool`（"" = 同名、None = ツール無し）と `alternative`
+  （exec が無効なときの代わり）で、`API_ONLY_METHODS` はここから作る。`describe_schema` は該当メソッドに `mcp_tool` / `via` /
+  `call` / `alternative` を、引数にはブリッジでの名前 `mcp_name`（`async_` → `run_async`）と `api_only`（`render` の `inline`）を
+  出す。`describe_schema(method=)` は MCP ツール名（`render_canvas` / `undo_redo`）でも引ける。これらを指す `corrected_call` には
+  `"via": "charta_exec"` が付く。
+- **ブリッジは知らない入力を黙って捨てない**（`_CompactMCP`）: FastMCP はツールに無い引数を捨てるので、`critique(async_=true)` が
+  同期で走り、`dry_run=true` を付けた変更が適用されていた。ツールに無い引数は `unknown_argument`（isError。`allowed`、
+  廃止された引数名や `async_` には `suggestion`、items の要素のキーを引数に書いたときは「要素の中に書く」案内）。無くした 5 つの
+  ツール名は `tool_moved` と、そのまま送れる `charta_exec` の `corrected_call`（`_MOVED_TOOLS`）。
+- **`move_objects` も黙って無視しない**: 要素のキーは `id` / `dx` / `dy` / `to` / `anchor` / `relative` だけ。それ以外・移動の指定が
+  無い要素・`to` の無い `anchor`・`to` と 0 でない `dx` / `dy` の併用・`relative` の中の知らないキーは `validation_failed`
+  （`center` / `at` / `x`+`y` には `to` の案が付く）。以前は `{id, center: [...]}` が `ok: true, moved: []` を返していた。
+- **`group_members_left`**: `move_objects` / `update_objects` / `api.arrange_objects` / `api.layout_objects` は、動いたものと同じ
+  グループで置いていかれた id を返す（無ければキー無し）。**グループは一緒には動かない**（グループ単位の整列は未実装）。
+- `delete_objects` と `order_objects` も `expect_revision` を受ける。
+- **説明文の長さ**: クライアントはサーバの INSTRUCTIONS を 4,096 文字で切る（5,279 文字になり、末尾の「作法」が届いていなかった）。
+  3,900 文字以下に保つ（テストで固定。現在 約 2,300 文字）。型やキーごとの事実は、ツールの説明か `describe_schema` に書く。
+  ブリッジは戻り値を改行・字下げなしの JSON で返す（FastMCP の既定は indent=2。`describe_schema()` が 115,000 文字 → 71,000 文字）。
+  引数なしの `describe_schema` は長い説明を 1 回だけ出す（`methods._SHARED_NOTES`）。`method=` は traps / coverage /
+  geometry_kinds / anchors を省き、`type=` の traps は案内の 1 行（`type="grid"` で 約 4,800 文字）。
+- `get_scene(format="outline")` は `objects` を返さず `outline` だけを返す（group の列、hidden / locked の印、text / math の本文の
+  先頭。`detail` は効かない）。以前は「安い」と説明しながら全 JSON に outline を足して返していた。
+- **`charta_exec`**: undo は内側の呼び出しのラベルに関わらず「AI: exec」。スクリプトが自分で `undo.beginMacro` して例外で抜けても、
+  閉じ残ったマクロを finally で閉じる（以前は undo スタックがマクロの中に入ったままになり、人間の Ctrl+Z が効かなくなった。
+  不変条件 2）。余分な `endMacro` は何もしない。途中で失敗した実行は巻き戻さない（1 件の undo に入り、`error.partial_changes` で
+  分かる）。タイムアウトの文面は制限の秒数を出す。出力に対にならないサロゲートがあっても必ず応答する（`host._send`）。
+- 反映には、charta の再起動と MCP の再接続（新しいセッション）が要る。動いているブリッジは古いツール一覧を持つ。
+
 ### ブリッジの再送規則・保存・選択（2026-12-24 追加）
 
 - **ブリッジは、送信し終えた変更要求を再送しない。** charta 本体は切断済みクライアントから届いていた
@@ -1596,7 +1796,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
 ### 検証
 
 ```bash
-uv run --no-sync pytest                        # test_agent_{schema,methods,render,api,host,diagnose}.py, test_styles.py, test_graphics_{boxes,legibility}.py, test_arrange_layout.py
+uv run --no-sync pytest                        # test_agent_{schema,methods,render,api,host,diagnose,placement}.py, test_mcp_{parity,tool_names,unknown_arguments}.py, test_grid_*.py, test_overlap_unfilled_shapes.py, test_styles.py, test_graphics_{boxes,legibility}.py, test_arrange_layout.py
 QT_QPA_PLATFORM=offscreen uv run --no-sync python scripts/smoke_agent.py       # 実 MCP で E2E
 uv run --no-sync python scripts/gen_arch_index.py --check                       # 索引の陳腐化
 ```

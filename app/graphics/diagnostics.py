@@ -100,6 +100,9 @@ _MAX_ARC_SEGMENTS = 512
 _HIDDEN_SHARE = 0.5
 #: 線の太さが奥の箱の短辺のこの比未満なら、覆う割合は調べない。
 _HIDING_STROKE_RATIO = 0.5
+#: これより細い線だけの図形は、覆う割合を調べない（2px の枠に目盛りや点が掛かる程度は
+#: 作図の普通の形なので黙る）。
+_HIDING_MIN_STROKE_PX = 8.0
 #: 覆う割合を測る標本の 1 辺の数。
 _HIDDEN_SAMPLES = 16
 
@@ -484,7 +487,8 @@ def overlap_harms(
     """重なっている 2 つが、互いの見た目を損なうか（`overlap` の唯一の判定）。
 
     面を塗らないもの（`only_lines`）は線しか描かないので、次の場合だけ真にする:
-    手前の塗り・画像が奥の線に掛かるとき、手前の線が奥の塗り・画像の半分以上を覆うとき、
+    手前の塗り・画像が奥の線に掛かるとき、手前の太く不透明な線が奥の塗り・画像の半分以上を
+    覆うとき、
     線が文字の矩形（背景つきの text が手前なら箱）へ入るとき。線も無いものは何も
     描かないので偽（`invisible` が出る）。`text_rect` が無い（math など）場合は箱で
     判定し、所見を残す側に倒す。
@@ -502,7 +506,10 @@ def overlap_harms(
         return outline_enters(back, front, front.text_rect or front.box, cache)
     if not only_lines(front):
         return outline_enters(back, front, front.box, cache)
-    return not only_lines(back) and hidden_share(front, back, cache) >= _HIDDEN_SHARE
+    if only_lines(back) or front.opacity < OPAQUE_THRESHOLD:
+        return False
+    widest = max(front.stroke_width, front.cell_stroke_width)
+    return widest >= _HIDING_MIN_STROKE_PX and hidden_share(front, back, cache) >= _HIDDEN_SHARE
 
 
 def label_opaque(obj: ObjectSnapshot) -> bool:

@@ -142,9 +142,9 @@ _CONNECTION_ITEM_FIELDS = (
 
 _MOVE_ITEM_FIELDS = (
     FieldSpec("id", "int", True, "対象オブジェクト"),
-    FieldSpec("dx", "number", False, "x 方向の移動量（to / relative と併用不可）"),
-    FieldSpec("dy", "number", False, "y 方向の移動量（to / relative と併用不可）"),
-    FieldSpec("to", "point", False, "絶対座標 [x, y]（dx/dy / relative と併用不可）"),
+    FieldSpec("dx", "number", False, "x 方向の移動量（0 以外は to / relative と併用不可）"),
+    FieldSpec("dy", "number", False, "y 方向の移動量（0 以外は to / relative と併用不可）"),
+    FieldSpec("to", "point", False, "絶対座標 [x, y]（relative・0 以外の dx / dy と併用不可）"),
     FieldSpec(
         "anchor",
         "enum",
@@ -157,7 +157,7 @@ _MOVE_ITEM_FIELDS = (
         False,
         "他オブジェクト基準の配置 {to: 基準の id, "
         "side: above/below/left_of/right_of/inside, gap: 数値(既定 24), "
-        "align: start/center/end(既定 center)}。dx/dy/to と併用不可。"
+        "align: start/center/end(既定 center)}。to・0 以外の dx / dy と併用不可。"
         "bbox を取って自分で算術する往復が要らなくなる",
     ),
 )
@@ -188,6 +188,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "type と method はどちらも省略可。両方省略すると object_types 全件 + "
             "methods 全件 + traps が返る",
             "未知の method 名は unknown_method + available + suggestion で返る",
+            "落とし穴の全一覧は引数なしの応答にだけ入る（type / method を指定すると省く）",
             'mcp_tool が null のメソッドに MCP ツールは無い。via が "charta_exec" なら '
             "charta_exec の中で call の形で呼ぶ。via が null（charta_exec が無効）なら "
             "alternative を使う。mcp_tool に名前があれば、それが MCP のツール名",
@@ -259,7 +260,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             # import は循環にならない）。
             "checks に渡せる名前: " + ", ".join(diagnostics.CHECK_NAMES),
             "checks 省略で全件。ids を渡すと、その id を参照する所見だけに絞る",
-            "async_=True で即座に job_id を返しワーカースレッドで解析する"
+            "run_async=True（api.critique では async_）で即座に job_id を返し"
+            "ワーカースレッドで解析する"
             "（オブジェクトが数百ある図向け）。結果は get_job で拾う",
             "render_canvas(include=['warnings']) も同じ検査を返すが、corrected_call は付かない",
         ),
@@ -412,9 +414,14 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "位置を変えたいなら move_objects のほうが確実（line/arrow でも正しく動く）",
             "x / y（line は p1 / p2）を書き換えてもコネクタの経由点は運ばない。"
             "取り残されたコネクタは waypoints_left に出る",
-            "text の本文を変えると、width を指定せず箱が内容ちょうどの 1 行ラベルなら幅も測り直す"
-            "（align の辺を保ち、高さは valign を保つ。同じ undo）。"
-            "手で大きさを変えた箱と複数行の text は幅を保つ",
+            "text の本文を変えると、width を指定せず箱が内容ちょうど（改行を含む複数行も）なら"
+            "幅も測り直す（align の辺を保ち、高さは valign を保つ。同じ undo）。"
+            "手で広げた箱と、狭めて折り返した箱は幅を保つ。"
+            "回転した text は align / valign の基準点を保つ"
+            "（同じ要素で x / y / height を指定するか、回転を変える場合を除く）",
+            "math は左上を保つ。中心を保つなら center も一緒に書く",
+            "箱が追従した要素は、戻り値の changed に追従したキーが入り、bbox が付く。"
+            "置いていかれたグループのメンバーは group_members_left に出る",
             schema._POINTS_PX_NOTE,
             schema._CENTER_NOTE,
         ),
@@ -426,7 +433,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             element=_MOVE_ITEM_FIELDS,
             reserved=_reserved("move_item"),
             note="{id, dx, dy} / {id, to, anchor} / {id, relative} のいずれか 1 つ。"
-            "他のキー、移動指定なし、to の無い anchor、to と dx / dy の併用、"
+            "他のキー、移動指定なし、to の無い anchor、"
+            "to / relative と 0 でも null でもない dx / dy の併用、"
             "relative の中の未知キーはエラー",
         ),
         example={
@@ -445,7 +453,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "取り残されたコネクタは waypoints_left に出る",
             "ロック済みオブジェクトは force=true が無ければ拒否される（何も動かさない）",
             "座標と移動量は有限の数（絶対値 1e7 まで）",
-            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る",
+            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る"
+            "（両端の接続先がどちらも動くか指定されている、線と経由点の無いコネクタは数えない）",
             "図形につながっていて経由点があるコネクタは to / relative で動かせない"
             "（dx / dy か update_objects の waypoints を使う）",
         ),
@@ -480,8 +489,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "relative_to に id を渡すと、その辺・中心を基準に ids を揃える"
             "（基準自身は動かない）。distribute_* との併用はエラー",
             "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
-            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る",
-            "ロック済みは force=true が無ければ除いて続行する（除いた id は返らない）",
+            "グループは一緒に動かない。動かなかったメンバー（指定しなかったものと、"
+            "ロック済みで除いたもの）は group_members_left に出る"
+            "（両端の接続先がどちらも動くか指定されている、線と経由点の無いコネクタは数えない）",
+            "ロック済みは force=true が無ければ除いて続行する"
+            "（グループに属さないロック済みの id は返らない）",
         ),
     ),
     "apply_style": MethodSpec(
@@ -501,6 +513,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "混在した型に同じ見た目を配るならこちらを使う",
             "幾何・内容・識別のキー（x / latex / src 等）は受け付けない"
             "（それらは update_objects の仕事）",
+            "ロック済みは force=true が無いと拒否して何も適用しない",
             "v1 ではスタイルの削除は提供しない（charta_exec が使えるなら、それが逃げ道）",
         ),
     ),
@@ -518,7 +531,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "mode='grid' には columns が必須。列幅は各列の最大幅、行高は各行の最大高",
             "origin 省略時は対象全体の現在の外接矩形の左上から並べ直す",
             "位置だけを変える（サイズは変えない）。コネクタとロック済みは対象外",
-            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る",
+            "グループは一緒に動かない。動かなかったメンバー（指定しなかったものと、"
+            "ロック済みで除いたもの）は group_members_left に出る"
+            "（両端の接続先がどちらも動くか指定されている、線と経由点の無いコネクタは数えない）",
             "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
         ),
     ),
@@ -542,7 +557,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "未保存ならランタイム配下）に置かれる。これが最も確実",
             "絶対パスは許可ルートの配下のみ。現在の値は describe_state の "
             "paths.allowed_roots / paths.default_export_dir で引ける",
-            "形式の指定は kind（format / fmt ではない。間違えると renamed_argument が返る）",
+            "形式の指定は kind（format / fmt ではない）",
         ),
         deprecated_aliases={"format": "kind", "fmt": "kind"},
     ),
@@ -650,6 +665,18 @@ def deprecated_params(method: str) -> frozenset[str]:
     return frozenset(spec.deprecated_aliases) if spec else frozenset()
 
 
+#: MCP ツールでの名前が違う引数（mcp_name）と、ツールに無い引数（api_only）。
+_BRIDGE_PARAMS: dict[tuple[str, str], dict[str, Any]] = {
+    ("render", "inline"): {"api_only": True},
+    ("critique", "async_"): {"mcp_name": "run_async"},
+}
+
+_EXEC_DISABLED = (
+    "無効（--no-agent-exec）。api_only_methods の代わりは "
+    "describe_schema(method=<名前>) の alternative"
+)
+
+
 def describe_methods(
     signatures: dict[str, list[dict[str, Any]]],
     only: str | None = None,
@@ -677,6 +704,10 @@ def describe_methods(
             "host_only": spec.host_only,
             "params": signatures.get(name),
         }
+        if entry["params"] is not None:
+            entry["params"] = [
+                {**p, **_BRIDGE_PARAMS.get((name, p["name"]), {})} for p in entry["params"]
+            ]
         # ツール名が同じメソッドには何も足さない（スキーマを太らせないため）。
         if spec.mcp_tool:
             entry["mcp_tool"] = spec.mcp_tool
@@ -704,5 +735,9 @@ def describe_methods(
             entry["deprecated_aliases"] = dict(spec.deprecated_aliases)
         if spec.notes:
             entry["notes"] = _notes_for(name, spec, short=only is None)
+        if name == "charta_exec" and not exec_enabled:
+            entry.pop("example", None)
+            entry["summary"] = _EXEC_DISABLED
+            entry["notes"] = [_EXEC_DISABLED]
         methods[name] = entry
     return {"methods": methods}

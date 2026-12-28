@@ -470,7 +470,7 @@ def test_describe_schema_can_be_narrowed_by_method(api: AgentAPI) -> None:
     result = api.describe_schema(method="connect_objects")
     assert set(result["methods"]) == {"connect_objects"}
     assert "object_types" not in result
-    assert "traps" in result and "units" in result and "artboard" in result
+    assert "traps" not in result and "units" in result and "artboard" in result
 
     with pytest.raises(AgentError) as excinfo:
         api.describe_schema(method="no_such_method")

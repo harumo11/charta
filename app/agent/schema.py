@@ -113,6 +113,7 @@ _OBJECT_REF_KEYS: frozenset[str] = frozenset(
 _ANCHOR_NOTE = (
     "box 型: tl|top|tr|left|center|right|bl|bottom|br /"
     " line・arrow: start|center|end / 共通: nearest"
+    "（ほかの名前と、接続先の型に無い名前は invalid_enum）"
 )
 
 #: orthogonal の経路とアンカーの関係（コネクタの 3 キーで共有。line / arrow には付けない）。
@@ -187,18 +188,31 @@ _GROUP_NOTE = (
 _CRITIQUE_NOTE = (
     "塗りなし（fill=null）の rect / ellipse と、塗ったセルの無い grid は、線だけとして扱う。"
     "強調の枠を他の図形・画像の上に重ねても overlap は出ない。出るのは、線が文字の上を通るとき、"
-    "塗りのある図形や画像が手前から線を隠すとき、太い線（奥のものの短辺の半分以上）が"
-    "奥の塗りの半分以上を覆うとき。枠どうしの衝突も出ないので、塗りなしの箱を並べた図は "
-    "render_canvas でも確かめる。意図して重ねたものは order_objects(action='group') で "
-    "1 つのグループにすると overlap も occluded も出ない"
-    "（線のラベルの重なり part='label' は同じグループでも報告する）。"
+    "塗りのある図形や画像が手前から線を隠すとき、"
+    "太い線（8px 以上で、奥のものの短辺の半分以上。半透明の線は除く）が"
+    "奥の塗りの半分以上を覆うとき。"
+    "太い線の外側の半分の下にだけ隠れた小さい図形や文字は、overlap に出ないことがある。"
+    "枠どうしの衝突も出ないので、塗りなしの箱を並べた図は render_canvas でも確かめる。"
+    "curve / freehand（多角形を含む）は、図形どうしの重なりと、中に置いた文字のはみ出しを"
+    "調べないので、"
+    "これも render_canvas で確かめる。"
+    "意図して重ねたものは order_objects(action='group') で 1 つのグループにすると "
+    "overlap も occluded も出ない（線のラベルの重なり part='label' は同じグループでも報告する）。"
     "グループの外との重なりと、はみ出し（clipped / offscreen）では、"
-    "グループの一員だけの位置を変える案は出さない。案があれば、グループの動かせる全員を"
-    "同じ量だけ動かす move_objects で、1 回の critique で同じグループには 1 件だけ付く。"
+    "グループの一員だけの位置を変える案は出さない。案があれば、グループの全員を"
+    "同じ量だけ動かす move_objects で、1 回の critique で"
+    "同じグループには 1 件だけ付く"
+    "（ロック済みを含むグループには案を付けない）。"
     "同じグループの 2 件目以降と、全員を安全に動かせない所見は、"
     "corrected_call が無く hint が付く。"
+    "ラベル以外の overlap の移動案は、相手の下・上・右・左の順に、紙に収まり、"
+    "塗りのあるものに新しく掛からず、枠線が入らない側を選ぶ"
+    "（note に側を書く。グループは下だけ）。"
+    "そういう側が無く下が枠線に掛かるときは corrected_call を付けない。"
     "送ったらもう一度 critique を呼ぶ。図形どうしの overlap の hint には、"
-    "意図した重なりをグループにする order_objects の呼び出しが入る。"
+    "意図した重なりをグループにする order_objects の呼び出しが入る"
+    "（別々の 2 グループの間、ロック済みを含むとき、グループ内の文字が相手に重なるときは"
+    "入らない）。"
     "checks=['overlap'] だけで呼ぶと、完全に覆われた text / math も overlap として出る"
     "（全件の検査では occluded）"
 )
@@ -504,7 +518,9 @@ TRAPS: list[str] = [
     "locked=true は人間がロックしたもの。force=true が無いときの扱いはメソッドで違う: "
     "update_objects・move_objects・api.apply_style は拒否して何も適用しない。"
     "order_objects（z 順と group）・api.arrange_objects・api.layout_objects はロック済みを除いて"
-    "続行する（ok が返り、除いた id は返らない）。delete_objects と order_objects の "
+    "続行する（ok が返る。グループに属さないロック済みの id は返らない。"
+    "api.arrange_objects / api.layout_objects で動かしたものと同じグループのロック済みは "
+    "group_members_left に出る）。delete_objects と order_objects の "
     "ungroup はロックを見ずに実行する（delete_objects に force は無い）",
     "キーは型ごとに違う。例えば arrow_size は line / arrow / connector にあるが "
     "rect には無い。この型に無いキーを送ると key_not_on_type で「持っている型」が返る",

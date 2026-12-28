@@ -178,6 +178,37 @@ def _check_range(key: str, value: float, prop: dict[str, Any]) -> FieldError | N
     return None
 
 
+#: 接続先のアンカー名を書くキーと、書ける名前の全部（接続先の種類との対応は api が見る）。
+ANCHOR_KEYS = frozenset({"source_anchor", "target_anchor", "p1_anchor", "p2_anchor"})
+ANCHOR_VALUES = (*schema.ANCHOR_NAMES["box"], "start", "end", *schema.SPECIAL_ANCHORS)
+
+#: 箱のアンカー名として書かれがちな名前 -> 正しい名前。
+_ANCHOR_ALIASES = {
+    alias: name
+    for name, aliases in {
+        "tl": "top_left left_top upper_left nw north_west northwest",
+        "tr": "top_right right_top upper_right ne north_east northeast",
+        "bl": "bottom_left left_bottom lower_left sw south_west southwest",
+        "br": "bottom_right right_bottom lower_right se south_east southeast",
+        "top": "top_center center_top top_middle middle_top upper_center upper n north",
+        "bottom": "bottom_center center_bottom bottom_middle middle_bottom lower_center"
+        " lower s south",
+        "left": "center_left left_center middle_left left_middle w west",
+        "right": "center_right right_center middle_right right_middle e east",
+        "center": "middle centre center_center middle_middle middle_center center_middle",
+    }.items()
+    for alias in aliases.split()
+}
+
+
+def anchor_alias(value: Any) -> str | None:
+    """書き間違いのアンカー名を箱のアンカー名にする。分からなければ None（曖昧一致はしない）。"""
+    if not isinstance(value, str):
+        return None
+    name = value.strip().lower().replace("-", "_").replace(" ", "_")
+    return name if name in schema.BOX_ANCHOR_FRACTIONS else _ANCHOR_ALIASES.get(name)
+
+
 def check_coordinate(key: str, value: Any) -> FieldError | None:
     """座標・移動量 1 個が有限の数で、絶対値が `COORDINATE_LIMIT` 以内かを確かめる。"""
     limits = {"minimum": -COORDINATE_LIMIT, "maximum": COORDINATE_LIMIT}
@@ -291,6 +322,15 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
             return None, None
         return None, _err("type_mismatch", key, f"{key} に null は指定できません")
 
+    if key in ANCHOR_KEYS and isinstance(value, str) and value not in ANCHOR_VALUES:
+        return None, _err(
+            "invalid_enum",
+            key,
+            f"{key} は {list(ANCHOR_VALUES)} のいずれかです（{value!r} が指定されました）",
+            allowed=list(ANCHOR_VALUES),
+            suggestion=anchor_alias(value),
+        )
+
     if kind in ("number",):
         if key in _COORDINATE_KEYS:
             error = check_coordinate(key, value)
@@ -393,10 +433,13 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
 def check_type_name(type_name: Any) -> FieldError | None:
     if not isinstance(type_name, str) or type_name not in OBJECT_REGISTRY:
         valid = sorted(OBJECT_REGISTRY)
+        # 型としては無い図形の名前（polygon / heatmap など）は、作り方の決まった型を返す。
+        named = "curve" if type_name in _CLOSED_SHAPES | _OPEN_SHAPES else None
+        named = "grid" if type_name in _GRID_SHAPES else named
         return FieldError(
             code="unknown_type",
             message=f"未知のオブジェクト型 {type_name!r}。有効なのは {valid} です",
-            extra={"allowed": valid, "suggestion": _suggest(str(type_name), valid)},
+            extra={"allowed": valid, "suggestion": named or _suggest(str(type_name), valid)},
         )
     return None
 
@@ -622,6 +665,8 @@ _ENUM_ALIASES = {
 
 
 def _enum_alias(key: str, value: Any) -> str | None:
+    if key in ANCHOR_KEYS:
+        return anchor_alias(value)
     return _ENUM_ALIASES.get((key, value)) if isinstance(value, str) else None
 
 
@@ -702,6 +747,11 @@ def _endpoint_alias_error(
         }
     else:
         error.extra["corrected_call"] = _item_call(type_name, item, obj_id)
+    dropped = sorted(k for k in values if k not in keys and k not in item)
+    if dropped:
+        call = error.extra["corrected_call"]
+        note = f"{dropped} は値かキーが不正なので、この案に含まれません"
+        call["note"] = f"{call['note']}。{note}" if "note" in call else note
     return set(keys), error
 
 
@@ -709,8 +759,31 @@ def _alias_side(key: str) -> int:
     return _END_POINT_ALIASES[key] if key in _END_POINT_ALIASES else int(key[1]) - 1
 
 
+def _center_companions(type_name: str, values: dict[str, Any]) -> tuple[set[str], dict[str, float]]:
+    """cx / cy と組で書かれる w / h・rx / ry・r を width / height にする。"""
+    used: set[str] = set()
+    mapped: dict[str, float] = {}
+    rules: list[tuple[str, tuple[str, ...], int]] = [
+        ("w", ("width",), 1),
+        ("h", ("height",), 1),
+        ("rx", ("width",), 2),
+        ("ry", ("height",), 2),
+    ]
+    if type_name == "ellipse":  # rect の r は角丸の半径かもしれない
+        rules.append(("r", ("width", "height"), 2))
+    for short, targets, factor in rules:
+        value = values.get(short)
+        if not (_is_number(value) and _finite(value) and value > 0):
+            continue
+        if any(t in values or t in mapped for t in targets):
+            continue
+        used.add(short)
+        mapped.update(dict.fromkeys(targets, float(value) * factor))
+    return used, mapped
+
+
 def _center_alias_error(
-    type_name: str, values: dict[str, Any], allowed: list[str], obj_id: int | None
+    type_name: str, values: dict[str, Any], allowed: list[str], obj: Any, obj_id: int | None
 ) -> tuple[set[str], FieldError | None]:
     """箱型の `cx` / `cy` は中心。`x` / `y` を勧めると黙ってずれるので `center` を示す。"""
     keys = [k for k in ("cx", "cy") if k in values]
@@ -725,12 +798,18 @@ def _center_alias_error(
         suggestion="center",
     )
     point = [values.get("cx"), values.get("cy")]
-    others = {k: v for k, v in values.items() if k not in keys}
+    used, mapped = _center_companions(type_name, values)
+    if used:
+        error.message += f"。{sorted(used)} は {sorted(mapped)} にします"
+    others = {k: v for k, v in values.items() if k not in keys and k not in used}
     if not set(others) & {"x", "y", "at", "anchor", "center", "points_px"} and all(
         check_coordinate("center", c) is None for c in point
     ):
-        error.extra["corrected_call"] = _item_call(type_name, {**others, "center": point}, obj_id)
-    return set(keys), error
+        fixed = {**others, **mapped, "center": point}
+        # 送って通らない案は付けない。
+        if not validate_item(type_name, fixed, obj=obj)[2]:
+            error.extra["corrected_call"] = _item_call(type_name, fixed, obj_id)
+    return set(keys) | used, error
 
 
 def validate_values(
@@ -760,12 +839,20 @@ def validate_values(
         editable if geometry == "box" else editable - set(schema.GEOMETRY_TRUTH_KEYS["box"])
     )
 
+    # エラーに載せる一覧には、プロパティではない配置・所属の指定も含める。
+    extra_keys = set(schema.placement_keys(type_name))
+    if "at" in extra_keys:
+        extra_keys.add("anchor")
+    if obj_id is None and geometry != "connector":
+        extra_keys |= {"group", "ref"}
+    reported = sorted(set(allowed) | extra_keys)
+
     coerced: dict[str, Any] = {}
     errors: list[FieldError] = []
 
-    handled, alias_error = _endpoint_alias_error(type_name, full, allowed, obj, obj_id)
+    handled, alias_error = _endpoint_alias_error(type_name, full, reported, obj, obj_id)
     if alias_error is None:
-        handled, alias_error = _center_alias_error(type_name, full, allowed, obj_id)
+        handled, alias_error = _center_alias_error(type_name, full, reported, obj, obj_id)
     if alias_error is not None:
         errors.append(alias_error)
 
@@ -778,6 +865,9 @@ def validate_values(
             if placement is not None:
                 errors.append(placement)
                 continue
+            if key in _POINTS_PX_ALIASES and type_name in schema.types_with_key("points"):
+                errors.append(_points_alias_error(type_name, key, full, reported, obj, obj_id))
+                continue
             owners = schema.types_with_key(key)
             label_key = _LINE_LABEL_KEYS.get(key)
             fixed = _TYPE_KEY_ALIASES.get((type_name, key))
@@ -786,7 +876,7 @@ def validate_values(
                     "key_not_on_type" if owners else "unknown_key",
                     key,
                     f"{type_name} に {key!r} はありません。{fixed[1]}",
-                    allowed=allowed,
+                    allowed=reported,
                 )
                 if owners:
                     error.extra["available_on"] = owners
@@ -804,7 +894,7 @@ def validate_values(
                         "key_not_on_type" if owners else "unknown_key",
                         key,
                         f"{type_name} に {key!r} はありません。{hint}",
-                        allowed=allowed,
+                        allowed=reported,
                         suggestion=target,
                     )
                 )
@@ -814,11 +904,11 @@ def validate_values(
                     "key_not_on_type" if owners else "unknown_key",
                     key,
                     f"{type_name} に {key!r} はありません。線が通る点は waypoints に書きます",
-                    allowed=allowed,
+                    allowed=reported,
                 )
                 errors.append(_waypoints_error(value, error, obj_id, waypoint_limit))
             elif key == "waypoints" and type_name in ("line", "arrow"):
-                errors.append(_line_waypoints_error(type_name, values, owners, allowed, obj_id))
+                errors.append(_line_waypoints_error(type_name, values, owners, reported, obj_id))
             elif owners and label_key in keys:
                 # 曖昧一致ではなく確定した対応。text を重ねる方向へ誘導しない。
                 hint = "（線の色は stroke）" if key == "color" else ""
@@ -829,7 +919,7 @@ def validate_values(
                         f"{type_name} に {key!r} はありません。線の説明文は別の text ではなく "
                         f"label に書きます（{key!r} に対応するのは {label_key!r}{hint}）",
                         available_on=owners,
-                        allowed=allowed,
+                        allowed=reported,
                         suggestion=label_key,
                     )
                 )
@@ -843,7 +933,7 @@ def validate_values(
                         key,
                         f"{type_name} に {key!r} はありません。{key!r} を持つのは {owners} です",
                         available_on=owners,
-                        allowed=allowed,
+                        allowed=reported,
                     )
                 )
             else:
@@ -852,11 +942,15 @@ def validate_values(
                         "unknown_key",
                         key,
                         f"{type_name} に {key!r} というプロパティはありません",
-                        allowed=allowed,
+                        allowed=reported,
                         suggestion=(
                             {"w": "width", "h": "height"}.get(key)
                             if key in ("w", "h") and geometry == "box"
-                            else None if key == "right" else _suggest(key, allowed)
+                            else (
+                                None
+                                if key == "right" or (geometry == "box" and key in _NO_SUGGEST)
+                                else _suggest(key, allowed)
+                            )
                         ),
                     )
                 )
@@ -924,10 +1018,14 @@ _POINTS_PX_CONFLICTS = frozenset(
     {"x", "y", "width", "height", "points", "rotation", "at", "anchor", "center"}
 )
 
+#: curve / freehand の `points_px` の別名。
+_POINTS_PX_ALIASES = frozenset({"vertices", "polygon", "path", "coordinates", "pts"})
+
+#: 箱型で、曖昧一致の候補（x / y になる）を出さないキー。
+_NO_SUGGEST = frozenset({"rx", "ry", "r", *_END_COORD_ALIASES})
+
 #: 箱型の配置指定キー。
 _PLACEMENT_KEYS = ("at", "anchor", "center")
-#: 箱のアンカー名として書き間違えやすい名前。
-_ANCHOR_ALIASES = {"top_left": "tl", "middle": "center"}
 
 
 class Placement(NamedTuple):
@@ -996,8 +1094,7 @@ def _placement_key_error(
         if geometry == "endpoints" and call:
             point, point_error = _coerce_point(key, value)
             if point_error is None:
-                name = _ANCHOR_ALIASES.get(anchor, anchor) if isinstance(anchor, str) else None
-                name = name if _is_box_anchor(name) else "center"
+                name = anchor if _is_box_anchor(anchor) else anchor_alias(anchor) or "center"
                 item = {"id": obj_id, "to": point, "anchor": name}
                 call["arguments"] = {"items": [item]}
                 call["note"] = "p1 と p2 が一緒に動きます"
@@ -1030,6 +1127,29 @@ def _placement_key_error(
                 error.extra["corrected_call"] = _item_call(type_name, {**others, **ends}, obj_id)
         return error
     return None
+
+
+def _points_alias_error(
+    type_name: str,
+    key: str,
+    values: dict[str, Any],
+    allowed: list[str],
+    obj: Any,
+    obj_id: int | None,
+) -> FieldError:
+    error = _err(
+        "unknown_key",
+        key,
+        f"{type_name} に {key!r} はありません。頂点（アートボード px）は points_px に書きます",
+        allowed=allowed,
+        suggestion="points_px",
+    )
+    if "points_px" not in values:
+        fixed = {k: v for k, v in values.items() if k != key}
+        fixed["points_px"] = values[key]
+        if not validate_item(type_name, fixed, obj=obj)[2]:
+            error.extra["corrected_call"] = _item_call(type_name, fixed, obj_id)
+    return error
 
 
 def _item_call(type_name: str, item: dict[str, Any], obj_id: int | None) -> dict[str, Any]:
@@ -1077,7 +1197,9 @@ def _px_points_item(
         return {**box, **keep, **turned}
     sx = sy = 0.0
     if "x" in values or "y" in values:
-        ox, oy = values.get("x", 0.0), values.get("y", 0.0)
+        # 更新で片方の軸だけなら、もう片方はいまの位置のまま。
+        ox = values.get("x", getattr(obj, "x", 0.0))
+        oy = values.get("y", getattr(obj, "y", 0.0))
         if check_coordinate("x", ox) or check_coordinate("y", oy):
             return None
         if not (abs(x0 - ox) <= 1 and abs(y0 - oy) <= 1):
@@ -1242,13 +1364,13 @@ def _box_placement(
 
     anchor = values.get("anchor", "center")
     if not _is_box_anchor(anchor):
-        alias = _ANCHOR_ALIASES.get(anchor) if isinstance(anchor, str) else None
+        alias = anchor_alias(anchor)
         error = _err(
             "invalid_enum",
             "anchor",
             f"anchor は {names} のいずれかです（{anchor!r} が指定されました）",
             allowed=names,
-            suggestion=alias or _suggest(str(anchor), names),
+            suggestion=alias,
         )
         if alias and has_at and not clash:
             error.extra["corrected_call"] = _item_call(
@@ -1329,7 +1451,7 @@ def validate_item(
                         if k != "points_px"
                         and (k not in _POINTS_PX_CONFLICTS or (k == "rotation" and not v))
                     }
-                    geometry = _px_points_item(usable, values, absolute=True)
+                    geometry = _px_points_item(usable, values, absolute=True, obj=obj)
                 if geometry is None:
                     error.message += _ambiguity(usable)
                 else:

@@ -137,6 +137,8 @@ def run_exec(
     # 失敗した exec が空の undo エントリを残さない。
     original_push = undo.push
     original_begin = undo.beginMacro
+    original_end = undo.endMacro
+    depth = 0  # exec の中で開いて、まだ閉じていないマクロの数
 
     def guarded_push(command: Any) -> None:
         macro.open()
@@ -146,11 +148,20 @@ def run_exec(
     # api / edit は push より先に自分のラベルで beginMacro するので、そこでも先に
     # 外側を開く（開かないと内側のラベルが履歴に残る）。
     def guarded_begin(text: str) -> None:
+        nonlocal depth
         macro.open()
         original_begin(text)
+        depth += 1
+
+    def guarded_end() -> None:
+        nonlocal depth
+        if depth > 0:  # 余分な endMacro で外側のマクロを閉じさせない
+            original_end()
+            depth -= 1
 
     undo.push = guarded_push  # type: ignore[method-assign]
     undo.beginMacro = guarded_begin  # type: ignore[method-assign]
+    undo.endMacro = guarded_end  # type: ignore[method-assign]
 
     previous_trace = sys.gettrace()
     deadline = time.monotonic() + timeout
@@ -189,6 +200,10 @@ def run_exec(
             "traceback": traceback.format_exc(),
         }
     finally:
+        # 例外で閉じ残ったマクロを閉じないと、人間の Ctrl+Z が効かなくなる。
+        while depth > 0:
+            guarded_end()
+        undo.endMacro = original_end  # type: ignore[method-assign]
         macro.close()
         undo.push = original_push  # type: ignore[method-assign]
         undo.beginMacro = original_begin  # type: ignore[method-assign]
