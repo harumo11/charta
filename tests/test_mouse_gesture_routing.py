@@ -828,8 +828,8 @@ def test_drawing_tool_double_click_after_a_select_tool_click(
     ]
     assert _open_editor(env, obj, math_opened, labels) == [kind]
     # 選択は、直前に何も押していないとき（プログラムで選択）と同じ結果になる。
-    if kind == "math":
-        expected = selected  # ダイアログを開くだけで選択は変えない
+    if kind == "math" and modifier == "ctrl":
+        expected = selected  # release はダイアログが受け取るので、Ctrl の反転は起きない
     elif modifier == "none":
         expected = {obj.id}
     elif before == "other":
@@ -843,6 +843,43 @@ def test_drawing_tool_double_click_after_a_select_tool_click(
     env.assert_idle()
     _leave_editor(env, obj)
     env.assert_next_drag_ok()
+
+
+@pytest.mark.parametrize("entered", [False, True], ids=["group", "entered"])
+def test_drawing_tool_double_click_selects_a_grouped_equation_like_a_click(
+    env: Env, monkeypatch: pytest.MonkeyPatch, entered: bool
+) -> None:
+    """数式のダイアログは release を受け取るので、開く前にクリックと同じ選択にする。
+
+    選択が別の図形に残ると、ダイアログを閉じた後の Delete がそちらを消す。
+    """
+    math_opened: list[Any] = []
+    monkeypatch.setattr(MathItem, "edit_latex", lambda self: math_opened.append(self.obj))
+    obj, p = _editor_setup(env, "math")
+    obj.group_id = env.other.group_id = 7
+    if entered:
+        env.scene.select_exactly([env.other])
+        assert env.scene.entered_group_id() == 7
+    else:
+        _click_alone(env, env.at(330, 330))
+        assert env.selected() == {env.rect.id}
+    env.tm.set_tool("rect")
+    index = env.stack.index()
+
+    handle, at = env.w.windowHandle(), env.win(p)
+    QApplication.setDoubleClickInterval(1)
+    QTest.qWait(20)
+    for index_, send in enumerate((QTest.mousePress, QTest.mouseRelease) * 2):
+        if index_ == 2:
+            QApplication.setDoubleClickInterval(100000)
+        send(handle, L, NO, at)
+        QApplication.processEvents()
+
+    assert math_opened == [obj]
+    assert env.selected() == ({obj.id} if entered else {obj.id, env.other.id})
+    assert env.scene.entered_group_id() == (7 if entered else None)
+    assert env.stack.index() == index
+    env.assert_idle()
 
 
 @pytest.mark.parametrize("x", [450, 375], ids=["midpoint", "beside"])

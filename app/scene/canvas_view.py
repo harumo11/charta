@@ -1494,6 +1494,7 @@ class CanvasView(QGraphicsView):
             hidden = self._pass_through_midpoint(event)
             if tm is not None and tm.current_tool() != "select":
                 self._remember_double_click_target(event)
+                self._select_dialog_target(event)
             super().mouseDoubleClickEvent(event)
             if hidden is not None and shiboken6.isValid(hidden) and hidden.scene() is not None:
                 hidden.owner.update_positions()
@@ -1592,6 +1593,29 @@ class CanvasView(QGraphicsView):
                 buttons=Qt.MouseButton.NoButton,
             )
         )
+
+    def _select_dialog_target(self, event: QMouseEvent) -> None:
+        """作図ツール用: ダイアログで編集を開く図形（数式）を、開く前に選択する。
+
+        ほかの型は release で選択が付くが、数式の release は LaTeX のダイアログが受け取る。
+        選択を変えないと、直前に選んだ別の図形にハンドルが出たままになり、ダイアログを
+        閉じた後の Delete がそちらを消す。Shift / Ctrl 付きは選択操作なので触らない。
+        """
+        if event.modifiers() & (
+            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        ):
+            return
+        target = self._double_click_target(event)
+        if getattr(target, "edit_latex", None) is None or target.isSelected():
+            return
+        scene = self.scene()
+        obj = target.obj
+        group_id = obj.group_id
+        if group_id is not None and scene.entered_group_id() != group_id:
+            # 入っていないグループのメンバーは、クリックと同じくグループ全体を選ぶ。
+            scene.select_exactly(scene.document.selectable_group_members(group_id))
+        else:
+            scene.select_exactly([obj])
 
     def _double_click_on_label(self, event: QMouseEvent) -> bool:
         """線のラベルの掴み用 item の上の左ダブルクリックなら、ラベル欄への移動を要求する。
