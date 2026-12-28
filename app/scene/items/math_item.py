@@ -10,6 +10,7 @@ SVG は `QSvgRenderer`（PySide6.QtSvg）で保持し、`paint` で `render()` �
 
 from __future__ import annotations
 
+import re
 import warnings
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +54,22 @@ def _cache_key(obj: BaseObject) -> tuple[str, float, str, str]:
     return _cache_key_for(obj.latex, obj.font_size, obj.color)
 
 
+_FIGURE_PATCH_RE = re.compile(r'<g id="patch_1">.*?</g>', re.DOTALL)
+
+
+def svg_for_qt(svg: str) -> str:
+    """matplotlib の数式 SVG を、`QSvgRenderer` に渡す形へ直す（PDF 書き出しの縁取り対策）。
+
+    Qt の PDF 出力は、線を持たないパスも既定の太さ 1 の黒い線で縁取る（画面・PNG では
+    描かれない）。matplotlib の SVG は図全体の背景矩形（塗りなし）を必ず含むので、PDF では
+    数式 1 個ごとに黒い枠が付き、文字にも縁が付いて太って見えていた。背景矩形を除き、
+    線の太さを 0 にして渡す。mathtext の罫線（分数の横線・根号）は塗りのパスなので消えない。
+    SVG 書き出し（`svg_exporter`）は元の文字列をそのまま入れ子にするので、ここは通らない。
+    """
+    svg = _FIGURE_PATCH_RE.sub("", svg, count=1)
+    return svg.replace("<svg ", '<svg stroke-width="0" ', 1)
+
+
 def _build_renderer(latex: str, font_size: float, color: str) -> tuple[QSvgRenderer, str]:
     """latex を検証レンダリングし (renderer, svg文字列) を返す。失敗時 MathRenderError。
 
@@ -61,7 +78,7 @@ def _build_renderer(latex: str, font_size: float, color: str) -> tuple[QSvgRende
     完結させる」性能特性は自然に保たれる。
     """
     svg = get_math_svg(latex, font_size, color)
-    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    renderer = QSvgRenderer(QByteArray(svg_for_qt(svg).encode("utf-8")))
     if not renderer.isValid():
         raise MathRenderError("QSvgRenderer failed to parse generated SVG")
     return renderer, svg

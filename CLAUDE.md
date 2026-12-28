@@ -255,6 +255,13 @@ Qt 検証結果（「## 4」）に基づき、形式ごとに経路を分ける�
 - `QPrinter(QPrinter.HighResolution)` + `setOutputFormat(PdfFormat)`、`QPainter(printer)` に対し `scene.render(painter)`。
 - 用紙サイズは `artboard.physical`（mm）から設定。`QPainter.Antialiasing` を有効化。
 - 数式（`QGraphicsSvgItem`）もこの経路でベクター保持される（検証済み）。
+  - **数式の SVG は `math_item.svg_for_qt` で直してから `QSvgRenderer` に渡す**（2026-12-28）。Qt の PDF 出力は、
+    線を持たないパスも既定の太さ 1 の黒い線で縁取る（画面・PNG では描かれない）。matplotlib の SVG は図全体の
+    背景矩形（塗りなし）を必ず含むので、PDF では数式 1 個ごとに黒い枠が付き、文字にも縁が付いて太っていた。
+    背景矩形を除き、線の太さを 0 にして渡す（画面のラスターは 1 画素も変わらない。分数の横線・根号は塗りの
+    パスなので残る）。SVG 書き出しは元の文字列を入れ子にするので通らない。**PDF の見た目は、ファイルを画像に
+    して確かめること**（`pdftoppm`。内容ストリームの命令を数えるだけでは、この種の縁取りは「塗り」として
+    出るので見分けにくい）。`tests/test_math_pdf_stroke.py` が固定する。
 - テキストはこの経路でベクター（フォント埋め込み or アウトライン）で出る。既定は**アウトライン化OFF**（テキストを編集可能なまま出力。Nature 等の投稿規定が "Text must remain editable—no outlining permitted" と編集可能テキストを要求するため、2026-08-02 ユーザー決定で ON→OFF に反転）。アウトライン化はフォント埋め込みを受け付けない入稿先向けのオプションとして残す。
 
 ### SVG（自前シリアライザ・`scene.render` は使わない）
