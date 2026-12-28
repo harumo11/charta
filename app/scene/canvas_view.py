@@ -1492,6 +1492,8 @@ class CanvasView(QGraphicsView):
             return
         if self._double_click_opens_editor(event):
             hidden = self._pass_through_midpoint(event)
+            if tm is not None and tm.current_tool() != "select":
+                self._remember_double_click_target(event)
             super().mouseDoubleClickEvent(event)
             if hidden is not None and shiboken6.isValid(hidden) and hidden.scene() is not None:
                 hidden.owner.update_positions()
@@ -1564,6 +1566,32 @@ class CanvasView(QGraphicsView):
             super().mousePressEvent(self._converted(event, QEvent.Type.MouseButtonPress))
             super().mouseReleaseEvent(self._converted(event, QEvent.Type.MouseButtonRelease))
         return top
+
+    def _remember_double_click_target(self, event: QMouseEvent) -> None:
+        """作図ツール用: これから開く item を Qt の「直前に掴んだ item」にする。
+
+        作図ツールの 1 回目の press は `ToolManager` が消費するので、Qt には選択ツールで
+        最後に押した item が残る。違う相手へのダブルクリックは Qt が press に格下げする
+        ため、先に 1 回押して離しておく。図形には右ボタンで配る（左ボタンだと Qt が選択を
+        変え、Ctrl の反転が打ち消される）。本文のエディタは右 press を受けないので左で配る。
+        release はボタンなしにして掴みを残さない。
+        """
+        button = (
+            Qt.MouseButton.RightButton
+            if self._active_text_edit_item() is None
+            else Qt.MouseButton.LeftButton
+        )
+        super().mousePressEvent(
+            self._converted(event, QEvent.Type.MouseButtonPress, button=button, buttons=button)
+        )
+        super().mouseReleaseEvent(
+            self._converted(
+                event,
+                QEvent.Type.MouseButtonRelease,
+                button=button,
+                buttons=Qt.MouseButton.NoButton,
+            )
+        )
 
     def _double_click_on_label(self, event: QMouseEvent) -> bool:
         """線のラベルの掴み用 item の上の左ダブルクリックなら、ラベル欄への移動を要求する。

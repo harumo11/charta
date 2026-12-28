@@ -753,6 +753,156 @@ def test_double_press_drag_with_a_drawing_tool_draws(env: Env, target: str) -> N
     env.assert_idle()
 
 
+# -- 選択ツールでクリックした後の、作図ツールのダブルクリック --------------------
+
+
+def _click_alone(e: Env, p: QPoint) -> None:
+    """次の press と合体しない単独のクリック。"""
+    QApplication.setDoubleClickInterval(0)
+    e.press(p)
+    e.release(p)
+    e.view.setFocus()
+
+
+def _open_editor(e: Env, obj: Any, math_opened: list[Any], labels: list[Any]) -> list[str]:
+    modes = [
+        name
+        for name, active in (
+            ("image", e.scene.active_crop_item()),
+            ("curve", e.scene.active_node_edit_item()),
+            ("text", e.scene.active_text_edit_item()),
+        )
+        if active is e.item(obj)
+    ]
+    if math_opened == [obj]:
+        modes.append("math")
+    if labels == [obj]:
+        modes.append("line")
+    return modes
+
+
+def _leave_editor(e: Env, obj: Any) -> None:
+    for name in ("cancel_crop", "cancel_node_edit", "cancel_text_edit"):
+        cancel = getattr(e.item(obj), name, None)
+        if cancel is not None:
+            cancel()
+
+
+@pytest.mark.parametrize("modifier", ["none", "ctrl"])
+@pytest.mark.parametrize("before", ["other", "self"])
+@pytest.mark.parametrize("kind", ["text", "image", "curve", "math", "line"])
+def test_drawing_tool_double_click_after_a_select_tool_click(
+    env: Env, monkeypatch: pytest.MonkeyPatch, kind: str, before: str, modifier: str
+) -> None:
+    if kind == "line" and modifier == "ctrl":
+        pytest.skip("線の Ctrl 付きはラベル欄を開かない")
+    math_opened: list[Any] = []
+    monkeypatch.setattr(MathItem, "edit_latex", lambda self: math_opened.append(self.obj))
+    obj, p = _editor_setup(env, kind)
+    labels: list[Any] = []
+    env.scene.label_edit_requested.connect(labels.append)
+    _click_alone(env, env.at(330, 330) if before == "other" else p)
+    selected = env.selected()
+    assert selected == {env.rect.id if before == "other" else obj.id}
+    env.tm.set_tool("rect")
+    index, count = env.stack.index(), len(env.d.objects)
+
+    mods = Qt.KeyboardModifier.ControlModifier if modifier == "ctrl" else NO
+    handle, at = env.w.windowHandle(), env.win(p)
+    log = _EventLog(env.view.viewport())
+    # 同じ位置を事前に押した場合に、1 回目の press がそれと合体しないようにする。
+    QApplication.setDoubleClickInterval(1)
+    QTest.qWait(20)
+    for index_, send in enumerate((QTest.mousePress, QTest.mouseRelease) * 2):
+        if index_ == 2:
+            QApplication.setDoubleClickInterval(100000)
+        send(handle, L, mods, at)
+        QApplication.processEvents()
+    env.view.viewport().removeEventFilter(log)
+
+    assert log.types == [
+        "MouseButtonPress",
+        "MouseButtonRelease",
+        "MouseButtonDblClick",
+        "MouseButtonRelease",
+    ]
+    assert _open_editor(env, obj, math_opened, labels) == [kind]
+    # 選択は、直前に何も押していないとき（プログラムで選択）と同じ結果になる。
+    if kind == "math":
+        expected = selected  # ダイアログを開くだけで選択は変えない
+    elif modifier == "none":
+        expected = {obj.id}
+    elif before == "other":
+        expected = {env.rect.id, obj.id}
+    else:
+        expected = set()  # Ctrl の反転
+    assert env.selected() == expected
+    assert env.stack.index() == index
+    assert len(env.d.objects) == count
+    assert env.mismatches() == []
+    env.assert_idle()
+    _leave_editor(env, obj)
+    env.assert_next_drag_ok()
+
+
+@pytest.mark.parametrize("x", [450, 375], ids=["midpoint", "beside"])
+@pytest.mark.parametrize("target", ["label", "text"])
+def test_drawing_tool_double_click_on_a_clicked_connector(env: Env, target: str, x: int) -> None:
+    conn = env.add(
+        ConnectorObject,
+        source_point=[300.0, 480.0],
+        target_point=[600.0, 480.0],
+        routing="straight",
+    )
+    text = None
+    if target == "text":
+        text = env.add(TextObject, x=350, y=460, width=140, height=40, text="abc")
+    labels: list[Any] = []
+    env.scene.label_edit_requested.connect(labels.append)
+    _click_alone(env, env.at(320, 480))
+    assert env.selected() == {conn.id}
+    env.tm.set_tool("rect")
+    index, count = env.stack.index(), len(env.d.objects)
+
+    types = env.double_press(env.at(x, 480))
+    env.release(env.at(x, 480))
+
+    assert types == ["MouseButtonPress", "MouseButtonRelease", "MouseButtonDblClick"]
+    if text is None:
+        assert labels == [conn]
+    else:
+        assert labels == []
+        assert env.scene.active_text_edit_item() is env.item(text)
+    assert env.stack.index() == index
+    assert len(env.d.objects) == count
+    assert env.mismatches() == []
+    env.assert_idle()
+    if text is not None:
+        _leave_editor(env, text)
+    env.assert_next_drag_ok()
+
+
+@pytest.mark.parametrize("before", ["none", "other"])
+def test_drawing_tool_double_click_in_the_text_editor_selects_a_word(env: Env, before: str) -> None:
+    text = env.add(TextObject, x=300, y=130, width=300, height=40, text="hello world")
+    item = env.item(text)
+    if before == "other":
+        _click_alone(env, env.at(330, 330))
+    env.tm.set_tool("rect")
+    item.begin_text_edit()
+    QApplication.processEvents()
+    count = len(env.d.objects)
+    p = env.at(315, 130 + text.height / 2)
+
+    env.double_press(p)
+    env.release(p)
+
+    assert env.scene.active_text_edit_item() is item
+    assert item._editor.textCursor().selectedText() == "hello"
+    assert len(env.d.objects) == count
+    assert env.scene.mouseGrabberItem() is None
+
+
 # -- その他 --------------------------------------------------------------------
 
 
