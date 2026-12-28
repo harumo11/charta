@@ -4,7 +4,7 @@ Qt の `QSvgGenerator` 経由の `scene.render()` は `QGraphicsSvgItem`・`QPix
 フォントで劣化/欠落を起こすため使わない（§4 の検証済み制約）。代わりに `Document`
 （モデル）を直接 z 順に走査し、種別ごとにネイティブ SVG 要素を組み立てる。
 
-対応種別: rect / ellipse / line / arrow / freehand / text / image / math / curve。
+対応種別: rect / ellipse / line / arrow / freehand / text / image / math / curve / grid。
 math（数式）は matplotlib が生成した SVG をそのまま入れ子 `<svg>` として挿入する
 ことでベクター保持する（§8「そのまま入れ子挿入」）。未対応種別は XML コメントとして
 安全にスキップし将来の拡張を妨げない（`SVG_RENDERERS` への `@register_svg_renderer`
@@ -32,6 +32,7 @@ from app.graphics.arrows import (
     open_segment_ends,
     triangle_points,
 )
+from app.graphics.grid import GridOp, crisp_fills, grid_ops
 from app.graphics.image_pipeline import processed_png_base64
 from app.graphics.polyline import Head, Point, arrow_axis, rounded_path, segments_to_svg_d
 from app.graphics.routing import (
@@ -605,6 +606,39 @@ _SvgRenderFn = Callable[[Document, BaseObject, bool], str]
 SVG_RENDERERS: dict[str, _SvgRenderFn] = {}
 
 
+def _grid_op(op: GridOp, crisp: bool, opacity: float) -> str:
+    """grid の描画手順 1 つを SVG にする。不透明度は要素ごと（Qt の合成と同じ）。"""
+    alpha = "" if opacity == 1.0 else f' opacity="{_fmt(opacity)}"'
+    if op.fill is not None:
+        paint = f"fill={quoteattr(op.fill)}"
+        if crisp:
+            paint += ' shape-rendering="crispEdges"'
+    else:
+        paint = f'fill="none" stroke={quoteattr(op.stroke)} stroke-width="{_fmt(op.stroke_width)}"'
+    if op.lines:
+        d = "".join(f"M{_fmt(a)} {_fmt(b)}L{_fmt(c)} {_fmt(e)}" for a, b, c, e in op.lines)
+        return f'<path d="{d}" {paint} stroke-linecap="square"{alpha}/>'
+    if op.radius > 0 or (op.overlapping and opacity != 1.0):
+        rx = f' rx="{_fmt(op.radius)}"' if op.radius > 0 else ""
+        rects = "".join(
+            f'<rect x="{_fmt(x0)}" y="{_fmt(y0)}" width="{_fmt(x1 - x0)}"'
+            f' height="{_fmt(y1 - y0)}"{rx}{alpha}/>'
+            for x0, y0, x1, y1 in op.rects
+        )
+        return f"<g {paint}>{rects}</g>"
+    # 絶対座標で書くので、隣り合う辺は同じ値に丸まる。はみ出し塗りの重なりは
+    # SVG 既定の fill-rule（nonzero）で害が無い。
+    d = "".join(
+        f"M{_fmt(x0)} {_fmt(y0)}H{_fmt(x1)}V{_fmt(y1)}H{_fmt(x0)}Z" for x0, y0, x1, y1 in op.rects
+    )
+    return f'<path d="{d}" {paint}{alpha}/>'
+
+
+def _render_grid(obj: BaseObject) -> str:
+    crisp = crisp_fills(obj, obj.rotation)
+    return "".join(_grid_op(op, crisp, obj.opacity) for op in grid_ops(obj, obj.width, obj.height))
+
+
 def register_svg_renderer(*type_names: str) -> Callable[[_SvgRenderFn], _SvgRenderFn]:
     """`type_names` それぞれに対して `SVG_RENDERERS` へ描画関数を登録するデコレータ。
 
@@ -671,6 +705,12 @@ def _render_connector_entry(document: Document, obj: BaseObject, outline_text: b
 @register_svg_renderer("curve")
 def _render_curve_entry(document: Document, obj: BaseObject, outline_text: bool) -> str:
     return _wrap_box(_render_curve(obj), obj)
+
+
+@register_svg_renderer("grid")
+def _render_grid_entry(document: Document, obj: BaseObject, outline_text: bool) -> str:
+    group = _group_open(obj.x, obj.y, obj.width, obj.height, obj.rotation, 1.0)
+    return group + _render_grid(obj) + "</g>"
 
 
 def _render_object(document: Document, obj: BaseObject, outline_text: bool) -> str:

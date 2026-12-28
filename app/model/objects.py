@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar
 
@@ -386,6 +387,64 @@ class CurveObject(BaseObject):
     # GEOMETRY はオーバーライドしない（既定 "box"）
 
 
+#: grid のセル数の上限。エージェントの検証だけが見る（読み込みでは切らない）。
+MAX_GRID_CELLS = 10_000
+
+#: セルの色。必ず `fullmatch` で使う（`$` は末尾の改行を許す）。
+_CELL_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def default_grid_cells() -> list[list[str | None]]:
+    """grid の既定のセル（3 x 3 の薄いグレー。省略しても不可視にならない）。"""
+    return [[DEFAULT_SHAPE_FILL] * 3 for _ in range(3)]
+
+
+def normalize_grid_cells(value: Any) -> list[list[str | None]]:
+    """手で書いた project.json の `cells` を矩形の行列にそろえた新しいリストで返す。
+
+    例外は投げない。行列にならなければ `[[None]]`。色でないセルは None、短い行は
+    None で埋める。セル数は切らない。
+    """
+    if not isinstance(value, list | tuple):
+        return [[None]]
+    rows = [list(row) if isinstance(row, list | tuple) else [] for row in value]
+    width = max((len(row) for row in rows), default=0)
+    if width == 0:
+        return [[None]]
+    return [
+        [c if isinstance(c, str) and _CELL_COLOR_RE.fullmatch(c) else None for c in row]
+        + [None] * (width - len(row))
+        for row in rows
+    ]
+
+
+@dataclass(kw_only=True)
+class GridObject(BaseObject):
+    """色のついたセルを rows x cols に並べる行列（1 オブジェクト）。
+
+    `cells[row][col]` の形が行数・列数を決める（None は塗りなし）。`cells` は
+    破壊的に書き換えず、必ず新しいリストで差し替える（undo が参照を持つ）。
+    `cell_*` はセル、`stroke` / `stroke_width` は rect の輪郭と同じ外枠。
+    """
+
+    type: str = "grid"
+    cells: list[list[str | None]] = field(default_factory=default_grid_cells)
+    cell_gap: float = 2.0
+    cell_radius: float = 0.0
+    cell_stroke: str | None = None
+    cell_stroke_width: float = 1.0
+    stroke: str | None = None
+    stroke_width: float = 2.0
+
+    TYPE: ClassVar[str] = "grid"
+
+    @classmethod
+    def _from_dict_own(cls, d: dict[str, Any]) -> BaseObject:
+        if "cells" in d:
+            d = {**d, "cells": normalize_grid_cells(d["cells"])}
+        return super()._from_dict_own(d)
+
+
 # --------------------------------------------------------------------------
 # レジストリ登録
 # --------------------------------------------------------------------------
@@ -399,6 +458,7 @@ register_object("text")(TextObject)
 register_object("math")(MathObject)
 register_object("connector")(ConnectorObject)
 register_object("curve")(CurveObject)
+register_object("grid")(GridObject)
 
 
 def new_object(type: str, id: int, **kwargs: Any) -> BaseObject:  # noqa: A002

@@ -66,16 +66,20 @@ def bridge_tools() -> dict[str, dict[str, Any]]:
     return tools
 
 
-def test_every_rpc_method_has_an_mcp_tool(bridge_tools: dict[str, dict[str, Any]]) -> None:
+def test_every_rpc_method_is_exposed_or_declared_api_only(
+    bridge_tools: dict[str, dict[str, Any]],
+) -> None:
     """RPC を足したのに MCP ラッパを書き忘れる、を検出する。
 
-    これが無いと、新メソッドは生 RPC / `charta_exec` からしか届かない状態で
-    「実装した」と誤認できてしまう。
+    ラッパを作らないメソッドは `MethodSpec.mcp_tool=None` で宣言する。宣言せずに
+    書き忘れても、宣言したままラッパを足し直しても失敗する。
     """
     exposed = {info["rpc"] for info in bridge_tools.values() if info["rpc"]}
     exposed |= {name for name in bridge_tools if name == "charta_exec"}
     missing = (available_methods() - {"ping"}) - exposed
-    assert not missing, f"MCP ツールが無い RPC メソッド: {sorted(missing)}"
+    assert missing == set(
+        agent_methods.API_ONLY_METHODS
+    ), f"MCP ツールの無い RPC と API_ONLY_METHODS の不一致: {sorted(missing)}"
 
 
 def test_every_mcp_tool_targets_a_real_method(bridge_tools: dict[str, dict[str, Any]]) -> None:
@@ -96,6 +100,7 @@ def test_renamed_tools_are_declared_here_and_in_the_spec(
         assert (
             tool in agent_methods.METHOD_SPECS[rpc].summary
         ), f"{rpc} の summary に MCP ツール名 {tool!r} が書かれていない"
+        assert agent_methods.METHOD_SPECS[rpc].mcp_tool == tool
 
 
 def test_wrapper_arguments_exist_on_the_real_method(
@@ -144,9 +149,13 @@ def test_wrapper_defaults_match_the_real_method(
 def test_the_new_agent_features_are_reachable_over_mcp(
     bridge_tools: dict[str, dict[str, Any]],
 ) -> None:
-    """2026-08-07 に足した 3 ツールが実際に橋を渡っていること。"""
-    for tool in ("critique", "layout_objects", "apply_style"):
-        assert tool in bridge_tools, f"{tool} の MCP ラッパが無い"
+    """2026-08-07 に足した 3 機能に届くこと（2 つは charta_exec 経由）。"""
+    assert "critique" in bridge_tools, "critique の MCP ラッパが無い"
+    source = _BRIDGE.read_text(encoding="utf-8")
+    instructions = source.split('INSTRUCTIONS = """', 1)[1].split('"""', 1)[0]
+    for name in ("layout_objects", "apply_style"):
+        assert name in agent_methods.API_ONLY_METHODS
+        assert f"api.{name}" in instructions, f"INSTRUCTIONS に api.{name} が無い"
 
 
 def test_render_canvas_and_critique_docstrings_list_every_diagnostic_code() -> None:

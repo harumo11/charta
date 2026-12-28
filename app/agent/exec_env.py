@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import io
+import json
+import numbers
 import sys
 import threading
 import time
@@ -160,6 +162,15 @@ def run_exec(
             "message": f"{exc.msg} (行 {exc.lineno})",
             "traceback": traceback.format_exc(limit=3),
         }
+    except AgentError as exc:
+        # errors / allowed / suggestion / corrected_call を失わせない。MCP ツールの
+        # 無いメソッドはここからしか呼べないので、直し方が届かなくなる。
+        error = {
+            "type": "AgentError",
+            "message": exc.message,
+            "traceback": traceback.format_exc(),
+            "detail": json.loads(json.dumps(exc.to_dict(), ensure_ascii=False, default=_plain)),
+        }
     except BaseException as exc:  # noqa: BLE001 - トレースバックをそのまま返すのが目的
         error = {
             "type": type(exc).__name__,
@@ -193,6 +204,15 @@ def run_exec(
         result["error"] = error
         raise AgentError("exec_failed", f"{error['type']}: {error['message']}", **result)
     return result
+
+
+def _plain(value: Any) -> Any:
+    """JSON にできない値の変換。NumPy の数値を文字列にしない（id が壊れるため）。"""
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        return float(value)
+    return str(value)
 
 
 def _clip(text: str) -> str:

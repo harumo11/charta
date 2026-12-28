@@ -639,7 +639,7 @@ def test_stroke_is_nullable_only_for_filled_shapes() -> None:
     stroke を null にすると「削除すべきものが図に残る」だけになる（すでに
     `visible` と `stroke_width=0` に "線を消す" 語彙がある）。P2契約 §担当C。
     """
-    nullable_types = ("rect", "ellipse", "curve")
+    nullable_types = ("rect", "ellipse", "curve", "grid")
     plain_types = ("line", "arrow", "freehand", "connector")
 
     for type_name in nullable_types:

@@ -26,7 +26,7 @@ from app.commands.commands import AddObjectCommand, SetGeometryCommand, SetPrope
 from app.graphics import curves
 from app.graphics.constraints import constrain_to_axis_or_diagonal
 from app.graphics.routing import Point
-from app.graphics.strokes import FILL_TYPES, is_stroked
+from app.graphics.strokes import is_stroked, is_unfilled
 from app.model.geometry import carried_waypoints
 from app.model.objects import (
     BaseObject,
@@ -358,10 +358,9 @@ class ToolManager(QObject):
     def _remember_style(self, obj: BaseObject) -> None:
         """obj の dataclass fields ∩ `_STYLE_KEYS` の現在値を type 別に記憶する。
 
-        塗りも線も無い完全に不可視な rect/ellipse/curve（`app.graphics.strokes.
-        FILL_TYPES` と同じ集合。`app.graphics.diagnostics`/`app.agent.diagnose`
-        もこれを唯一の真実源として import しており、二重管理を避けるためここも
-        同じ定数をそのまま import している）は記憶しない（レビュー finding #3）。
+        塗りも線も無い完全に不可視な rect/ellipse/curve（判定は `app.graphics.
+        strokes.is_unfilled` と `is_stroked`。`app.graphics.diagnostics` の
+        `invisible` と同じ述語を使い、二重管理を避ける）は記憶しない（レビュー finding #3）。
         矩形の既定が「線なし＋薄いグレー塗り」になったことで、パネルの塗り
         スウォッチで「なし」を選ぶ 1 操作だけで fill=None/stroke=None の完全
         不可視スタイルが記憶され、以後ずっと同種オブジェクトが見えないまま
@@ -369,7 +368,7 @@ class ToolManager(QObject):
         stroke=None だけを記憶すること自体は意図的な既存挙動（「塗りなしを
         作ると次も塗りなし」と同じ）なので、それは今までどおり残す。
         """
-        if obj.type in FILL_TYPES and getattr(obj, "fill", None) is None and not is_stroked(obj):
+        if is_unfilled(obj) and not is_stroked(obj):
             return
         style: dict[str, Any] = {
             f.name: getattr(obj, f.name) for f in dataclass_fields(obj) if f.name in _STYLE_KEYS

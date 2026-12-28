@@ -874,8 +874,9 @@ def test_return_values_are_documented_for_mcp():
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.FunctionDef)
     }
+    # arrange / layout には MCP ツールが無い（説明は METHOD_SPECS だけ）。
+    assert "waypoints_left" in docs["update_objects"]
     for tool in ("update_objects", "arrange_objects", "layout_objects"):
-        assert "waypoints_left" in docs[tool]
         assert any("waypoints_left" in n for n in methods.METHOD_SPECS[tool].notes)
     for tool in ("get_scene", "connect_objects", "create_objects"):
         assert "`route`" in docs[tool]

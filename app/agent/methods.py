@@ -62,6 +62,10 @@ class MethodSpec:
     notes: tuple[str, ...] = ()
     #: `charta_exec` だけ True（`AgentAPI` のメソッドではなく `AgentHost` が提供する）。
     host_only: bool = False
+    #: MCP のツール名。"" = メソッド名と同じ、None = MCP ツールは無い（charta_exec の api.* だけ）。
+    mcp_tool: str | None = ""
+    #: mcp_tool が None のとき、MCP ツールだけで済ませる方法（charta_exec が無効なときの代わり）。
+    alternative: str = ""
 
 
 def _reserved(name: str) -> tuple[str, ...]:
@@ -73,7 +77,7 @@ _CREATE_ITEM_FIELDS = (
         "type",
         "enum",
         True,
-        "rect/ellipse/line/arrow/freehand/text/math のいずれか。"
+        "rect/ellipse/line/arrow/freehand/curve/text/math/grid のいずれか。"
         "image は place_image、connector は connections（このメソッドの connections 引数）で作る",
     ),
     FieldSpec(
@@ -83,11 +87,32 @@ _CREATE_ITEM_FIELDS = (
         "同じ呼び出しの connections から source_ref/target_ref で参照するための任意の名前。"
         "呼び出し内で一意であること",
     ),
+    FieldSpec("points_px", "points", False, "curve / freehand の頂点（絶対アートボード px）"),
+    FieldSpec("center", "point", False, "箱型の中心 [cx, cy]（x / y と併用不可）"),
+    FieldSpec("at", "point", False, "箱型の anchor の点を置く [x, y]（x / y / center と併用不可）"),
+    FieldSpec(
+        "anchor",
+        "enum",
+        False,
+        "at に置く箱の点（tl top tr left center right bl bottom br）。at と組で書く",
+    ),
+    FieldSpec(
+        "group", "unknown", False, "新しいグループの名前（文字列）か、既存の group_id（整数）"
+    ),
 )
 
 _UPDATE_ITEM_FIELDS = (
     FieldSpec("id", "int_opt", False, "対象 1 件（ids と排他ではないが片方で足りる）"),
     FieldSpec("ids", "unknown", False, "対象を複数まとめて同じ変更をかけたいとき（[id, ...]）"),
+    FieldSpec("points_px", "points", False, "curve / freehand の頂点（絶対アートボード px）"),
+    FieldSpec("center", "point", False, "箱型の中心 [cx, cy]（x / y と併用不可）"),
+    FieldSpec("at", "point", False, "箱型の anchor の点を置く [x, y]（x / y / center と併用不可）"),
+    FieldSpec(
+        "anchor",
+        "enum",
+        False,
+        "at に置く箱の点（tl top tr left center right bl bottom br）。at と組で書く",
+    ),
 )
 
 _CONNECTION_ITEM_FIELDS = (
@@ -107,6 +132,12 @@ _CONNECTION_ITEM_FIELDS = (
         "create_objects の items で宣言した ref。"
         "connect_objects では使えない（既存同士専用のため）",
     ),
+    FieldSpec(
+        "group",
+        "unknown",
+        False,
+        "create_objects の connections でだけ使える。新しいグループの名前か、既存の group_id",
+    ),
 )
 
 _MOVE_ITEM_FIELDS = (
@@ -114,7 +145,12 @@ _MOVE_ITEM_FIELDS = (
     FieldSpec("dx", "number", False, "x 方向の移動量（to / relative と併用不可）"),
     FieldSpec("dy", "number", False, "y 方向の移動量（to / relative と併用不可）"),
     FieldSpec("to", "point", False, "絶対座標 [x, y]（dx/dy / relative と併用不可）"),
-    FieldSpec("anchor", "enum", False, "'top_left'（既定）か 'center'。to の基準点"),
+    FieldSpec(
+        "anchor",
+        "enum",
+        False,
+        "to に置く箱の点。'top_left'（既定）か tl top tr left center right bl bottom br",
+    ),
     FieldSpec(
         "relative",
         "unknown",
@@ -150,18 +186,29 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "type と method はどちらも省略可。両方省略すると object_types 全件 + "
             "methods 全件 + traps が返る",
             "未知の method 名は unknown_method + available + suggestion で返る",
+            'mcp_tool が null のメソッドに MCP ツールは無い。via が "charta_exec" なら '
+            "charta_exec の中で call の形で呼ぶ。via が null（charta_exec が無効）なら "
+            "alternative を使う。mcp_tool に名前があれば、それが MCP のツール名",
         ),
     ),
     "get_scene": MethodSpec(
         summary="存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 選択）。",
         example={"detail": "summary", "format": "outline"},
-        notes=('detail="full" のコネクタは、解いた経路の点列 route も返す',),
+        notes=(
+            'detail="full" のコネクタは、解いた経路の点列 route も返す',
+            'detail="full" の curve / freehand は、頂点の絶対座標 points_px も返す'
+            "（32 点を超えると省略）",
+        ),
     ),
     "get_svg": MethodSpec(
         summary="SVG テキストとしての「読める」ビュー（画像を含む図では巨大になりうる）。",
+        notes=("max_bytes（既定 100000）を超えるとエラー。画像は Base64 で入るので大きくなる",),
+        mcp_tool=None,
+        alternative="export_file(kind='svg') で書き出し、そのファイルを読む",
     ),
     "render": MethodSpec(
         summary="キャンバスを PNG にしてファイルパスを返す（MCP ツール名は render_canvas）。",
+        mcp_tool="render_canvas",
         example={"source": "artboard", "include": ["objects", "warnings"]},
         notes=(
             "既定の include は ['warnings'] のみ。id とピクセルの対応が要るときだけ "
@@ -183,6 +230,12 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "（part='label'）。相手が図形なら other_part は無い。other_part='line' は他の線で、"
             "relation='struck' は文字の上を線が通る、'covers' はラベルが線を隠す。"
             "other_part='label' は他のラベルで、1 組 1 件、id は奥の方",
+            "塗りなし（fill=null）の rect / ellipse は輪郭線だけとして扱う。強調の枠を他の"
+            "図形・画像の上に重ねても overlap は出ない（線が文字の上を通るときと、塗りのある"
+            "図形や画像が手前から枠線を隠すときは出る）。枠どうしの衝突も出ないので、塗りなしの"
+            "箱を並べた図は render_canvas でも確かめる。意図して重ねたものは "
+            "order_objects(action='group') で 1 つのグループにすると"
+            " overlap も occluded も出ない。",
             "ラベル同士の所見の案は、奥のラベルに置き場が無いと手前（other_id）のラベルを動かす",
             "ラベルの所見は、自分の線の近く（64px か箱の高さ以内）に、その所見を消せる位置が"
             "無いとき（線・ラベルとの重なりと small_text は、何にも掛からない位置が無いとき）は"
@@ -195,6 +248,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "または中央に置くとアートボードからはみ出すときは corrected_call が付かない"
             "（ラベル先を広げる・アートボード内へ移す・箱の幅を狭めて折り返すか、"
             "文字を短くする）",
+            "grid の上に置いた文字のあふれ（text_overflow）には corrected_call が付かない",
             "密な図では所見が多くなるので ids / checks で絞る",
             # 定数から組み立てる（2026-09-25 追加）: 診断コードが増えても
             # ここが手直し漏れで陳腐化しない（`app.graphics.diagnostics` は
@@ -234,6 +288,22 @@ METHOD_SPECS: dict[str, MethodSpec] = {
                     "width": 320,
                     "height": 220,
                 },
+                {
+                    "type": "curve",
+                    "points_px": [[700, 760], [1220, 760], [1120, 960], [800, 960]],
+                    "closed": True,
+                    "tension": 0,
+                    "fill": "#D9D9D9",
+                    "group": "enc",
+                },
+                {
+                    "type": "math",
+                    "latex": "\\frac{a}{b}",
+                    "font_size": 40,
+                    "center": [960, 860],
+                    "group": "enc",
+                },
+                {"type": "math", "latex": "d_k", "at": [300, 700], "anchor": "right"},
             ],
             "connections": [
                 {
@@ -255,6 +325,13 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "戻り値の connectors には、解いた経路の点列 route が入る",
             "connections の線が通る点は waypoints（[[x, y], ...]）で指定できる。"
             + schema._WAYPOINTS_NOTE,
+            schema._POINTS_PX_NOTE,
+            schema._CENTER_NOTE,
+            schema._GROUP_NOTE,
+            "新しいグループを作った場合は戻り値の groups に 名前 -> group_id が入る",
+            schema._GRID_NOTE,
+            'grid の例: {"type": "grid", "x": 100, "y": 100, '
+            '"cells": [["#1F3A5F", null], ["#FFFFFF", "#1F3A5F"]]}',
         ),
     ),
     "place_image": MethodSpec(
@@ -319,12 +396,19 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             reserved=_reserved("update_item"),
             note="id/ids 以外のキーはフラットに並べる（{id, set: {...}} 形は廃止）",
         ),
-        example={"items": [{"id": 7, "fill": "#ff0000"}]},
+        example={
+            "items": [
+                {"id": 7, "fill": "#ff0000"},
+                {"id": 8, "latex": "\\frac{a}{b}", "center": [400, 300]},
+            ]
+        },
         deprecated_aliases={"updates": "items"},
         notes=(
             "位置を変えたいなら move_objects のほうが確実（line/arrow でも正しく動く）",
             "x / y（line は p1 / p2）を書き換えてもコネクタの経由点は運ばない。"
             "取り残されたコネクタは waypoints_left に出る",
+            schema._POINTS_PX_NOTE,
+            schema._CENTER_NOTE,
         ),
     ),
     "move_objects": MethodSpec(
@@ -361,11 +445,21 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "duplicate_objects": MethodSpec(
         summary="オブジェクトを少しずらして複製する。",
+        notes=("グループは新しい共通の group_id になる。戻り値の created は ids と同じ順",),
+        mcp_tool=None,
+        alternative="get_scene(detail='full') の値から create_objects で作り直す"
+        "（画像は place_image。マスクは引き継げない）",
     ),
     "arrange_objects": MethodSpec(
         summary="整列（左/右/上/下/水平中央/垂直中央）または等間隔分布。",
         example={"ids": [7], "action": "center_v", "relative_to": 6},
+        mcp_tool=None,
+        alternative="move_objects の to / relative で動かす"
+        "（座標は get_scene の bbox から計算する）",
         notes=(
+            "action は left / right / top / bottom / center_h / center_v"
+            "（2 個以上。relative_to があれば 1 個から）/ distribute_h / distribute_v"
+            "（3 個以上）。コネクタは対象外",
             "relative_to に id を渡すと、その辺・中心を基準に ids を揃える"
             "（基準自身は動かない）。distribute_* との併用はエラー",
             "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
@@ -376,6 +470,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         summary="見た目キーの束を複数オブジェクトへ 1 undo ステップで配る"
         "（名前を付けて project.json に登録もできる）。",
         example={"ids": [7, 8], "style": {"stroke": "#1a2b3c", "stroke_width": 2.0}},
+        mcp_tool=None,
+        alternative="update_objects に ids を渡す（型ごとに持つキーだけ）。"
+        "名前付きの登録に代わりは無い",
         notes=(
             "束の指定は 3 形のいずれか 1 つ: "
             'style={...}（その場限り）/ style="登録名" / from_id=7（コピー）',
@@ -391,9 +488,14 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "layout_objects": MethodSpec(
         summary="行/列/グリッドに**座標を計算して**並べる"
-        "（arrange_objects は既にある箱を揃えるだけで座標を作らない）。",
+        "（api.arrange_objects は既にある箱を揃えるだけで座標を作らない）。",
         example={"ids": [3, 4, 5], "mode": "row", "gap": 60, "align": "center"},
+        mcp_tool=None,
+        alternative="move_objects の relative（side='right_of' / 'below' と gap）を"
+        "並べる順に続ける",
         notes=(
+            "mode は row / column / grid、align は start / center / end（交差軸方向の揃え）。"
+            "gap が主軸方向の間隔で、gap_y を省くと grid の行間にも gap を使う",
             "並ぶ順は ids に渡した順（空間順ではない）",
             "mode='grid' には columns が必須。列幅は各列の最大幅、行高は各行の最大高",
             "origin 省略時は対象全体の現在の外接矩形の左上から並べ直す",
@@ -407,6 +509,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "z 順と group は、force=true が無ければロック済みを除いて続行する"
             "（除いた id は返らない）",
             "ungroup はロックを見ずに解除する",
+            "これから作る図形は create_objects の group で作成時にグループ化できる",
         ),
     ),
     "set_artboard": MethodSpec(
@@ -441,6 +544,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "history": MethodSpec(
         summary="元に戻す/やり直す（MCP ツール名は undo_redo）。",
+        mcp_tool="undo_redo",
+        notes=(
+            "charta_exec の中で変更した後に api.history を呼んでも戻らない"
+            "（applied が空で ok は true）。実行が終わってから undo_redo で戻す",
+        ),
     ),
     "set_selection": MethodSpec(
         summary=(
@@ -479,6 +587,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
 }
 
+#: MCP ツールが無く、`charta_exec` の `api.<名前>` でだけ呼ぶメソッド。
+API_ONLY_METHODS: tuple[str, ...] = tuple(
+    sorted(name for name, spec in METHOD_SPECS.items() if spec.mcp_tool is None)
+)
+
 
 def deprecated_params(method: str) -> frozenset[str]:
     """`method` の廃止された引数名（`renamed_argument` のトラップとして残っている）。"""
@@ -487,7 +600,10 @@ def deprecated_params(method: str) -> frozenset[str]:
 
 
 def describe_methods(
-    signatures: dict[str, list[dict[str, Any]]], only: str | None = None
+    signatures: dict[str, list[dict[str, Any]]],
+    only: str | None = None,
+    *,
+    exec_enabled: bool = True,
 ) -> dict[str, Any]:
     """`METHOD_SPECS` を機械可読な dict にする。
 
@@ -495,6 +611,7 @@ def describe_methods(
     （`host_only` のメソッドにはキーが無い。`AgentAPI` のメソッドではないため）。
     `only` を指定すると 1 件に絞る。存在しない名前は `KeyError` を投げる
     （呼び出し側でエージェント向けのエラー `unknown_method` に変換すること）。
+    `exec_enabled` が False なら、MCP ツールの無いメソッドの `via` は None になる。
     """
     if only is not None and only not in METHOD_SPECS:
         raise KeyError(only)
@@ -508,6 +625,16 @@ def describe_methods(
             "host_only": spec.host_only,
             "params": signatures.get(name),
         }
+        # ツール名が同じメソッドには何も足さない（スキーマを太らせないため）。
+        if spec.mcp_tool:
+            entry["mcp_tool"] = spec.mcp_tool
+        elif spec.mcp_tool is None:
+            entry["mcp_tool"] = None
+            entry["via"] = "charta_exec" if exec_enabled else None
+            entry["call"] = f"api.{name}(...)"
+            entry["alternative"] = spec.alternative
+        if name == "charta_exec":
+            entry["api_only_methods"] = list(API_ONLY_METHODS)
         if spec.batch is not None:
             entry["batch"] = {
                 "param": spec.batch.param,

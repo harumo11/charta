@@ -123,6 +123,7 @@ _OBJECT_KWARGS: dict[str, dict[str, Any]] = {
         source_id=None, target_id=None, source_point=[0.0, 0.0], target_point=[50.0, 50.0]
     ),
     "curve": dict(x=0, y=0, width=10, height=10, points=[[0, 0], [0.5, 1], [1, 0]]),
+    "grid": dict(x=0.0, y=0.0, width=60.0, height=40.0),
 }
 _OBJECT_TYPES: tuple[str, ...] = tuple(_OBJECT_KWARGS)
 # 線の 3 型はラベルがあるときだけ行（ステッパー・フォント・B/I トグル・色 2 個・

@@ -15,6 +15,8 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 
+from app.graphics.boxes import rotate_point
+
 Point = tuple[float, float]
 CubicSegment = tuple[Point, Point, Point]  # (c1, c2, end)
 
@@ -50,6 +52,39 @@ def normalize_points(
         ny = (y - min_y) / height if bbox_h >= _MIN_DIMENSION else 0.0
         normalized.append([nx, ny])
     return (min_x, min_y, width, height, normalized)
+
+
+def fit_points(
+    points: Sequence[Sequence[float]], rotation: float = 0.0
+) -> tuple[float, float, float, float, list[list[float]]]:
+    """絶対座標の点列を、`rotation` 度の箱の (x, y, width, height, 正規化点列) にする。
+
+    `absolute_points` で戻すと、頂点は与えた座標に一致する。`normalize_points` と違い、
+    1px 未満の辺も正規化値を残す（往復を崩さないため。寸法の下限は `_MIN_DIMENSION`）。
+    """
+    local = [rotate_point((float(p[0]), float(p[1])), (0.0, 0.0), -rotation) for p in points]
+    x0, y0 = min(p[0] for p in local), min(p[1] for p in local)
+    w = max(max(p[0] for p in local) - x0, _MIN_DIMENSION)
+    h = max(max(p[1] for p in local) - y0, _MIN_DIMENSION)
+    # 箱は自分の中心まわりに回転するので、回転前の中心だけを回して戻す。
+    cx, cy = rotate_point((x0 + w / 2.0, y0 + h / 2.0), (0.0, 0.0), rotation)
+    normalized = [[(x - x0) / w, (y - y0) / h] for x, y in local]
+    return (cx - w / 2.0, cy - h / 2.0, w, h, normalized)
+
+
+def absolute_points(
+    points: Sequence[Sequence[float]],
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    rotation: float = 0.0,
+) -> list[list[float]]:
+    """`fit_points` の逆。正規化点列が実際に描かれる絶対座標を返す。"""
+    center = (x + width / 2.0, y + height / 2.0)
+    return [
+        list(rotate_point((x + nx * width, y + ny * height), center, rotation)) for nx, ny in points
+    ]
 
 
 def local_points(points: list[list[float]], width: float, height: float) -> list[Point]:

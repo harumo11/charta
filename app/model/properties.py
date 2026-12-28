@@ -495,6 +495,36 @@ _CURVE_PROPS = _compose(
     appearance=_FILL + _stroke_specs(nullable=True),
 )
 
+# cells はパネルに出さない（curve の points と同じ扱い）。stroke は外枠。
+_GRID_PROPS = _compose(
+    geometry=_BOX_GEOMETRY
+    + [
+        PropSpec(key="cell_gap", label="すき間", kind="number", minimum=0.0, group=GROUP_GEOMETRY),
+        PropSpec(
+            key="cell_radius", label="セル角丸", kind="number", minimum=0.0, group=GROUP_GEOMETRY
+        ),
+    ],
+    content=[],
+    appearance=[
+        PropSpec(key="cell_stroke", label="セル線色", kind="color_opt", group=GROUP_APPEARANCE),
+        PropSpec(
+            key="cell_stroke_width",
+            label="セル線幅",
+            kind="number",
+            minimum=0.0,
+            group=GROUP_APPEARANCE,
+        ),
+        PropSpec(key="stroke", label="枠線色", kind="color_opt", group=GROUP_APPEARANCE),
+        PropSpec(
+            key="stroke_width",
+            label="枠線幅",
+            kind="number",
+            minimum=0.0,
+            group=GROUP_APPEARANCE,
+        ),
+    ],
+)
+
 PROPERTIES: dict[str, list[PropSpec]] = {
     "rect": _RECT_PROPS,
     "ellipse": _ELLIPSE_PROPS,
@@ -507,4 +537,5 @@ PROPERTIES: dict[str, list[PropSpec]] = {
     "math": _MATH_PROPS,
     "connector": _CONNECTOR_PROPS,
     "curve": _CURVE_PROPS,
+    "grid": _GRID_PROPS,
 }

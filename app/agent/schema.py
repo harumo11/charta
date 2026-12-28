@@ -20,7 +20,13 @@ from typing import Any
 
 from app.model import styles
 from app.model.document import Document, px_from_mm
-from app.model.objects import MAX_WAYPOINTS, OBJECT_REGISTRY, BaseObject, new_object
+from app.model.objects import (
+    MAX_GRID_CELLS,
+    MAX_WAYPOINTS,
+    OBJECT_REGISTRY,
+    BaseObject,
+    new_object,
+)
 from app.model.properties import PROPERTIES, PropSpec
 
 #: このスキーマ自体の版。互換性のない変更を入れたら上げる。
@@ -45,11 +51,13 @@ TOOL_ONLY_KEYS: dict[str, str] = {
 #: が恒久的に守る（将来 add-object-type で型を足して衝突したら落ちる）。
 #: `id` / `type` は実フィールドだが READ_ONLY_KEYS なので editable には現れない。
 RESERVED_KEYS: dict[str, frozenset[str]] = {
-    "create_item": frozenset({"type", "ref"}),
-    "update_item": frozenset({"id", "ids"}),
+    # points_px / at / anchor / center / group はプロパティではなく配置・所属の指定
+    # （検証で x/y/width/height/points・group_id に変わる）。
+    "create_item": frozenset({"type", "ref", "points_px", "at", "anchor", "center", "group"}),
+    "update_item": frozenset({"id", "ids", "points_px", "at", "anchor", "center"}),
     # source_id / target_id は connector の実プロパティなので予約しない
     # （そのまま validate_values に流れるべき）。予約するのは *_ref だけ。
-    "connection_item": frozenset({"source_ref", "target_ref"}),
+    "connection_item": frozenset({"source_ref", "target_ref", "group"}),
     "move_item": frozenset({"id", "dx", "dy", "to", "anchor", "relative"}),
 }
 
@@ -75,6 +83,10 @@ ANCHOR_NAMES: dict[str, tuple[str, ...]] = {
     "box": ("tl", "top", "tr", "left", "center", "right", "bl", "bottom", "br"),
     "endpoints": ("start", "center", "end"),
 }
+#: 箱のアンカー名 -> 箱に対する割合 (fx, fy)。並びは左上から行ごと。
+BOX_ANCHOR_FRACTIONS: dict[str, tuple[float, float]] = {
+    name: (i % 3 / 2, i // 3 / 2) for i, name in enumerate(ANCHOR_NAMES["box"])
+}
 #: 幾何種別を問わず使える特殊アンカー。
 SPECIAL_ANCHORS: tuple[str, ...] = ("nearest",)
 
@@ -90,6 +102,7 @@ _ANNOTATION_KINDS: dict[str, str] = {
     "list[float]": "point",
     "list[float] | None": "rect4",
     "list[list[float]]": "points",
+    "list[list[str | None]]": "cell_grid",
 }
 
 #: 別オブジェクトの id を指すキー（kind を object_ref に上書きする）。
@@ -134,15 +147,62 @@ _WAYPOINTS_NOTE = (
     "[] で解除して自動の経路に戻す"
 )
 
+#: 絶対座標の頂点・中心指定・作成時のグループの説明（methods.py はこれを参照し、
+#: tools/charta_mcp.py は同じ文面を持つ）。
+_POINTS_PX_NOTE = (
+    "points_px は curve / freehand の頂点 [[x, y], ...]（絶対アートボード px）。"
+    "x / y / width / height / points はサーバが計算するので一緒に書かない。"
+    "多角形・台形は type=curve に closed=true・tension=0"
+    "（角ばった直線。0.5 は滑らかな曲線）で作る。"
+    "塗りだけなら角は尖り、線の角は線幅の半分だけ丸い。最初の点を最後に繰り返さなくてよい。"
+    "回転した図形に書いても、点は指定した位置に描かれる"
+)
+_CENTER_NOTE = (
+    "center は箱型（rect / ellipse / text / math / curve / freehand / grid。"
+    "image は update_objects で）"
+    "の中心 [cx, cy]。大きさを省いた text / math も、採寸した後で中心を合わせるので、"
+    "作ってから動かす必要がない。x / y とは一緒に書けない。"
+    "update_objects では latex や font_size の変更で箱の大きさが変わっても中心がそこに来る。"
+    "text は後で伸びたときも中心を保つなら align='center' にする。"
+    "中心以外の点で合わせるなら at: [x, y] と anchor"
+    "（tl top tr left center right bl bottom br。回転前の箱の点）を書く。"
+    "center は anchor='center' の短い形"
+)
+_GROUP_NOTE = (
+    "group は、同じ名前（文字列）を付けた items / connections を 1 つの新しいグループにする"
+    "（2 つ以上。戻り値の groups に 名前 -> group_id）。"
+    "整数を渡すと既存の group_id に加わる（200 件を超えて呼び出しを分けるとき）。"
+    "同じグループの中の重なりと遮蔽は critique が報告しないので、"
+    "わざと重ねた要素だけに付ける（パネル全体に付けると本当の重なりも報告されなくなる）"
+)
+
+#: grid のセルの説明（methods.py はこれを参照し、tools/charta_mcp.py は同じ文面を持つ）。
+_GRID_NOTE = (
+    "cells は [[行], ...]（行 → 列の順。各要素は '#rrggbb' か null = 塗りなし。"
+    "全行同じ長さ、合計 10000 セルまで）。"
+    "行列・ヒートマップ・表の下地は rect を並べず grid 1 個で作る。"
+    "cell_stroke は全セルの線、stroke は外枠。数値は grid より手前に text を重ねる。"
+    "行 r・列 c（0 始まり）のセルの箱は、px = (width + cell_gap) / cols、"
+    "py = (height + cell_gap) / rows として "
+    "[x + c*px, y + r*py, px - cell_gap, py - cell_gap]"
+    "（rotation 0。cell_gap がセルに対して極端に大きいときだけ縮む）。"
+    "text をこの箱に置き align='center', valign='middle' にする"
+)
+
 #: 個別に補うキー注記（エージェントが最も間違えやすい箇所）。
 _KEY_NOTES: dict[str, str] = {
     "fill": "null = 塗りなし",
-    "stroke": "null = 線なし（rect/ellipse/curve のみ）",
+    "stroke": "null = 線なし（rect/ellipse/curve/grid のみ）。grid では外枠",
+    "cells": _GRID_NOTE,
+    "cell_gap": "セルの間のすき間(px)。大きさを変えても伸縮しない",
+    "cell_radius": "セルの角丸(px)。セルの半分で頭打ち",
+    "cell_stroke": "セルの線の色。null = なし。null のセルにも線を引く",
     "stroke_width": "0 = 線なし（画面・SVG ともに描かない）",
     "mask_color": "null = 透明 = 対象外領域を切り抜く",
     "crop": "[x, y, w, h]（元画像座標）または null",
     "points": "[[x, y], ...] 箱（x / y / width / height）に対する 0〜1 の正規化座標"
-    "（[0, 0] = 左上、[1, 1] = 右下）。アートボード px ではない",
+    "（[0, 0] = 左上、[1, 1] = 右下）。アートボード px ではない。"
+    "アートボード px で書くなら points_px",
     "waypoints": _WAYPOINTS_NOTE,
     "z": "配列順から導出される派生キャッシュ。書いてはいけない（order_objects を使う）",
     "source_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
@@ -264,6 +324,8 @@ def _field_to_property(key: str, annotation: str, default: Any, geometry: str) -
         prop["nullable"] = True
     if key == "waypoints":
         prop["max_items"] = MAX_WAYPOINTS
+    elif key == "cells":
+        prop["max_items"] = MAX_GRID_CELLS
     note = _note_for(key, geometry)
     if note:
         prop["note"] = note
@@ -332,6 +394,22 @@ def types_with_key(key: str) -> list[str]:
     return sorted(name for name in OBJECT_REGISTRY if key in editable_keys(name))
 
 
+def placement_keys(type_name: str) -> dict[str, str]:
+    """その型を `create_objects` で作るときに使える配置指定キー -> 説明。
+
+    image は作成が `place_image`（x / y が中心）なので載せない（`update_objects` の
+    `center` は使える。`_CENTER_NOTE` に書いてある）。
+    """
+    keys: dict[str, str] = {}
+    # 型ごとに繰り返すので 1 行にする（全文はメソッドの notes にある）。
+    if type_name in types_with_key("points"):
+        keys["points_px"] = "頂点 [[x, y], ...]（絶対アートボード px）。位置・大きさは点から決まる"
+    if OBJECT_REGISTRY[type_name].GEOMETRY == "box" and type_name not in _CREATE_TOOLS:
+        keys["center"] = "箱の中心 [cx, cy]（x / y の代わり。採寸の後で合わせる）"
+        keys["at"] = "anchor で選ぶ箱の点を置く [x, y]（anchor が必須）"
+    return keys
+
+
 def _coverage() -> dict[str, dict[str, list[str]]]:
     """`PROPERTIES` が覆っていないキーの一覧（型追加時の記述漏れを可視化する診断）。"""
     result: dict[str, dict[str, list[str]]] = {}
@@ -367,28 +445,40 @@ TRAPS: list[str] = [
     "connector の端は座標ではなく source_id / target_id + アンカーで決まる"
     "（connect_objects で作る）。途中で通る点だけは waypoints（絶対座標）で指定できる",
     "z 順は get_scene の配列順。z フィールドは派生キャッシュで書いてはいけない",
-    "色は厳密に '#rrggbb'（7文字）。rect/ellipse/curve の fill・stroke、text の "
+    "多角形・台形という型は無い。curve に points_px（絶対座標の頂点）・closed=true・"
+    "tension=0 を指定して作る",
+    "箱型を中心で置くなら x / y の代わりに center=[cx, cy]（大きさを省いた text / math も"
+    "採寸後に中心が合う）。中心以外の点は at=[x, y] と anchor（left / right など）",
+    "色は厳密に '#rrggbb'（7文字）。rect/ellipse/curve の fill・stroke、grid の stroke・"
+    "cell_stroke と cells の各要素、text の "
     "background、image の mask_color は null 可（null の mask_color は対象外を切り抜く。"
     "fill/stroke の null は塗り/線なし、background の null は背景なし）。"
     "line/arrow/freehand/connector の stroke は null 不可（消すには stroke_width を 0 にする）",
     "opacity は 0.0-1.0（パーセントではない）",
     "math は matplotlib mathtext（LaTeX のサブセット）。\\usepackage 不可・日本語不可",
-    "text は width / height を省略するとサーバが内容に合わせて採寸する",
+    "text は width / height を省略するとサーバが内容に合わせて採寸する。grid は省くと"
+    "セルが 24px 角（片方だけ省くと正方形のセルになるように決める）",
+    "行列・ヒートマップ・表の下地は rect を並べず grid 1 個で作る"
+    "（cells = 行の配列、色か null）。数値は text を重ねる",
     "rect / ellipse の既定は塗りあり（薄いグレー）・線なし。fill を明示的に null にし、"
     "かつ線も無い（stroke が null または stroke_width<=0）状態にすると完全に不可視になる"
     "（エラーにはならないが critique の invisible が検出する）。"
-    "width > 0 かつ height > 0 でないと不可視になるのも同様（エラーにはならない）",
+    "width > 0 かつ height > 0 でないと不可視になるのも同様（エラーにはならない）。"
+    "画像や図形の上に枠だけを重ねるときは fill を null、stroke を色にする"
+    "（critique の overlap は出ない）",
     "locked=true は人間がロックしたもの。force=true が無いときの扱いはメソッドで違う: "
-    "update_objects・apply_style・move_objects は拒否して何も適用しない。"
-    "arrange_objects・layout_objects・order_objects（z 順と group）はロック済みを除いて"
+    "update_objects・move_objects・api.apply_style は拒否して何も適用しない。"
+    "order_objects（z 順と group）・api.arrange_objects・api.layout_objects はロック済みを除いて"
     "続行する（ok が返り、除いた id は返らない）。delete_objects と order_objects の "
     "ungroup はロックを見ずに実行する（delete_objects に force は無い）",
     "キーは型ごとに違う。例えば arrow_size は line / arrow / connector にあるが "
     "rect には無い。この型に無いキーを送ると key_not_on_type で「持っている型」が返る",
     "矩形の中にラベルを置くときは、text を矩形と同じ box（x/y/width/height）に置いて "
     "align='center' + valign='middle' にする（楕円でも同じ）。y を手計算する必要はない",
-    "既存オブジェクトを別のオブジェクト基準で揃えるなら "
-    "arrange_objects(ids=[...], action='center_v', relative_to=<基準id>)。基準は動かない",
+    "既存オブジェクトを別のオブジェクトの中央に置くなら move_objects の "
+    "relative={'to': <基準id>, 'side': 'inside', 'align': 'center'}（縦横とも中央）。"
+    "片方の軸だけそろえるなら charta_exec の中で "
+    "api.arrange_objects([...], 'center_v', relative_to=<基準id>)。基準は動かない",
     "全バッチメソッドの配列引数は items で、要素はフラット。引数形を忘れたら "
     "describe_schema(method='create_objects') で引ける",
     "「作る → つなぐ」は create_objects の items に ref を付け、"
@@ -430,6 +520,7 @@ def describe_schema(document: Document, type_name: str | None = None) -> dict[st
             # rect/ellipse は fill/stroke）ので、混在配布の前にここを見ると
             # skipped になるキーが事前に判る。
             "style_keys": list(styles.style_keys_for(name)),
+            "placement_keys": placement_keys(name),
             "properties": properties_for(name),
         }
         if name in _CREATE_TOOLS:

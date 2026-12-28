@@ -12,7 +12,7 @@ import pytest
 from app.agent import diagnose
 from app.graphics import diagnostics as dx
 from app.model.document import Document
-from app.model.objects import new_object
+from app.model.objects import DEFAULT_SHAPE_FILL, new_object
 
 
 def _snapshot(*objects: dx.ObjectSnapshot, background: str = "#ffffff", width_mm: float = 170.0):
@@ -39,6 +39,9 @@ def _obj(oid: int, type_name: str = "rect", **kwargs) -> dx.ObjectSnapshot:
         "visible": True,
         "z_index": oid,
     }
+    if type_name in ("rect", "ellipse"):
+        # 実際の図形の既定（塗りあり）に合わせる。塗りなしは overlap の判定が別になる。
+        defaults["fill"] = DEFAULT_SHAPE_FILL
     defaults.update(kwargs)
     return dx.ObjectSnapshot(**defaults)
 

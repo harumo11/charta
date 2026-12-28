@@ -30,9 +30,10 @@ import numpy as np
 from app.graphics import boxes as bx
 from app.graphics import diagnostics, legibility
 from app.graphics.avoid import collect_obstacles
+from app.graphics.grid import is_cell_color, is_cell_stroked, rows_of
 from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import _model_anchor_sets, connector_path, connector_route
-from app.graphics.strokes import FILL_TYPES, is_stroked
+from app.graphics.strokes import FILL_TYPES, is_stroked, is_unfilled
 from app.model.geometry import translate_geom
 from app.model.objects import binding_slots
 
@@ -80,7 +81,9 @@ _TEXTUAL_TYPES = frozenset({"text", "math"})
 _LINE_LABEL_TYPES = frozenset({"line", "arrow", "connector"})
 #: `update_objects` で width/height を直接書ける型（幾何が box のもの）。
 #: line/arrow は p1/p2、connector はアンカーが真実源なので縮められない。
-_RESIZABLE_TYPES = frozenset({"rect", "ellipse", "image", "text", "math", "freehand", "curve"})
+_RESIZABLE_TYPES = frozenset(
+    {"rect", "ellipse", "image", "text", "math", "freehand", "curve", "grid"}
+)
 
 
 def _text_sizes(
@@ -238,7 +241,20 @@ def _object_snapshot(
             waypoint_route = _WaypointRoute(document, obj)
     # 経路を使う検査が無く、呼び出し側も解いていなければ、端点だけを解く。
     use_route = measure_labels or measure_routes or obj.id in routes
+    # 線（stroke / stroke_width）を写す型。grid の stroke は外枠。
+    framed = obj.type in FILL_TYPES or obj.type == "grid"
+    grid: dict[str, Any] = {}
+    if obj.type == "grid":
+        grid = {
+            "cells": tuple(
+                tuple(c if is_cell_color(c) else None for c in row) for row in rows_of(obj.cells)
+            ),
+            "cell_gap": float(obj.cell_gap),
+            "cell_radius": float(obj.cell_radius),
+            "cell_stroked": is_cell_stroked(obj),
+        }
     return diagnostics.ObjectSnapshot(
+        **grid,
         id=obj.id,
         type=obj.type,
         name=obj.name,
@@ -249,8 +265,8 @@ def _object_snapshot(
         z_index=z_index,
         group_id=getattr(obj, "group_id", None),
         fill=getattr(obj, "fill", None) if obj.type in FILL_TYPES else None,
-        stroke=getattr(obj, "stroke", None) if obj.type in FILL_TYPES else None,
-        stroke_width=(float(getattr(obj, "stroke_width", 0.0)) if obj.type in FILL_TYPES else 0.0),
+        stroke=getattr(obj, "stroke", None) if framed else None,
+        stroke_width=float(getattr(obj, "stroke_width", 0.0)) if framed else 0.0,
         color=getattr(obj, "color", None) if obj.type in _TEXTUAL_TYPES else None,
         background=getattr(obj, "background", None) if obj.type == "text" else None,
         has_alpha=bool(getattr(obj, "has_alpha", False)),
@@ -282,6 +298,19 @@ def _object_snapshot(
     )
 
 
+def _needs_text_metrics(document: Document, enabled: set[str]) -> bool:
+    """text の採寸が要るか。
+
+    `overlap` は塗りなしの図形があるときだけ字面の矩形（`text_rect`）を読む。無いと箱で
+    代用して、全検査の critique と結果が食い違う。curve は箱型でないので数えない。
+    """
+    if enabled & _CHECKS_NEEDING_TEXT_METRICS:
+        return True
+    return "overlap" in enabled and any(
+        is_unfilled(obj) and obj.type != "curve" for obj in document.objects
+    )
+
+
 def _needs_font_dpi(document: Document, enabled: set[str]) -> bool:
     return bool(enabled & _CHECKS_NEEDING_FONT_DPI) and any(
         obj.type in _TEXTUAL_TYPES or obj.type in _LINE_LABEL_TYPES for obj in document.objects
@@ -308,7 +337,7 @@ def build_snapshot(
     """
     routes = {} if routes is None else routes
     enabled = set(CHECK_NAMES if checks is None else checks)
-    measure_text = bool(enabled & _CHECKS_NEEDING_TEXT_METRICS)
+    measure_text = _needs_text_metrics(document, enabled)
     measure_labels = bool(enabled & _CHECKS_NEEDING_LABEL_BOX)
     measure_routes = bool(enabled & _CHECKS_NEEDING_ROUTE_BOX)
     if measure_labels:
@@ -744,6 +773,8 @@ def _suggest_host_fix(
     余白を詰めて同じ大きさを試し直す）。楕円の背景なしの text は判定が
     文字の矩形なので (1) を使わない（箱を動かすと、見えない箱が楕円の外へずれる）。
     """
+    if host.type == "grid":
+        return None  # 文字はセルの上に置くので、grid の中央へ寄せる案は誤り
     artboard = snapshot.artboard
     center = bx.box_center(bx.normalized(host.box))
     if host.type != "ellipse" or obj.text_block is None:
@@ -957,7 +988,7 @@ def _label_candidates(
 
 def _filled_curve(obj: diagnostics.ObjectSnapshot) -> bool:
     """塗りが見える曲線か（下や上に置いた文字が読みにくくなる）。"""
-    return obj.type == "curve" and obj.visible and obj.opacity > 0.0 and obj.fill is not None
+    return obj.type == "curve" and obj.visible and obj.opacity > 0.0 and not is_unfilled(obj)
 
 
 def _within(

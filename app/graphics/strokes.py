@@ -30,6 +30,15 @@ def is_stroked(obj: BaseObject) -> bool:
     return float(getattr(obj, "stroke_width", 0.0)) > 0.0
 
 
+def is_unfilled(obj: BaseObject) -> bool:
+    """塗りを持てる型（`FILL_TYPES`）で、塗りが無いか（線の有無は問わない）。
+
+    描かれるのは輪郭線だけなので、下にあるものを隠さない。`BaseObject` と
+    `diagnostics.ObjectSnapshot` のどちらにも使える。
+    """
+    return obj.type in FILL_TYPES and getattr(obj, "fill", None) is None
+
+
 def stroke_margin(obj: BaseObject) -> float:
     """線の描画がバウンディングボックスからはみ出す量（線幅の半分）。
 

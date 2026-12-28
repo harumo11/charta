@@ -40,6 +40,7 @@ OBJECT_ICONS: dict[str, str] = {
     "connector": TOOL_ICONS["connector"],
     "curve": TOOL_ICONS["curve"],
     "image": "mdi6.image-outline",
+    "grid": "mdi6.grid",
 }
 
 

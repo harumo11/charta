@@ -258,6 +258,45 @@ def test_exec_returns_a_traceback_the_agent_can_act_on(host: AgentHost) -> None:
     assert "no_such_attribute" in error["data"]["error"]["traceback"]
 
 
+def test_exec_keeps_the_details_of_an_agent_error(host: AgentHost) -> None:
+    """MCP ツールの無いメソッドはここからしか呼べないので、直し方を落とさない。"""
+    made = _result(host, "create_objects", items=[{"type": "rect", "x": 0, "y": 0}])
+    oid = made["created"][0]["id"]
+    error = _error(host, "charta_exec", source=f"api.update_objects([{{'id': {oid}, 'bogus': 5}}])")
+    detail = error["data"]["error"]["detail"]
+    assert error["data"]["error"]["type"] == "AgentError"
+    assert detail["errors"][0]["code"] == "unknown_key"
+    assert detail["errors"][0]["allowed"]
+
+
+def test_exec_error_detail_keeps_numpy_ids_as_integers(host: AgentHost) -> None:
+    made = _result(
+        host,
+        "create_objects",
+        items=[{"type": "rect", "x": 0, "y": 0}, {"type": "rect", "x": 200, "y": 0}],
+    )
+    a, b = (entry["id"] for entry in made["created"])
+    source = f"import numpy as np\napi.layout_objects([np.int64({a}), {b}], 'grid')"
+    error = _error(host, "charta_exec", source=source)
+    corrected = error["data"]["error"]["detail"]["corrected_call"]
+    assert corrected["via"] == "charta_exec"
+    assert corrected["arguments"]["ids"] == [a, b]
+    assert all(type(i) is int for i in corrected["arguments"]["ids"])
+
+
+def test_history_inside_exec_does_not_undo(host: AgentHost, window: Any) -> None:
+    """undo_redo を MCP ツールに残している理由（exec のマクロが開いていて戻せない）。"""
+    made = _result(host, "create_objects", items=[{"type": "rect", "x": 0, "y": 0}])
+    oid = made["created"][0]["id"]
+    result = _result(
+        host,
+        "charta_exec",
+        source=f"api.move_objects([{{'id': {oid}, 'dx': 30, 'dy': 0}}])\nprint(api.history())",
+    )
+    assert result["ok"] is True
+    assert window.scene.document.objects[0].x == 30
+
+
 def test_exec_syntax_error_reports_the_line(host: AgentHost) -> None:
     error = _error(host, "charta_exec", source="def (:")
     assert error["data"]["error"]["type"] == "SyntaxError"

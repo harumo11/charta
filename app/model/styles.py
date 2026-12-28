@@ -62,6 +62,11 @@ STYLE_KEYS: tuple[str, ...] = (
     "label_italic",
     "label_color",
     "label_background",
+    # grid のセル（内容の cells は含めない）
+    "cell_gap",
+    "cell_radius",
+    "cell_stroke",
+    "cell_stroke_width",
 )
 
 _STYLE_KEY_SET = frozenset(STYLE_KEYS)

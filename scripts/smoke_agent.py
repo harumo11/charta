@@ -73,6 +73,13 @@ def error_payload(result: Any) -> dict[str, Any]:
     return {}
 
 
+async def exec_json(session: ClientSession, call: str) -> dict[str, Any]:
+    """MCP ツールの無い `api.*` を charta_exec の中で呼び、戻り値を返す。"""
+    source = f"import json; print(json.dumps({call}))"
+    result = payload(await session.call_tool("charta_exec", {"source": source}))
+    return json.loads(result["stdout"])
+
+
 async def run(socket_path: str) -> None:
     env = {**os.environ, "CHARTA_SOCKET": socket_path}
     params = StdioServerParameters(
@@ -100,6 +107,14 @@ async def run(socket_path: str) -> None:
             "charta_exec",
         ):
             check(required in names, f"{required} がある")
+        for removed in (
+            "get_svg",
+            "duplicate_objects",
+            "arrange_objects",
+            "layout_objects",
+            "apply_style",
+        ):
+            check(removed not in names, f"{removed} は MCP ツールに無い（api.* だけ）")
 
         print("\n[3] スキーマ自己記述")
         schema = payload(await session.call_tool("describe_schema", {}))
@@ -318,6 +333,12 @@ async def run(socket_path: str) -> None:
             "AttributeError" in json.dumps(detail, ensure_ascii=False),
             "AttributeError が伝わる",
         )
+        rejected = await session.call_tool(
+            "charta_exec", {"source": "api.layout_objects([1, 2], 'grid')"}
+        )
+        inner = error_payload(rejected).get("error") or {}
+        corrected = (inner.get("detail") or {}).get("corrected_call") or {}
+        check(corrected.get("via") == "charta_exec", "api の検証エラーが修正案ごと返る")
 
         print("\n[15] undo でエージェントの 1 操作がまるごと戻る")
         before = payload(await session.call_tool("get_scene", {}))
@@ -430,10 +451,8 @@ async def run(socket_path: str) -> None:
                 )
             )["created"][0]["id"]
         ]
-        layout_result = payload(
-            await session.call_tool(
-                "layout_objects", {"ids": layout_ids, "mode": "row", "gap": 60, "align": "center"}
-            )
+        layout_result = await exec_json(
+            session, f"api.layout_objects({layout_ids}, 'row', gap=60, align='center')"
         )
         check(layout_result["ok"] is True, "layout_objects が成功")
         check(len(layout_result["moved"]) == len(layout_ids), "対象全件が並べ替えられた")
@@ -441,21 +460,14 @@ async def run(socket_path: str) -> None:
         check(xs == sorted(xs), "ids の順に横並びになっている")
 
         print("\n[20] apply_style（見た目キーの束を配る・登録する）")
-        styled = payload(
-            await session.call_tool(
-                "apply_style",
-                {
-                    "ids": layout_ids,
-                    "style": {"stroke": "#1a2b3c", "stroke_width": 3},
-                    "save_as": "smoke_style",
-                },
-            )
+        styled = await exec_json(
+            session,
+            f"api.apply_style({layout_ids}, {{'stroke': '#1a2b3c', 'stroke_width': 3}},"
+            " save_as='smoke_style')",
         )
         check(styled["ok"] is True, "apply_style が成功")
         check("smoke_style" in styled["styles"], "save_as で名前付き登録された")
-        restyled = payload(
-            await session.call_tool("apply_style", {"ids": [layout_ids[0]], "style": "smoke_style"})
-        )
+        restyled = await exec_json(session, f"api.apply_style([{layout_ids[0]}], 'smoke_style')")
         check(restyled["ok"] is True, "登録名からの apply_style が成功")
 
         print("\n[21] 経由点つきのコネクタを作り、両端を動かして critique")

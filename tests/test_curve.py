@@ -366,3 +366,38 @@ def test_svg_curve_attributes_fill_rule_closed_dash(qapp: Any) -> None:
     assert 'fill-rule="evenodd"' in closed_svg
     assert " Z" in closed_svg, "閉じた曲線の d は Z で終端すること"
     assert "stroke-dasharray" in closed_svg
+
+
+def test_fit_and_absolute_points_round_trip() -> None:
+    """`fit_points` -> `absolute_points` は元の座標に戻る（退化・1px 未満・回転を含む）。"""
+    import random
+
+    from app.graphics.curves import absolute_points, fit_points
+
+    rng = random.Random(1)
+    for i in range(2000):
+        count = rng.randrange(2, 8)
+        points = [[rng.uniform(-500, 2000), rng.uniform(-500, 2000)] for _ in range(count)]
+        if i % 4 == 0:
+            points = [[x, 100.0] for x, _ in points]
+        elif i % 4 == 1:
+            points = [[100.0 + rng.uniform(0, 0.3), y] for _, y in points]
+        rotation = rng.choice([0.0, 90.0, rng.uniform(-360, 360)])
+        x, y, w, h, normalized = fit_points(points, rotation)
+        assert w >= 1.0 and h >= 1.0
+        for got, want in zip(
+            absolute_points(normalized, x, y, w, h, rotation), points, strict=True
+        ):
+            assert got == pytest.approx(want, abs=1e-6)
+
+
+def test_normalize_points_still_flattens_sub_pixel_extents() -> None:
+    from app.graphics.curves import normalize_points
+
+    assert normalize_points([[0.0, 0.0], [10.0, 0.5]]) == (
+        0.0,
+        0.0,
+        10.0,
+        1.0,
+        [[0.0, 0.0], [1.0, 0.0]],
+    )

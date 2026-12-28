@@ -12,6 +12,7 @@ from app.scene.items.base_item import BaseItem
 from app.scene.items.connector_item import ConnectorItem as ConnectorItem
 from app.scene.items.curve_item import CurveItem as CurveItem
 from app.scene.items.freehand_item import FreehandItem as FreehandItem
+from app.scene.items.grid_item import GridItem as GridItem
 from app.scene.items.image_item import ImageItem as ImageItem
 from app.scene.items.math_item import MathItem as MathItem
 from app.scene.items.registry import ITEM_FACTORIES
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 def create_item(obj: BaseObject, document: Document | None = None) -> BaseItem:
     """obj.type に応じた item を生成する。
 
-    rect/ellipse/line/arrow/image/freehand/text/math/connector/curve 以外は
+    rect/ellipse/line/arrow/image/freehand/text/math/connector/curve/grid 以外は
     NotImplementedError。ImageItem は `document.base_dir` から画像を解決するため
     document を要る。
     """

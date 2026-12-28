@@ -350,3 +350,21 @@ def test_batch_error_aggregates_and_says_nothing_was_applied() -> None:
     assert payload["code"] == "validation_failed"
     assert payload["applied"] == 0
     assert len(payload["errors"]) == 2
+
+
+def test_describe_schema_lists_placement_keys_per_type() -> None:
+    types = schema.describe_schema(Document())["object_types"]
+    expected = {
+        "curve": {"points_px", "center", "at"},
+        "freehand": {"points_px", "center", "at"},
+        "rect": {"center", "at"},
+        "ellipse": {"center", "at"},
+        "grid": {"center", "at"},
+        "text": {"center", "at"},
+        "math": {"center", "at"},
+        "image": set(),
+        "line": set(),
+        "arrow": set(),
+        "connector": set(),
+    }
+    assert {name: set(entry["placement_keys"]) for name, entry in types.items()} == expected

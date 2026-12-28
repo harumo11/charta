@@ -24,7 +24,7 @@
 | `text_overflow` | 文字が自分の箱／ラベル先の図形からあふれている |
 | `low_contrast` | 文字色と背景色のコントラストが WCAG AA を下回る |
 | `small_text` | 出力実寸で小さすぎる |
-| `invisible` | rect/ellipse/curve が塗りも線も持たず完全に不可視 |
+| `invisible` | rect/ellipse/curve/grid が塗りも線も持たず完全に不可視 |
 
 **誤警告を出さないことを、検出漏れより優先する。** エージェントは警告を信じて
 修正呼び出しを送るので、嘘の警告は嘘の修正を生む。判断に足る情報が無い場合
@@ -42,8 +42,9 @@ import numpy as np
 
 from app.graphics import boxes as bx
 from app.graphics import legibility
+from app.graphics.grid import cell_color_at, has_filled_cell, hides_box
 from app.graphics.polyline import length_outside_box, polyline_length
-from app.graphics.strokes import FILL_TYPES, is_stroked
+from app.graphics.strokes import FILL_TYPES, is_stroked, is_unfilled
 
 Box = tuple[float, float, float, float]
 
@@ -89,6 +90,9 @@ LABEL_SAME_PATH_WIDTH_PX = 2.0
 _CROSS_EPSILON_PX = 1e-6
 #: 上の距離を測るために線分を刻む間隔(px)。
 _PATH_SAMPLE_PX = 0.5
+#: 楕円 1 周・角丸 1 隅の輪郭線を近似する線分の数。
+_ELLIPSE_SEGMENTS = 32
+_CORNER_SEGMENTS = 8
 
 #: 文字がその図形の「ラベル」だとみなすのに必要な、図形内に入っている面積の比。
 #: 中心が乗っているだけで判定すると、上を流れてきただけの注釈を誤ってラベル扱いする。
@@ -138,6 +142,11 @@ class ObjectSnapshot:
     has_alpha: bool = False
     #: rect の角丸半径(px)。
     corner_radius: float = 0.0
+    #: grid のセル（色でないものは None）とすき間・角丸。`cell_stroked` はセルの線の有無。
+    cells: tuple[tuple[str | None, ...], ...] = ()
+    cell_gap: float = 0.0
+    cell_radius: float = 0.0
+    cell_stroked: bool = False
     #: ロック済み（`move_objects` は force が無いと拒否する）。
     locked: bool = False
     #: 線の端・コネクタの端のどれかが図形につながっている。
@@ -199,7 +208,9 @@ class ObjectSnapshot:
         if self.opacity < OPAQUE_THRESHOLD or not self.visible:
             return False
         if self.type in ("rect", "ellipse"):
-            return self.fill is not None
+            return not is_unfilled(self)
+        if self.type == "grid":
+            return hides_box(self.cells, self.cell_gap, self.cell_radius)
         if self.type == "image":
             return not self.has_alpha
         if self.type == "text":
@@ -212,11 +223,13 @@ class ObjectSnapshot:
 
     @property
     def hiding_box(self) -> Box | None:
-        """下の線を確実に隠す矩形。回転していない不透明な rect / 背景つき text だけ。
+        """下の線を確実に隠す矩形。
+
+        回転していない不透明な rect / 背景つき text / 全面を塗る grid だけ。
 
         image は数えない（画素が透明かどうかはモデルから分からない）。
         """
-        if self.type not in ("rect", "text") or self.rotation != 0.0:
+        if self.type not in ("rect", "text", "grid") or self.rotation != 0.0:
             return None
         if not self.opaque:
             return None
@@ -253,7 +266,7 @@ def _finding(code: str, obj: ObjectSnapshot, message: str, **extra: Any) -> dict
 
 
 #: `labels_shape` の対象になる図形の型（面を持ち、ラベルを載せる器になりうるもの）。
-_LABELABLE_TYPES = frozenset({"rect", "ellipse", "image"})
+_LABELABLE_TYPES = frozenset({"rect", "ellipse", "image", "grid"})
 
 
 def labels_shape(text: ObjectSnapshot, shape: ObjectSnapshot) -> bool:
@@ -286,6 +299,77 @@ def labels_shape(text: ObjectSnapshot, shape: ObjectSnapshot) -> bool:
 # --------------------------------------------------------------------------
 
 
+def outline_segments(shape: ObjectSnapshot) -> np.ndarray:
+    """rect / ellipse の輪郭線の中心を通る閉じた折れ線 (S,4: x0,y0,x1,y1)。角丸・回転つき。"""
+    x, y, w, h = bx.normalized(shape.box)
+    center = (x + w / 2.0, y + h / 2.0)
+    if shape.type == "ellipse":
+        rx, ry = w / 2.0, h / 2.0
+        arcs, steps = [(*center, 0.0, 2.0 * math.pi)], _ELLIPSE_SEGMENTS
+    else:
+        rx = ry = max(min(shape.corner_radius, w / 2.0, h / 2.0), 0.0)
+        steps = _CORNER_SEGMENTS if rx > 0.0 else 1
+        quarter = math.pi / 2.0
+        arcs = [
+            (cx, cy, k * quarter, (k + 1) * quarter)
+            for k, (cx, cy) in enumerate(
+                [
+                    (x + w - rx, y + h - ry),
+                    (x + rx, y + h - ry),
+                    (x + rx, y + ry),
+                    (x + w - rx, y + ry),
+                ]
+            )
+        ]
+    ring = [
+        bx.rotate_point((cx + rx * math.cos(t), cy + ry * math.sin(t)), center, shape.rotation)
+        for cx, cy, begin, end in arcs
+        for t in (begin + (end - begin) * i / steps for i in range(steps + 1))
+    ]
+    return np.array([(*p, *q) for p, q in zip(ring, ring[1:] + ring[:1], strict=True)], dtype=float)
+
+
+def outline_enters(shape: ObjectSnapshot, text: ObjectSnapshot, rect: Box) -> bool:
+    """`shape` の輪郭線のインクが、`text` の矩形 `rect` へ許容量を超えて入るか。
+
+    `rect` は回転前の座標で、回転中心は `text.box` の中心。判定は線のラベルと同じ
+    `segments_cross`。
+    """
+    segments = outline_segments(shape)
+    if text.rotation != 0.0:
+        center = bx.box_center(bx.normalized(text.box))
+        segments = np.array(
+            [
+                [v for p in ((a, b), (c, d)) for v in bx.rotate_point(p, center, -text.rotation)]
+                for a, b, c, d in segments.tolist()
+            ]
+        )
+    half = np.full(len(segments), shape.stroke_width / 2.0)
+    return bool(segments_cross(box_corners([bx.normalized(rect)]), segments, half)[0])
+
+
+def overlap_harms(front: ObjectSnapshot, back: ObjectSnapshot) -> bool:
+    """重なっている 2 つが、互いの見た目を損なうか（`overlap` の唯一の判定）。
+
+    塗りなしの図形（`is_unfilled`）は輪郭線しか描かないので、次の場合だけ真にする:
+    手前の塗り・画像が奥の輪郭線を隠すとき、輪郭線が文字の矩形（背景つきの text が
+    手前なら箱）へ入るとき。線も無い図形は何も描かないので偽（`invisible` が出る）。
+    `text_rect` が無い（math など）場合は箱で判定し、所見を残す側に倒す。
+    """
+    if not (is_unfilled(front) or is_unfilled(back)):
+        return True
+    if any(is_unfilled(o) and not is_stroked(o) for o in (front, back)):
+        return False
+    # text_block は背景つきの text で None になるので、字面の矩形は text_rect を使う。
+    if back.type in _TEXTUAL_TYPES:
+        return outline_enters(front, back, back.text_rect or back.box)
+    if front.type in _TEXTUAL_TYPES:
+        if front.background is not None and outline_enters(back, front, front.box):
+            return True
+        return outline_enters(back, front, front.text_rect or front.box)
+    return not is_unfilled(front)
+
+
 def label_opaque(obj: ObjectSnapshot) -> bool:
     """ラベルの背景が、下にあるものを隠しきるか。"""
     return bool(obj.label_background) and obj.opacity >= OPAQUE_THRESHOLD
@@ -295,8 +379,8 @@ def label_obstacle(obj: ObjectSnapshot) -> bool:
     """ラベルの背景に欠かれうる、見えている箱型のオブジェクトか。"""
     if not obj.visible or not obj.areal or obj.opacity <= 0.0:
         return False
-    if obj.type in FILL_TYPES and obj.fill is None:
-        return bool(obj.stroke) and obj.stroke_width > 0.0
+    if is_unfilled(obj):
+        return is_stroked(obj)
     if obj.type == "text":
         return bool(obj.text) or obj.background is not None
     return obj.box[2] != 0.0 and obj.box[3] != 0.0
@@ -404,6 +488,13 @@ def segments_cross(boxes: np.ndarray, segments: np.ndarray, half: np.ndarray) ->
     return np.any(inside > _CROSS_EPSILON_PX, axis=1)
 
 
+def _paints_inside(shape: ObjectSnapshot) -> bool:
+    """図形の内側に何か塗るか。grid は塗ったセルが 1 つでもあれば真。"""
+    if shape.type == "grid":
+        return has_filled_cell(shape.cells)
+    return not is_unfilled(shape)
+
+
 def shapes_a_label_may_sit_in(
     owner: ObjectSnapshot, shapes: list[ObjectSnapshot], corners: np.ndarray
 ) -> np.ndarray:
@@ -420,9 +511,7 @@ def shapes_a_label_may_sit_in(
     allowed = np.array(
         [
             shape.type not in _TEXTUAL_TYPES
-            and not (
-                shape.z_index > owner.z_index and (shape.fill is not None or shape.type == "image")
-            )
+            and not (shape.z_index > owner.z_index and _paints_inside(shape))
             for shape in shapes
         ],
         dtype=bool,
@@ -598,7 +687,9 @@ def check_bounds(
 
 
 def check_invisible(snapshot: DocumentSnapshot, *, invisible: bool) -> list[dict]:
-    """rect/ellipse/curve が塗りも線も持たず完全に不可視（2026-09-25 追加）。
+    """rect/ellipse/curve/grid が塗りも線も持たず完全に不可視（2026-09-25 追加）。
+
+    grid は塗ったセル・セルの線・外枠のどれも無いとき。
 
     2026-09-25 の既定変更（rect/ellipse は既定で線なし＋薄いグレー塗り。
     `reports/rectdefault.md`）は dataclass 側の話であって、ユーザーやエージェントが
@@ -623,9 +714,15 @@ def check_invisible(snapshot: DocumentSnapshot, *, invisible: bool) -> list[dict
         return []
     findings: list[dict[str, Any]] = []
     for obj in snapshot.objects:
-        if obj.type not in FILL_TYPES or not obj.visible:
+        if not obj.visible:
             continue
-        if obj.fill is not None or is_stroked(obj):
+        if obj.type == "grid":
+            drawn = has_filled_cell(obj.cells) or obj.cell_stroked
+        elif obj.type in FILL_TYPES:
+            drawn = not is_unfilled(obj)
+        else:
+            continue
+        if drawn or is_stroked(obj):
             continue
         findings.append(
             _finding(
@@ -853,6 +950,7 @@ def check_overlap(snapshot: DocumentSnapshot, *, overlap: bool, occluded: bool) 
       ラベルとキャプションが重なるのは意図的ではありえない（内包も同様）。
     - 同じ `group_id`: 意図的な合成。
     - 完全内包: 「箱の中のラベル」は正常。`occluded` 側で判断する。
+    - 塗りなしの図形: 輪郭線しか描かないので、`overlap_harms` が真のときだけ報告する。
     """
     if not (overlap or occluded):
         return []
@@ -905,7 +1003,7 @@ def check_overlap(snapshot: DocumentSnapshot, *, overlap: bool, occluded: bool) 
             if smaller <= 0.0:
                 continue
             ratio = inter_area / smaller
-            if ratio < OVERLAP_MIN_RATIO:
+            if ratio < OVERLAP_MIN_RATIO or not overlap_harms(front, back):
                 continue
             mover, anchor = overlap_mover(a, b)
             findings.append(
@@ -964,9 +1062,18 @@ def background_behind(snapshot: DocumentSnapshot, obj: ObjectSnapshot) -> tuple[
         if other.type == "image":
             return (None, f"object:{other.id}")
         if other.type in ("rect", "ellipse"):
-            if other.fill is None:
+            if is_unfilled(other):
                 continue  # 透明な図形は背景にならない。さらに下を見る
             return (other.fill, f"object:{other.id}")
+        if other.type == "grid":
+            box = bx.normalized(other.box)
+            x, y = bx.rotate_point(center, bx.box_center(box), -other.rotation)
+            color = cell_color_at(
+                other.cells, other.cell_gap, box[2], box[3], x - box[0], y - box[1]
+            )
+            if color is None:
+                continue  # null セル・すき間は透けるので、さらに下を見る
+            return (color, f"object:{other.id}")
         if other.type == "text":
             if other.background is None:
                 continue  # 背景の無い文字は覆い隠さない。さらに下を見る

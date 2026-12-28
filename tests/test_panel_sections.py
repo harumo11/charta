@@ -78,6 +78,7 @@ _OBJECT_KWARGS: dict[str, dict[str, Any]] = {
         source_id=None, target_id=None, source_point=[0.0, 0.0], target_point=[50.0, 50.0]
     ),
     "curve": dict(x=0, y=0, width=10, height=10, points=[[0, 0], [0.5, 1], [1, 0]]),
+    "grid": dict(x=0.0, y=0.0, width=60.0, height=40.0),
 }
 _ALL_TYPES: tuple[str, ...] = tuple(_OBJECT_KWARGS)
 
@@ -214,7 +215,7 @@ def test_line_stroke_and_p1_are_in_the_expected_groups(env: dict[str, Any], obj_
 
 
 @pytest.mark.parametrize(
-    "obj_type", ["rect", "image", "text", "math", "freehand", "curve", "ellipse"]
+    "obj_type", ["rect", "image", "text", "math", "freehand", "curve", "ellipse", "grid"]
 )
 def test_x_is_in_the_geometry_group(env: dict[str, Any], obj_type: str) -> None:
     panel = env["panel"]

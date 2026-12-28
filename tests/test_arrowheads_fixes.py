@@ -90,6 +90,7 @@ _SHRINKS: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         {**_BOX, "points": [[0, 0], [0.5, 1], [1, 0.3]], "stroke_width": 30.0},
         {"stroke_width": 1.0},
     ),
+    ("grid", {**_BOX, "stroke": "#000000", "stroke_width": 30.0}, {"stroke_width": 1.0}),
     ("text", {**_BOX, "text": "long long text " * 20}, {"text": "a"}),
     ("arrow", {"p1": [100.0, 100.0], "p2": [200.0, 150.0], **_ENDS}, {"arrow_end": "none"}),
     (

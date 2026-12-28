@@ -180,6 +180,11 @@ def test_deprecated_params_are_marked_in_the_method_schema(api: AgentAPI) -> Non
 def _assert_corrected_call_is_valid(corrected: dict[str, Any]) -> None:
     tool = corrected["tool"]
     assert tool in agent_methods.METHOD_SPECS, f"未知のツールを指す corrected_call: {tool!r}"
+    # MCP ツールの無いメソッドは charta_exec から呼ぶと分かる印が要る。
+    if agent_methods.METHOD_SPECS[tool].mcp_tool is None:
+        assert corrected.get("via") == "charta_exec", f"{tool}: via が無い"
+    else:
+        assert "via" not in corrected, f"{tool}: MCP ツールがあるのに via がある"
     arguments = corrected.get("arguments")
     if arguments is None:
         return
@@ -295,9 +300,53 @@ def test_corrected_calls_bind_to_the_real_signature(api: AgentAPI) -> None:
             api.update_objects([{"id": cid, **values}], force=force)
         corrected_calls.append(excinfo.value.to_dict()["errors"][0]["corrected_call"])
 
-    assert len(corrected_calls) == 32
+    # 配置指定（points_px / center / group）の 13 件を足して 45 件。
+    corrected_calls.extend(_placement_corrected_calls(api, oid))
+
+    assert len(corrected_calls) == 45
     for corrected in corrected_calls:
         _assert_corrected_call_is_valid(corrected)
+
+
+def _placement_corrected_calls(api: AgentAPI, rect_id: int) -> list[dict[str, Any]]:
+    """points_px / center / group のエラーが返す `corrected_call` を全種類集める。"""
+    made = api.create_objects(
+        [
+            {"type": "curve", "points_px": [[0, 0], [9, 9]]},
+            {"type": "line", "p1": [0, 0], "p2": [9, 0]},
+        ]
+    )["created"]
+    curve, line = made[0]["id"], made[1]["id"]
+    pts = [[0, 0], [9, 9]]
+    calls: list[dict[str, Any]] = []
+
+    def collect(send: Any) -> None:
+        with pytest.raises(AgentError) as excinfo:
+            send()
+        calls.append(excinfo.value.to_dict()["errors"][0]["corrected_call"])
+
+    for item in (
+        {"type": "curve", "points_px": pts, "x": 1},
+        {"type": "rect", "center": [1, 1], "x": 1},
+        {"type": "curve", "points": [[10, 10], [90, 10]]},
+        {"type": "curve", "points_px": [{"x": 0, "y": 0}, {"x": 9, "y": 9}]},
+        {"type": "polygon", "points_px": pts},
+        {"type": "polygon"},
+    ):
+        collect(lambda item=item: api.create_objects([item]))
+    for oid, values in (
+        (curve, {"points_px": pts, "x": 1}),
+        (curve, {"points": [[10, 10], [90, 10]]}),
+        (line, {"center": [1, 1]}),
+        (line, {"points_px": pts}),
+        (rect_id, {"group": "g"}),
+        (rect_id, {"group_id": 1}),
+    ):
+        collect(lambda oid=oid, values=values: api.update_objects([{"id": oid, **values}]))
+    collect(
+        lambda: api.connect_objects([{"source_id": rect_id, "target_point": [1, 1], "group": "g"}])
+    )
+    return calls
 
 
 def _critique_corrected_calls() -> list[dict[str, Any]]:
@@ -458,3 +507,35 @@ def test_exec_namespace_doc_matches_build_namespace(api: AgentAPI, window: Any) 
     notes_text = " ".join(described["methods"]["charta_exec"]["notes"])
     for name in NAMESPACE_NAMES:
         assert name in notes_text
+
+
+def test_api_only_method_says_how_to_call_it(api: AgentAPI, window: Any) -> None:
+    window._agent_exec_enabled = True
+    entry = api.describe_schema(method="layout_objects")["methods"]["layout_objects"]
+    assert entry["mcp_tool"] is None
+    assert entry["via"] == "charta_exec"
+    assert entry["call"] == "api.layout_objects(...)"
+    assert entry["alternative"]
+    assert entry["params"]
+    hint = api.describe_state()["capabilities"]["exec"]["hint"]
+    assert "api_only_methods" in hint and "api.<名前>" in hint
+
+
+def test_api_only_method_without_exec_points_at_the_alternative(api: AgentAPI, window: Any) -> None:
+    window._agent_exec_enabled = False
+    entry = api.describe_schema(method="layout_objects")["methods"]["layout_objects"]
+    assert entry["via"] is None
+    assert entry["alternative"]
+    everything = api.describe_schema()["methods"]
+    assert everything["apply_style"]["via"] is None
+    assert "alternative" in api.describe_state()["capabilities"]["exec"]["hint"]
+
+
+def test_tool_names_are_reported_only_where_they_differ(api: AgentAPI) -> None:
+    methods = api.describe_schema()["methods"]
+    assert methods["render"]["mcp_tool"] == "render_canvas"
+    assert methods["history"]["mcp_tool"] == "undo_redo"
+    assert "mcp_tool" not in methods["create_objects"]
+    assert methods["charta_exec"]["api_only_methods"] == list(agent_methods.API_ONLY_METHODS)
+    exec_info = api.describe_state()["capabilities"]["exec"]
+    assert exec_info["api_only_methods"] == list(agent_methods.API_ONLY_METHODS)
