@@ -50,7 +50,7 @@ def solve_waypoint_legs(
     `starts` / `stops` は端の候補で先頭が既定（2 個以上は nearest の辺を選ぶとき）。
     直前の点と同じ経由点と、終点と同じ末尾の経由点は飛ばし、その区間は `[w, w]`。
     向きの無い端（center・固定点など）では、端から `HAIR_LENGTH` 未満の経由点も
-    同じ点とみなして飛ばす。例外を投げない。
+    同じ点とみなして飛ばす（その区間は端の点 `[p, p]`）。例外を投げない。
     """
     source, target = starts[0], stops[0]
     used, final = _used(waypoints, source, target)
@@ -71,6 +71,10 @@ def solve_waypoint_legs(
 
     legs = [[w, w] for w in waypoints]
     legs.append([target.point, target.point])
+    # 始端のそばで飛ばした点の区間は、始端そのものに置く（経路の上。画面のハンドルは区間の
+    # 端を経路の頂点として読むので、1px 未満ずれた点を置くと最初の直線が斜めに見える）。
+    for index in range(min(used[0] if used else final, final)):
+        legs[index] = [source.point, source.point]
     for index, leg in zip(used, solved, strict=False):
         legs[index] = leg
     legs[final] = solved[-1]
