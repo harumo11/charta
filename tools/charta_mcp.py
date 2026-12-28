@@ -1015,7 +1015,9 @@ def charta_exec(source: str, timeout_s: float = 10.0) -> dict[str, Any]:
     例外はトレースバックごと返る。途中で例外が出ても、そこまでの変更は戻らず 1 件の undo
     として残る（`error.partial_changes` が true。undo_redo で戻してから直して再実行する）。
     api の検証エラーは error.detail に errors / suggestion / corrected_call ごと返る。
-    GUI スレッドで走るため実行中は画面が固まる。既定 10 秒で打ち切られる。
+    GUI スレッドで走るため実行中は画面が固まる。既定 10 秒で打ち切られる
+    （打ち切りはスクリプトの行で起きる。api の呼び出しの途中では切らず、
+    その呼び出しが終わってから切る）。
 
     例:
         for i, oid in enumerate(panel_ids):

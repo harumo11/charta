@@ -775,7 +775,10 @@ class EditController:
                 if not bound_ids & ids:
                     continue
                 self._fix_bound_endpoints(scene, holder, ids)
-            for obj in objs:
+            # 手前（並びの後ろ）から消す。奥から消すと、消すたびに残り全部の z が 1 つずつ
+            # ずれて item の z を付け直すことになり、数千個の削除が数十秒かかった。
+            order = {o.id: index for index, o in enumerate(document.objects)}
+            for obj in sorted(objs, key=lambda o: order.get(o.id, -1), reverse=True):
                 self._undo_stack.push(RemoveObjectCommand(document, obj))
             if affected_group_ids:
                 remaining_by_group: dict[int, list[BaseObject]] = {}

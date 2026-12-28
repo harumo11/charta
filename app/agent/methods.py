@@ -165,7 +165,8 @@ _MOVE_ITEM_FIELDS = (
 _EXEC_NOTES: tuple[str, ...] = (
     "名前空間: " + ", ".join(exec_env.NAMESPACE_NAMES),
     f"既定タイムアウト {exec_env.DEFAULT_TIMEOUT_S}s、上限 {exec_env.MAX_TIMEOUT_S}s"
-    "（timeout_s で調整）",
+    "（timeout_s で調整）。打ち切りはスクリプトの行で起きる"
+    "（api の呼び出しの途中では切らず、その呼び出しが終わってから切る）",
     "実行全体が 1 undo マクロ（ラベル 'AI: exec'）にまとまるので、"
     "人間は Ctrl+Z 一発で結果をまるごと戻せる",
     "途中で例外が出ても、そこまでの変更は戻らず 1 件の undo として残る"
