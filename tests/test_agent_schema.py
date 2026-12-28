@@ -362,7 +362,7 @@ def test_describe_schema_lists_placement_keys_per_type() -> None:
         "grid": {"center", "at"},
         "text": {"center", "at"},
         "math": {"center", "at"},
-        "image": set(),
+        "image": {"center", "at"},
         "line": set(),
         "arrow": set(),
         "connector": set(),

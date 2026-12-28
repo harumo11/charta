@@ -20,6 +20,8 @@ Cells = list[list[str | None]]
 DEFAULT_CELL_PX = 24.0
 #: すき間が大きすぎるときも、セルに残す幅の割合（`length / n` に対する）。
 _MIN_CELL_RATIO = 0.1
+#: すき間 0 の塗りを隣の下へ伸ばす量の上限(px)。縮小表示で継ぎ目を隠せる最小限。
+_BLEED_PX = 2.0
 
 
 class GridOp(NamedTuple):
@@ -153,8 +155,10 @@ def _plain_fills(rows: Cells, xs: list[Span], ys: list[Span], radius: float) -> 
 
 
 def _bleed_fills(rows: Cells, xs: list[Span], ys: list[Span]) -> list[GridOp]:
-    """行優先に描き、右・下の隣の下へ半セル伸ばす（隣が上から覆うので継ぎ目が出ない）。
+    """行優先に描き、右・下の隣の下へ少し伸ばす（隣が上から覆うので継ぎ目が出ない）。
 
+    伸ばす量は半セルと `_BLEED_PX` の小さい方。長く伸ばすと、アンチエイリアスで
+    隣どうしの境界に下の色の細い線が透ける（角のそばの約 2px には残る）。
     null セルの上と箱の外へは伸ばさない。色が変わるごとに手順を区切る。
     """
 
@@ -167,19 +171,15 @@ def _bleed_fills(rows: Cells, xs: list[Span], ys: list[Span]) -> list[GridOp]:
             cell = rows[i][j]
             if not is_cell_color(cell):
                 continue
-            right, down = filled(i, j + 1), filled(i + 1, j)
-            if right and down and not filled(i + 1, j + 1):
-                down = False  # 斜めの null セルへ角がはみ出すため
-            rect = (
-                x0,
-                y0,
-                x1 + (x1 - x0) / 2.0 if right else x1,
-                y1 + (y1 - y0) / 2.0 if down else y1,
-            )
-            if runs and runs[-1][0] == cell:
-                runs[-1][1].append(rect)
-            else:
-                runs.append((cell, [rect]))
+            ex = min((x1 - x0) / 2.0, _BLEED_PX) if filled(i, j + 1) else 0.0
+            ey = min((y1 - y0) / 2.0, _BLEED_PX) if filled(i + 1, j) else 0.0
+            rects = [(x0, y0, x1 + ex, y1 + ey)]
+            if ex and ey and not filled(i + 1, j + 1):
+                # 1 枚だと角が斜めの null セルへはみ出すので、右と下に分ける。
+                rects = [(x0, y0, x1 + ex, y1), (x0, y0, x1, y1 + ey)]
+            if not runs or runs[-1][0] != cell:
+                runs.append((cell, []))
+            runs[-1][1].extend(rects)
     return [GridOp(tuple(r), 0.0, color, None, 0.0, ordered=True) for color, r in runs]
 
 

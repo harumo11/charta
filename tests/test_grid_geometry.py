@@ -82,9 +82,23 @@ def test_bleed_never_covers_null_cells_and_is_covered_later(cells: list) -> None
     def overlap(a: tuple, b: tuple) -> bool:
         return min(a[2], b[2]) - max(a[0], b[0]) > 1e-9 and min(a[3], b[3]) - max(a[1], b[1]) > 1e-9
 
-    assert len(rects) == sum(c is not None for row in cells for c in row)
     order = [b for b in base if b[4] is not None]  # 行優先
-    for i, ((rect, _), own) in enumerate(zip(rects, order, strict=True)):
+    # 1 セルは 1 枚か 2 枚の矩形。持ち主は左上の点で決まる。
+    owners = {b[:2]: b for b in order}
+    assert {r[:2] for r, _ in rects} == set(owners)
+    col = {x0: j for j, (x0, _) in enumerate(xs)}
+    row = {y0: i for i, (y0, _) in enumerate(ys)}
+
+    def filled(i: int, j: int) -> bool:
+        return i < len(ys) and j < len(xs) and cells[i][j] is not None
+
+    for key, b in owners.items():
+        i, j = row[b[1]], col[b[0]]
+        split = filled(i, j + 1) and filled(i + 1, j) and not filled(i + 1, j + 1)
+        assert sum(r[:2] == key for r, _ in rects) == (2 if split else 1)
+    for rect, _ in rects:
+        own = owners[rect[:2]]
+        i = order.index(own)
         assert rect[0] >= 0 and rect[1] >= 0 and rect[2] <= w and rect[3] <= h
         for other in base:
             if other[:4] == own[:4] or not overlap(rect, other):

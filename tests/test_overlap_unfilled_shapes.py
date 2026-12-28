@@ -207,14 +207,22 @@ def test_overlap_harms_properties_on_random_pairs() -> None:
         if type_name in ("rect", "ellipse"):
             values["fill"] = rng.choice([None, "#dddddd"])
             values["stroke"] = rng.choice([None, _STROKE])
+            values["stroke_width"] = rng.choice([2.0, 2.0, 40.0, 80.0])
         return _s(oid, type_name, **values)
 
-    for _ in range(200):
+    hiding = 0
+    for _ in range(600):
         back, front = make(1), make(2)
         if not (is_unfilled(front) or is_unfilled(back)):
             assert dx.overlap_harms(front, back)
         if is_unfilled(front) and back.type != "text":
-            assert not dx.overlap_harms(front, back)
+            # 手前の輪郭線は、太くて奥の塗りを半分以上覆うときだけ害になる。
+            if dx.overlap_harms(front, back):
+                hiding += 1
+                assert not is_unfilled(back)
+                assert front.stroke_width >= 0.5 * min(back.box[2], back.box[3])
+                assert dx.hidden_share(front, back) >= 0.5
+    assert hiding > 0
 
 
 # -- 実際の Document ------------------------------------------------------

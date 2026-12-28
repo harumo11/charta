@@ -36,12 +36,14 @@ from app.agent.validate import (
     AgentError,
     FieldError,
     Placement,
+    add_connection_enum_call,
     batch_error,
     check_coordinate,
     check_groups,
     check_locked,
     check_number,
     check_type_name,
+    plain,
     renamed_argument,
     shape_name_error,
     validate_item,
@@ -160,6 +162,8 @@ class _LazyMacro:
 
     def __init__(self, undo_stack: Any, label: str) -> None:
         self._undo = undo_stack
+        # 作った時点の beginMacro を持つ。charta_exec が後から差し替えるため。
+        self._begin = undo_stack.beginMacro
         self._label = label
         self._open = False
         self.count = 0
@@ -173,7 +177,7 @@ class _LazyMacro:
         確定してから」呼ぶこと。
         """
         if not self._open:
-            self._undo.beginMacro(self._label)
+            self._begin(self._label)
             self._open = True
 
     def push(self, command: QUndoCommand) -> None:
@@ -234,6 +238,7 @@ class AgentAPI:
             )
 
     def _resolve(self, oid: Any, *, index: int | None = None) -> BaseObject:
+        oid = plain(oid)
         if not isinstance(oid, int) or isinstance(oid, bool):
             raise AgentError("type_mismatch", f"id は整数である必要があります（{oid!r}）")
         obj = self._document.object_by_id(oid)
@@ -248,7 +253,8 @@ class AgentAPI:
         return obj
 
     def _resolve_many(self, ids: Any) -> list[BaseObject]:
-        if not isinstance(ids, list | tuple):
+        ids = plain(ids)
+        if not isinstance(ids, list):
             raise AgentError("type_mismatch", "ids は整数の配列である必要があります")
         return [self._resolve(oid) for oid in ids]
 
@@ -403,13 +409,22 @@ class AgentAPI:
         methods_only: dict[str, Any] | None = None
         exec_enabled = getattr(self._window, "_agent_exec_enabled", False)
         if method is not None:
+            # MCP のツール名（render_canvas / undo_redo）でも引ける。
+            tool_names = {
+                spec.mcp_tool: name
+                for name, spec in agent_methods.METHOD_SPECS.items()
+                if spec.mcp_tool
+            }
+            method = tool_names.get(method, method)
             try:
                 methods_only = agent_methods.describe_methods(
                     method_signatures(), only=method, exec_enabled=exec_enabled
                 )
             except KeyError:
                 available = sorted(agent_methods.METHOD_SPECS)
-                matches = difflib.get_close_matches(method, available, n=1, cutoff=0.5)
+                matches = difflib.get_close_matches(
+                    method, [*available, *tool_names], n=1, cutoff=0.5
+                )
                 raise AgentError(
                     "unknown_method",
                     f"未知のメソッド {method!r}。有効なのは {available} です",
@@ -461,7 +476,10 @@ class AgentAPI:
             if obj.type == "grid":
                 rows, cols = _grid_shape(obj)
                 if rows * cols > GRID_CELLS_INLINE_MAX:
-                    full["cells"] = f"<{rows} x {cols} セルを省略。charta_exec で読む>"
+                    full["cells"] = (
+                        f"<{rows} x {cols} セルを省略。"
+                        'charta_exec か export_file(kind="svg") で読む>'
+                    )
             # 巨大配列はそのまま返さない（freehand は数百点になりうる）。
             points = full.get("points")
             if isinstance(points, list) and len(points) > 32:
@@ -531,7 +549,10 @@ class AgentAPI:
         detail: str = "summary",
         format: str = "json",  # noqa: A002
     ) -> dict[str, Any]:
-        """存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 選択状態）。"""
+        """存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 選択状態）。
+
+        `format="outline"` は `objects` の代わりにテキスト表 `outline` を返す。
+        """
         if detail not in ("summary", "full"):
             raise AgentError(
                 "invalid_enum", "detail は 'summary' か 'full' です", allowed=["summary", "full"]
@@ -541,6 +562,9 @@ class AgentAPI:
                 "invalid_enum", "format は 'json' か 'outline' です", allowed=["json", "outline"]
             )
 
+        # 表は summary の要素から作る（full には線の p1 や接続先の id が無い）。
+        if format == "outline":
+            detail = "summary"
         document = self._document
         objects = list(document.objects)
         # この呼び出しの中だけで使う。コネクタ 1 本の経路は 1 回だけ解く。
@@ -581,11 +605,12 @@ class AgentAPI:
         payload: dict[str, Any] = {
             "artboard": schema.artboard_info(document),
             "selection": [o.id for o in self._scene.selected_objects()],
-            "objects": entries,
             "warnings": warnings,
         }
         if format == "outline":
             payload["outline"] = _format_outline(document, entries)
+        else:
+            payload["objects"] = entries
         return self._ok(**payload)
 
     def get_svg(self, outline_text: bool = False, max_bytes: int = SVG_MAX_BYTES) -> dict[str, Any]:
@@ -715,11 +740,22 @@ class AgentAPI:
         （`move_objects` / `update_objects` / `order_objects` のいずれか、
         そのまま送れる形）が付く（収束する直し方が無い所見には付かない）。
 
-        塗りなし（fill=null）の rect / ellipse は輪郭線だけとして扱う。強調の枠を他の
-        図形・画像の上に重ねても overlap は出ない（線が文字の上を通るときと、塗りのある
-        図形や画像が手前から枠線を隠すときは出る）。枠どうしの衝突も出ないので、塗りなしの
-        箱を並べた図は render_canvas でも確かめる。意図して重ねたものは
-        order_objects(action='group') で 1 つのグループにすると overlap も occluded も出ない。
+        塗りなし（fill=null）の rect / ellipse と、塗ったセルの無い grid は、線だけとして扱う。
+        強調の枠を他の図形・画像の上に重ねても overlap は出ない。出るのは、線が文字の上を通るとき、
+        塗りのある図形や画像が手前から線を隠すとき、太い線（奥のものの短辺の半分以上）が
+        奥の塗りの半分以上を覆うとき。枠どうしの衝突も出ないので、塗りなしの箱を並べた図は
+        render_canvas でも確かめる。意図して重ねたものは order_objects(action='group') で
+        1 つのグループにすると overlap も occluded も出ない
+        （線のラベルの重なり part='label' は同じグループでも報告する）。
+        グループの外との重なりと、はみ出し（clipped / offscreen）では、
+        グループの一員だけの位置を変える案は出さない。案があれば、グループの動かせる全員を
+        同じ量だけ動かす move_objects で、1 回の critique で同じグループには 1 件だけ付く。
+        同じグループの 2 件目以降と、全員を安全に動かせない所見は、
+        corrected_call が無く hint が付く。
+        送ったらもう一度 critique を呼ぶ。図形どうしの overlap の hint には、
+        意図した重なりをグループにする order_objects の呼び出しが入る。
+        checks=['overlap'] だけで呼ぶと、完全に覆われた text / math も overlap として出る
+        （全件の検査では occluded）。
 
         ラベルの重なり（`code='overlap'`, `part='label'`）は、相手が図形なら
         `other_part` が無い。`other_part='line'` は他の線で、`relation='struck'` は
@@ -741,7 +777,7 @@ class AgentAPI:
         degenerate / overlap / occluded / text_overflow / low_contrast /
         small_text / invisible（`app.graphics.diagnostics.CHECK_NAMES` と同じ）。
 
-        描いた直後に 1 回呼ぶのが想定用途。`render` で PNG を目視するより安く、
+        描いた直後に 1 回呼ぶのが想定用途。`render_canvas` で PNG を目視するより安く、
         判定もぶれない。
 
         `async_=True` にするとワーカースレッドで解析して即座に `job_id` を返す
@@ -796,13 +832,7 @@ class AgentAPI:
         if values.get("width") and values.get("height"):
             return values
         if type_name == "text":
-            from app.scene.items.text_item import default_text_size
-
-            font = QFont(values.get("font_family", "Noto Sans CJK JP"))
-            font.setPointSizeF(max(float(values.get("font_size", 18.0)), 1.0))
-            font.setBold(bool(values.get("bold", False)))
-            font.setItalic(bool(values.get("italic", False)))
-            width, height = default_text_size(values.get("text", ""), font)
+            width, height = _natural_text_size(values)
         elif type_name == "math":
             from app.scene.items.math_item import natural_math_size
 
@@ -850,6 +880,7 @@ class AgentAPI:
         if objects is not None:
             raise renamed_argument("create_objects", "objects", "items")
         self._require_revision(expect_revision)
+        items, connections = plain(items), plain(connections)
         if not isinstance(items, list):
             raise AgentError("type_mismatch", "items は配列である必要があります")
         conn_specs = connections if connections is not None else []
@@ -1256,6 +1287,7 @@ class AgentAPI:
                 continue
             coerced, value_errors = _validate_values("connector", values, index=index)
             if value_errors:
+                add_connection_enum_call(spec, value_errors, known_refs_allowed=allow_refs)
                 errors.extend(value_errors)
                 continue
             planned.append({"values": coerced, "refs": refs, "group": group})
@@ -1319,6 +1351,7 @@ class AgentAPI:
         if connections is not None:
             raise renamed_argument("connect_objects", "connections", "items")
         self._require_revision(expect_revision)
+        items = plain(items)
         if not isinstance(items, list) or not items:
             raise AgentError("type_mismatch", "items は 1 件以上の配列です")
 
@@ -1391,6 +1424,7 @@ class AgentAPI:
                 "{id, ...プロパティ} とフラットに並べてください",
             )
         self._require_revision(expect_revision)
+        items = plain(items)
         if not isinstance(items, list) or not items:
             raise AgentError("type_mismatch", "items は 1 件以上の配列です")
         if len(items) > UPDATE_BATCH_MAX:
@@ -1399,6 +1433,8 @@ class AgentAPI:
         errors: list[FieldError] = []
         planned: list[tuple[BaseObject, dict[str, Any]]] = []
         placements: list[Placement | None] = []  # planned と同じ並び
+        # 前の要素が同じオブジェクトに書く rotation / closed（points_px の解き方が依る）。
+        pending: dict[int, dict[str, Any]] = {}
 
         for index, spec in enumerate(items):
             if not isinstance(spec, dict):
@@ -1455,7 +1491,7 @@ class AgentAPI:
                     errors.append(locked_error)
                     continue
                 coerced, placement, value_errors = validate_item(
-                    obj.type, values, obj=obj, index=index
+                    obj.type, values, obj=obj, index=index, pending=pending.get(obj.id)
                 )
                 if value_errors:
                     if obj.locked:
@@ -1479,6 +1515,9 @@ class AgentAPI:
                     continue
                 planned.append((obj, coerced))
                 placements.append(placement)
+                pending.setdefault(obj.id, {}).update(
+                    {k: coerced[k] for k in ("rotation", "closed") if k in coerced}
+                )
 
         errors.extend(_self_loop_errors(planned))
         if errors:
@@ -1498,7 +1537,9 @@ class AgentAPI:
                 # に一本化されている（`app/scene/items/box_follow.py` docstring
                 # 参照。center/right 寄せの箱幅追従で `x` も返るようになったのに
                 # `y` しか落としていなかった review finding の再発防止）。
-                follow = box_follow_geometry(obj, scalars, explicit_keys=frozenset(geom.keys()))
+                follow = _remeasured_label(obj, scalars, frozenset(geom))
+                if follow is None:
+                    follow = box_follow_geometry(obj, scalars, explicit_keys=frozenset(geom.keys()))
                 if follow is not None:
                     geom.update(follow)
                 # at / center は、箱の追従で大きさが決まった後に x / y にする
@@ -1554,6 +1595,30 @@ class AgentAPI:
         if carried_too:
             left = left + [conn.id for conn, _, _ in carried]
         return {"waypoints_left": sorted(left)} if left else {}
+
+    def _group_members_left(self, moved: set[int], listed: set[int]) -> dict[str, list[int]]:
+        """動かしたものと同じグループで、置いていかれた id（`group_members_left`。無ければ空）。
+
+        呼び出しで指定されて動く必要が無かったもの（ロック済みは除く）と、
+        つながった両端と一緒に形が追従する線は数えない。
+        """
+        objects = self._document.objects
+        groups = {o.group_id for o in objects if o.id in moved and o.group_id is not None}
+
+        def follows(o: BaseObject) -> bool:
+            if o.GEOMETRY == "connector":
+                return not o.waypoints and {o.source_id, o.target_id} <= moved
+            return o.GEOMETRY == "endpoints" and {o.p1_id, o.p2_id} <= moved
+
+        left = [
+            o.id
+            for o in objects
+            if o.group_id in groups
+            and o.id not in moved
+            and not (o.id in listed and not o.locked)
+            and not follows(o)
+        ]
+        return {"group_members_left": sorted(left)} if left else {}
 
     def _relative_delta(
         self,
@@ -1647,6 +1712,7 @@ class AgentAPI:
         if moves is not None:
             raise renamed_argument("move_objects", "moves", "items")
         self._require_revision(expect_revision)
+        items = plain(items)
         if not isinstance(items, list) or not items:
             raise AgentError("type_mismatch", "items は 1 件以上の配列です")
 
@@ -1657,7 +1723,7 @@ class AgentAPI:
         planned_boxes: dict[int, tuple[float, float, float, float]] = {}
         # id -> 移動量。経由点を運ぶかは、全部の移動量をそろえて 1 回で決める。
         deltas: dict[int, tuple[float, float]] = {}
-        locked: list[FieldError] = []
+        errors: list[FieldError] = []
         for index, spec in enumerate(items):
             if not isinstance(spec, dict) or "id" not in spec:
                 raise AgentError(
@@ -1666,9 +1732,12 @@ class AgentAPI:
                     index=index,
                 )
             obj = self._resolve(spec["id"], index=index)
+            found = _move_item_errors(obj, spec, index, force)
             locked_error = check_locked(obj, force, index=index)
             if locked_error is not None:
-                locked.append(locked_error)
+                found.append(locked_error)
+            if found:
+                errors.extend(found)
                 continue
             # ここは意図的に生の bbox を使う（`translate_geom` が動かすのと同じ
             # フィールドを基準にしないと `to` の計算がずれるため）。
@@ -1697,6 +1766,11 @@ class AgentAPI:
                         "invalid_enum",
                         f"anchor は {allowed} のいずれかです",
                         allowed=allowed,
+                        index=index,
+                        id=obj.id,
+                        suggestion=(
+                            "center" if anchor == "middle" else _suggest(anchor, tuple(allowed))
+                        ),
                     )
                 x = _coordinate("to", to[0], index)
                 y = _coordinate("to", to[1], index)
@@ -1714,8 +1788,8 @@ class AgentAPI:
             old_geom, new_geom = translate_geom(obj, dx, dy)
             planned.append((obj, new_geom, old_geom))
 
-        if locked:
-            raise batch_error(locked)
+        if errors:
+            raise batch_error(errors)
 
         # 両端の図形が同じ量だけ動くコネクタは、経由点も同じマクロで運ぶ。
         carried, left = carried_waypoints(document, deltas)
@@ -1733,6 +1807,8 @@ class AgentAPI:
             extra["carried"] = sorted(conn.id for conn, _, _ in carried)
         if left:
             extra["waypoints_left"] = sorted(left)
+        moved_ids = {o.id for o, _, _ in planned} | {conn.id for conn, _, _ in carried}
+        extra.update(self._group_members_left(moved_ids, {spec["id"] for spec in items}))
         return self._ok(
             moved=[
                 {"id": o.id, "bbox": list(resolved_bounding_box(document, o))}
@@ -1823,6 +1899,7 @@ class AgentAPI:
                     "connector は独立した位置の真実源を持たないため relative_to に指定できません",
                     id=relative_to,
                 )
+        listed = {o.id for o in objs} | ({reference.id} if reference is not None else set())
         before = _positions(objs)
         if action.startswith("distribute_"):
             axis = action.split("_", 1)[1]
@@ -1848,6 +1925,7 @@ class AgentAPI:
                 if moved
                 else f"対象が {required} 個未満か、既に整列済みのため何も動きませんでした"
             ),
+            **self._group_members_left({o.id for o in moved}, listed),
             **self._waypoints_left(_position_deltas([(o, before[o.id]) for o in moved])),
         )
 
@@ -1990,7 +2068,8 @@ class AgentAPI:
         1 件も適用先が無い束はエラーにする（バッチ丸ごとの no-op を作らない）。
         """
         self._require_revision(expect_revision)
-        if not isinstance(ids, list | tuple):
+        ids, style = plain(ids), plain(style)
+        if not isinstance(ids, list):
             raise AgentError("type_mismatch", "ids は配列です（定義だけなら ids=[]）")
         # 束の解決を先にやる。「束の指定が無い」ほうが「ids が空」より根本的な
         # 誤りなので、そちらを先に報告しないと修正案が 2 段階になる。
@@ -2144,7 +2223,8 @@ class AgentAPI:
                     "note": "3 列で並べます（列数は図に合わせて変えてください）",
                 },
             )
-        if origin is not None and (not isinstance(origin, list | tuple) or len(origin) != 2):
+        ids, origin = plain(ids), plain(origin)
+        if origin is not None and (not isinstance(origin, list) or len(origin) != 2):
             raise AgentError("type_mismatch", "origin は [x, y] です")
         gap = _coordinate("gap", gap)
         if gap_y is not None:
@@ -2174,6 +2254,7 @@ class AgentAPI:
                 if moved
                 else "対象が無いか（コネクタ・ロック済みは除外）、既にその配置になっています"
             ),
+            **self._group_members_left({o.id for o in moved}, {o.id for o in objs}),
             **self._waypoints_left(_position_deltas([(o, before[o.id]) for o in moved])),
         )
 
@@ -2699,6 +2780,148 @@ def _unselectable_hint(objs: list[BaseObject]) -> str:
     )
 
 
+def _natural_text_size(values: dict[str, Any]) -> tuple[float, float]:
+    """text の内容にちょうど合う箱の (width, height)。作成時の採寸と同じ。"""
+    from app.scene.items.text_item import default_text_size
+
+    font = QFont(values.get("font_family", "Noto Sans CJK JP"))
+    font.setPointSizeF(max(float(values.get("font_size", 18.0)), 1.0))
+    font.setBold(bool(values.get("bold", False)))
+    font.setItalic(bool(values.get("italic", False)))
+    return default_text_size(values.get("text", ""), font)
+
+
+def _remeasured_label(
+    obj: BaseObject, values: dict[str, Any], given: frozenset[str]
+) -> dict[str, float] | None:
+    """内容ちょうどの 1 行ラベルの本文を書き換えたときの箱（幅も測り直す）。該当しなければ None。
+
+    箱を手で広げた text と複数行の text は、幅を保つ今までの追従に任せる。
+    """
+    if obj.type != "text" or "text" not in values or "width" in given or "\n" in obj.text:
+        return None
+    old = {k: getattr(obj, k) for k in ("text", "font_family", "font_size", "bold", "italic")}
+    natural = _natural_text_size(old)
+    # 高さは `refit_text_height` の「内容ちょうど」と同じ 1px まで許す（様式の変更では
+    # 1px 以内の高さは書き換わらない）。
+    if abs(obj.width - natural[0]) > 0.5 or abs(obj.height - natural[1]) > 1.0:
+        return None
+    width, height = _natural_text_size({**old, **values})
+    shift = {"left": 0.0, "center": 0.5, "right": 1.0, "top": 0.0, "middle": 0.5, "bottom": 1.0}
+    geometry = {"width": width}
+    if "x" not in given:
+        geometry["x"] = obj.x + (obj.width - width) * shift[values.get("align", obj.align)]
+    if "height" not in given:
+        geometry["height"] = height
+        if "y" not in given:
+            geometry["y"] = obj.y + (obj.height - height) * shift[values.get("valign", obj.valign)]
+    return geometry
+
+
+def _move_item_errors(
+    obj: BaseObject, spec: dict[str, Any], index: int, force: bool
+) -> list[FieldError]:
+    """`move_objects` の要素で、黙って無視されることになる書き方を拒否する。"""
+    reserved = schema.RESERVED_KEYS["move_item"]
+    has_to = spec.get("to") is not None
+    has_relative = spec.get("relative") is not None
+    has_delta = "dx" in spec or "dy" in spec
+
+    def error(code: str, key: str | None, message: str, **extra: Any) -> FieldError:
+        return FieldError(code, message, key=key, index=index, id=obj.id, extra=extra)
+
+    unknown = [k for k in spec if k not in reserved]
+    if unknown:
+        allowed = sorted(reserved)
+        found = error(
+            "unknown_key",
+            unknown[0],
+            f"move_objects の要素に {unknown} はありません。"
+            "{dx, dy} / {to, anchor} / {relative} のどれかで書きます",
+            keys=unknown,
+            allowed=allowed,
+        )
+        if set(unknown) <= {"center", "at", "x", "y"}:
+            found.extra["suggestion"] = "to"
+        if has_to or has_relative or has_delta:
+            return [found]
+        point: Any = None
+        anchor: str | None = None
+        if set(unknown) == {"center"} and "anchor" not in spec:
+            point, anchor = spec["center"], "center"
+        elif set(unknown) == {"x", "y"} and "anchor" not in spec:
+            point = [spec["x"], spec["y"]]
+        elif set(unknown) == {"at"}:
+            names = ["top_left", *schema.BOX_ANCHOR_FRACTIONS]
+            given = spec.get("anchor")
+            given = "center" if given == "middle" else given
+            if given is None:
+                return [
+                    error(
+                        "missing_anchor",
+                        "anchor",
+                        "at は move_objects では to と書き、anchor（箱のどの点を置くか）が要ります",
+                        allowed=names,
+                    )
+                ]
+            if given in names:
+                point, anchor = spec["at"], given
+            else:
+                found.extra["allowed_anchors"] = names
+        if point is None:
+            return [found]
+        if not (
+            isinstance(point, list)
+            and len(point) == 2
+            and all(check_coordinate("to", c) is None for c in point)
+        ):
+            return [found]
+        # 経由点のある接続済みコネクタは to で置けない。ロック済みは force が無ければ通らない。
+        if (obj.type == "connector" and obj.waypoints) or (obj.locked and not force):
+            return [found]
+        item: dict[str, Any] = {"id": obj.id, "to": point}
+        if anchor is not None:
+            item["anchor"] = anchor
+        arguments: dict[str, Any] = {"items": [item]}
+        if force:
+            arguments["force"] = True
+        found.extra["corrected_call"] = {
+            "tool": "move_objects",
+            "arguments": arguments,
+            "note": "直した要素だけの形です。元のバッチの要素と差し替えて送ってください",
+        }
+        return [found]
+
+    errors: list[FieldError] = []
+    if not (has_to or has_relative or has_delta):
+        errors.append(
+            error(
+                "invalid_value",
+                None,
+                "動かす指定がありません。{dx, dy} / {to} / {relative} のどれか 1 つを書きます",
+            )
+        )
+    elif spec.get("anchor") is not None and not has_to:
+        errors.append(error("invalid_value", "anchor", "anchor は to と組で書きます"))
+    elif has_to and has_delta and not has_relative:
+        errors.append(error("invalid_value", "to", "to は dx / dy と併用できません"))
+    relative = spec.get("relative")
+    if isinstance(relative, dict):
+        keys = ("to", "side", "gap", "align")
+        for key in relative:
+            if key not in keys:
+                errors.append(
+                    error(
+                        "unknown_key",
+                        key,
+                        f"relative に {key!r} はありません",
+                        allowed=list(keys),
+                        suggestion=_suggest(key, keys),
+                    )
+                )
+    return errors
+
+
 def _check_math_renderable(
     type_name: str,
     values: dict[str, Any],
@@ -2787,7 +3010,7 @@ def _format_outline(document: Document, entries: list[dict[str, Any]]) -> str:
         f"{info['physical']['width_mm']}mm @{info['physical']['target_dpi']}dpi "
         f"-> export {info['export_px'][0]}x{info['export_px'][1]} | "
         f"bg {info['background']} | revision {document.revision}",
-        f"{'z':<3} {'id':<5} {'type':<10} {'name':<14} geometry",
+        f"{'z':<3} {'id':<5} {'type':<10} {'group':<5} {'name':<14} geometry",
     ]
     for entry in sorted(entries, key=lambda e: e["z_index"]):
         bbox = entry["bbox"]
@@ -2809,9 +3032,13 @@ def _format_outline(document: Document, entries: list[dict[str, Any]]) -> str:
             label = obj.label
             short = label if len(label) <= 24 else label[:23] + "…"
             geom += f" label={short!r}"
+        if not entry["visible"]:
+            geom += " hidden"
+        if entry["locked"]:
+            geom += " locked"
         lines.append(
             f"{entry['z_index']:<3} {entry['id']:<5} {entry['type']:<10} "
-            f"{(entry['name'] or '-')[:14]:<14} {geom}"
+            f"{entry.get('group_id', '-'):<5} {(entry['name'] or '-')[:14]:<14} {geom}"
         )
     return "\n".join(lines)
 

@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QPainter,
+    QPainterPath,
+    QPainterPathStroker,
+    QPen,
+)
 
 from app.graphics.grid import crisp_fills, grid_ops, has_cell_ink, ink_margin
 from app.scene.items.box_item import BoxItem
@@ -16,7 +23,7 @@ _MIN_HIT_WIDTH = 8.0
 
 
 class _Step(NamedTuple):
-    #: 矩形の列。格子線のときは 1 本の `QPainterPath`。
+    #: 矩形の列。格子線のときは 1 本の `QPainterPath`（半透明なら線の輪郭）。
     shape: list[QRectF] | QPainterPath
     radius: float
     pen: QPen
@@ -41,6 +48,9 @@ class GridItem(BoxItem):
 
     def _build_steps(self) -> list[_Step]:
         steps: list[_Step] = []
+        # Qt は不透明度を描画命令（パスの区間）ごとに合成するので、SVG / PDF と
+        # 濃さがそろうように描き分ける。不透明なら速い経路のまま。
+        translucent = self.obj.opacity < 1
         for op in grid_ops(self.obj, self._w, self._h):
             if op.lines:
                 shape: list[QRectF] | QPainterPath = QPainterPath()
@@ -58,7 +68,13 @@ class GridItem(BoxItem):
                 pen.setCapStyle(Qt.PenCapStyle.SquareCap)
                 pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
                 brush = QBrush(Qt.BrushStyle.NoBrush)
-            steps.append(_Step(shape, op.radius, pen, brush, op.fill is not None, op.ordered))
+            if translucent and isinstance(shape, QPainterPath):
+                # 線の交点が濃くならないように、輪郭にして 1 回で塗る。
+                shape = QPainterPathStroker(pen).createStroke(shape)
+                shape.setFillRule(Qt.FillRule.WindingFill)
+                pen, brush = QPen(Qt.PenStyle.NoPen), QBrush(pen.color())
+            ordered = op.ordered or (translucent and op.overlapping)
+            steps.append(_Step(shape, op.radius, pen, brush, op.fill is not None, ordered))
         return steps
 
     def paint(self, painter: Any, option: Any, widget: Any = None) -> None:

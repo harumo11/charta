@@ -42,7 +42,7 @@ import numpy as np
 
 from app.graphics import boxes as bx
 from app.graphics import legibility
-from app.graphics.grid import cell_color_at, has_filled_cell, hides_box
+from app.graphics.grid import cell_color_at, has_filled_cell, hides_box, is_cell_color, spans
 from app.graphics.polyline import length_outside_box, polyline_length
 from app.graphics.strokes import FILL_TYPES, is_stroked, is_unfilled
 
@@ -90,9 +90,18 @@ LABEL_SAME_PATH_WIDTH_PX = 2.0
 _CROSS_EPSILON_PX = 1e-6
 #: 上の距離を測るために線分を刻む間隔(px)。
 _PATH_SAMPLE_PX = 0.5
-#: 楕円 1 周・角丸 1 隅の輪郭線を近似する線分の数。
+#: 楕円 1 周・角丸 1 隅の輪郭線を近似する線分の数（下限）。大きい半径では弦と弧の
+#: ずれが `_ARC_SAG_PX` に収まる数まで増やす。
 _ELLIPSE_SEGMENTS = 32
 _CORNER_SEGMENTS = 8
+_ARC_SAG_PX = 0.25
+_MAX_ARC_SEGMENTS = 512
+#: 塗りなしの図形の線が、奥の図形の箱をこの割合以上覆うなら「隠している」とする。
+_HIDDEN_SHARE = 0.5
+#: 線の太さが奥の箱の短辺のこの比未満なら、覆う割合は調べない。
+_HIDING_STROKE_RATIO = 0.5
+#: 覆う割合を測る標本の 1 辺の数。
+_HIDDEN_SAMPLES = 16
 
 #: 文字がその図形の「ラベル」だとみなすのに必要な、図形内に入っている面積の比。
 #: 中心が乗っているだけで判定すると、上を流れてきただけの注釈を誤ってラベル扱いする。
@@ -147,6 +156,7 @@ class ObjectSnapshot:
     cell_gap: float = 0.0
     cell_radius: float = 0.0
     cell_stroked: bool = False
+    cell_stroke_width: float = 0.0
     #: ロック済み（`move_objects` は force が無いと拒否する）。
     locked: bool = False
     #: 線の端・コネクタの端のどれかが図形につながっている。
@@ -299,16 +309,50 @@ def labels_shape(text: ObjectSnapshot, shape: ObjectSnapshot) -> bool:
 # --------------------------------------------------------------------------
 
 
+def only_lines(obj: Any) -> bool:
+    """面を塗らないか。grid は塗ったセルが 1 つも無いとき（モデルにもそのまま使える）。"""
+    if obj.type == "grid":
+        return not has_filled_cell(obj.cells)
+    return is_unfilled(obj)
+
+
+def draws_lines(obj: ObjectSnapshot) -> bool:
+    """描かれる線があるか（外周の線か grid のセルの線）。"""
+    return is_stroked(obj) or (obj.type == "grid" and obj.cell_stroked)
+
+
+def _arc_steps(radius: float, minimum: int, share: int) -> int:
+    """半径 `radius` の弧の分割数。`share` は 1 周をいくつに分けた弧か。"""
+    if radius <= 1.0:
+        return minimum
+    full = math.pi / math.acos(1.0 - _ARC_SAG_PX / radius)
+    return min(max(minimum, math.ceil(full / share)), _MAX_ARC_SEGMENTS)
+
+
+def _rotated_segments(
+    segments: np.ndarray, center: tuple[float, float], rotation: float
+) -> np.ndarray:
+    """線分 (S,4) を `bx.rotate_point` と同じ向きに回す。"""
+    if rotation == 0.0:
+        return segments
+    angle = math.radians(rotation)
+    cos, sin = math.cos(angle), math.sin(angle)
+    points = segments.reshape(-1, 2) - center
+    turned = points @ np.array([[cos, sin], [-sin, cos]]) + center
+    return turned.reshape(-1, 4)
+
+
 def outline_segments(shape: ObjectSnapshot) -> np.ndarray:
     """rect / ellipse の輪郭線の中心を通る閉じた折れ線 (S,4: x0,y0,x1,y1)。角丸・回転つき。"""
     x, y, w, h = bx.normalized(shape.box)
     center = (x + w / 2.0, y + h / 2.0)
     if shape.type == "ellipse":
         rx, ry = w / 2.0, h / 2.0
-        arcs, steps = [(*center, 0.0, 2.0 * math.pi)], _ELLIPSE_SEGMENTS
+        arcs = [(*center, 0.0, 2.0 * math.pi)]
+        steps = _arc_steps(max(rx, ry), _ELLIPSE_SEGMENTS, 1)
     else:
         rx = ry = max(min(shape.corner_radius, w / 2.0, h / 2.0), 0.0)
-        steps = _CORNER_SEGMENTS if rx > 0.0 else 1
+        steps = _arc_steps(rx, _CORNER_SEGMENTS, 4) if rx > 0.0 else 1
         quarter = math.pi / 2.0
         arcs = [
             (cx, cy, k * quarter, (k + 1) * quarter)
@@ -329,45 +373,136 @@ def outline_segments(shape: ObjectSnapshot) -> np.ndarray:
     return np.array([(*p, *q) for p, q in zip(ring, ring[1:] + ring[:1], strict=True)], dtype=float)
 
 
-def outline_enters(shape: ObjectSnapshot, text: ObjectSnapshot, rect: Box) -> bool:
-    """`shape` の輪郭線のインクが、`text` の矩形 `rect` へ許容量を超えて入るか。
+def _cell_line_segments(shape: ObjectSnapshot) -> np.ndarray:
+    """grid のセルの線 (S,4)。`grid_ops` と同じく、すき間も角丸も無ければ通しの線。"""
+    x, y, w, h = bx.normalized(shape.box)
+    rows = shape.cells
+    xs = spans(w, len(rows[0]), shape.cell_gap) if rows else []
+    ys = spans(h, len(rows), shape.cell_gap) if rows else []
+    if not xs or not ys:
+        return np.empty((0, 4))
+    if shape.cell_gap <= 0 and shape.cell_radius <= 0:
+        lines = [(v, 0.0, v, h) for v in (0.0, *(x1 for _, x1 in xs))]
+        lines += [(0.0, v, w, v) for v in (0.0, *(y1 for _, y1 in ys))]
+        segments = np.array(lines, dtype=float)
+    else:
+        # セルごとの矩形の 4 辺（角丸は直角とみなし、所見を残す側に倒す）。
+        x0, x1 = np.tile(np.array(xs, dtype=float), (len(ys), 1)).T
+        y0, y1 = np.repeat(np.array(ys, dtype=float), len(xs), axis=0).T
+        edges = ((x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0))
+        segments = np.concatenate([np.column_stack(edge) for edge in edges])
+    return _rotated_segments(segments + (x, y, x, y), (x + w / 2.0, y + h / 2.0), shape.rotation)
+
+
+#: 1 回の `check_overlap` の間だけ使う、id -> 輪郭線 (線分, 線幅の半分)。
+InkCache = dict[int, tuple[np.ndarray, np.ndarray]]
+
+
+def outline_ink(
+    shape: ObjectSnapshot, cache: InkCache | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """描かれる線の線分 (S,4) と線幅の半分 (S,)。外周の線と grid のセルの線。"""
+    if cache is not None and shape.id in cache:
+        return cache[shape.id]
+    segments, half = [np.empty((0, 4))], [np.empty(0)]
+    if is_stroked(shape):
+        segments.append(outline_segments(shape))
+        half.append(np.full(len(segments[-1]), shape.stroke_width / 2.0))
+    if shape.type == "grid" and shape.cell_stroked:
+        segments.append(_cell_line_segments(shape))
+        half.append(np.full(len(segments[-1]), shape.cell_stroke_width / 2.0))
+    ink = (np.concatenate(segments), np.concatenate(half))
+    if cache is not None:
+        cache[shape.id] = ink
+    return ink
+
+
+def outline_enters(
+    shape: ObjectSnapshot, text: ObjectSnapshot, rect: Box, cache: InkCache | None = None
+) -> bool:
+    """`shape` の線のインクが、`text` の矩形 `rect` へ許容量を超えて入るか。
 
     `rect` は回転前の座標で、回転中心は `text.box` の中心。判定は線のラベルと同じ
     `segments_cross`。
     """
-    segments = outline_segments(shape)
-    if text.rotation != 0.0:
-        center = bx.box_center(bx.normalized(text.box))
-        segments = np.array(
-            [
-                [v for p in ((a, b), (c, d)) for v in bx.rotate_point(p, center, -text.rotation)]
-                for a, b, c, d in segments.tolist()
-            ]
-        )
-    half = np.full(len(segments), shape.stroke_width / 2.0)
+    framed_only = shape.type == "rect" or (shape.type == "grid" and not shape.cell_stroked)
+    if framed_only and shape.rotation == 0.0 and text.rotation == 0.0:
+        # 枠の内側に収まる矩形には線が届かない（線分を作らずに済ませる）。
+        x, y, w, h = bx.normalized(shape.box)
+        radius = max(min(shape.corner_radius, w / 2.0, h / 2.0), 0.0)
+        inset = max(shape.stroke_width, 0.0) / 2.0 + radius
+        rx, ry, rw, rh = bx.normalized(rect)
+        if (
+            rx >= x + inset
+            and ry >= y + inset
+            and rx + rw <= x + w - inset
+            and ry + rh <= y + h - inset
+        ):
+            return False
+    segments, half = outline_ink(shape, cache)
+    segments = _rotated_segments(segments, bx.box_center(bx.normalized(text.box)), -text.rotation)
     return bool(segments_cross(box_corners([bx.normalized(rect)]), segments, half)[0])
 
 
-def overlap_harms(front: ObjectSnapshot, back: ObjectSnapshot) -> bool:
+def hidden_share(
+    front: ObjectSnapshot, back: ObjectSnapshot, cache: InkCache | None = None
+) -> float:
+    """`back` の箱のうち、`front` の線のインクが覆う割合（標本による近似）。
+
+    線が `back` より十分細いときは調べずに 0.0。
+    """
+    x, y, w, h = bx.normalized(back.box)
+    widest = max(front.stroke_width, front.cell_stroke_width)
+    if w <= 0.0 or h <= 0.0 or widest < _HIDING_STROKE_RATIO * min(w, h):
+        return 0.0
+    segments, half = outline_ink(front, cache)
+    steps = (np.arange(_HIDDEN_SAMPLES) + 0.5) / _HIDDEN_SAMPLES
+    px, py = (v.ravel() for v in np.meshgrid(x + steps * w, y + steps * h))
+    points = _rotated_segments(
+        np.column_stack([px, py, px, py]), (x + w / 2.0, y + h / 2.0), back.rotation
+    )[:, :2]
+    # 標本に届かない線分は先に落とす（細かい grid は線分が数万本ある）。
+    low = np.minimum(segments[:, :2], segments[:, 2:]) - half[:, None]
+    high = np.maximum(segments[:, :2], segments[:, 2:]) + half[:, None]
+    near = np.all((low <= points.max(axis=0)) & (high >= points.min(axis=0)), axis=1)
+    segments, half = segments[near], half[near]
+    covered = np.zeros(len(points), dtype=bool)
+    for i in range(0, len(segments), 1024):
+        start = segments[i : i + 1024, :2]
+        delta = segments[i : i + 1024, 2:] - start
+        relative = points[:, None, :] - start
+        norm = np.maximum((delta**2).sum(axis=1), 1e-12)
+        t = np.clip((relative * delta).sum(axis=2) / norm, 0.0, 1.0)
+        off = relative - t[..., None] * delta
+        covered |= np.any(np.hypot(off[..., 0], off[..., 1]) <= half[i : i + 1024], axis=1)
+    return float(covered.mean())
+
+
+def overlap_harms(
+    front: ObjectSnapshot, back: ObjectSnapshot, cache: InkCache | None = None
+) -> bool:
     """重なっている 2 つが、互いの見た目を損なうか（`overlap` の唯一の判定）。
 
-    塗りなしの図形（`is_unfilled`）は輪郭線しか描かないので、次の場合だけ真にする:
-    手前の塗り・画像が奥の輪郭線を隠すとき、輪郭線が文字の矩形（背景つきの text が
-    手前なら箱）へ入るとき。線も無い図形は何も描かないので偽（`invisible` が出る）。
-    `text_rect` が無い（math など）場合は箱で判定し、所見を残す側に倒す。
+    面を塗らないもの（`only_lines`）は線しか描かないので、次の場合だけ真にする:
+    手前の塗り・画像が奥の線に掛かるとき、手前の線が奥の塗り・画像の半分以上を覆うとき、
+    線が文字の矩形（背景つきの text が手前なら箱）へ入るとき。線も無いものは何も
+    描かないので偽（`invisible` が出る）。`text_rect` が無い（math など）場合は箱で
+    判定し、所見を残す側に倒す。
     """
-    if not (is_unfilled(front) or is_unfilled(back)):
+    if not (only_lines(front) or only_lines(back)):
         return True
-    if any(is_unfilled(o) and not is_stroked(o) for o in (front, back)):
+    if any(only_lines(o) and not draws_lines(o) for o in (front, back)):
         return False
     # text_block は背景つきの text で None になるので、字面の矩形は text_rect を使う。
     if back.type in _TEXTUAL_TYPES:
-        return outline_enters(front, back, back.text_rect or back.box)
+        return outline_enters(front, back, back.text_rect or back.box, cache)
     if front.type in _TEXTUAL_TYPES:
-        if front.background is not None and outline_enters(back, front, front.box):
+        if front.background is not None and outline_enters(back, front, front.box, cache):
             return True
-        return outline_enters(back, front, front.text_rect or front.box)
-    return not is_unfilled(front)
+        return outline_enters(back, front, front.text_rect or front.box, cache)
+    if not only_lines(front):
+        return outline_enters(back, front, front.box, cache)
+    return not only_lines(back) and hidden_share(front, back, cache) >= _HIDDEN_SHARE
 
 
 def label_opaque(obj: ObjectSnapshot) -> bool:
@@ -379,8 +514,8 @@ def label_obstacle(obj: ObjectSnapshot) -> bool:
     """ラベルの背景に欠かれうる、見えている箱型のオブジェクトか。"""
     if not obj.visible or not obj.areal or obj.opacity <= 0.0:
         return False
-    if is_unfilled(obj):
-        return is_stroked(obj)
+    if only_lines(obj):
+        return draws_lines(obj)
     if obj.type == "text":
         return bool(obj.text) or obj.background is not None
     return obj.box[2] != 0.0 and obj.box[3] != 0.0
@@ -488,13 +623,6 @@ def segments_cross(boxes: np.ndarray, segments: np.ndarray, half: np.ndarray) ->
     return np.any(inside > _CROSS_EPSILON_PX, axis=1)
 
 
-def _paints_inside(shape: ObjectSnapshot) -> bool:
-    """図形の内側に何か塗るか。grid は塗ったセルが 1 つでもあれば真。"""
-    if shape.type == "grid":
-        return has_filled_cell(shape.cells)
-    return not is_unfilled(shape)
-
-
 def shapes_a_label_may_sit_in(
     owner: ObjectSnapshot, shapes: list[ObjectSnapshot], corners: np.ndarray
 ) -> np.ndarray:
@@ -511,7 +639,7 @@ def shapes_a_label_may_sit_in(
     allowed = np.array(
         [
             shape.type not in _TEXTUAL_TYPES
-            and not (shape.z_index > owner.z_index and _paints_inside(shape))
+            and not (shape.z_index > owner.z_index and not only_lines(shape))
             for shape in shapes
         ],
         dtype=bool,
@@ -716,13 +844,9 @@ def check_invisible(snapshot: DocumentSnapshot, *, invisible: bool) -> list[dict
     for obj in snapshot.objects:
         if not obj.visible:
             continue
-        if obj.type == "grid":
-            drawn = has_filled_cell(obj.cells) or obj.cell_stroked
-        elif obj.type in FILL_TYPES:
-            drawn = not is_unfilled(obj)
-        else:
+        if obj.type != "grid" and obj.type not in FILL_TYPES:
             continue
-        if drawn or is_stroked(obj):
+        if not only_lines(obj) or draws_lines(obj):
             continue
         findings.append(
             _finding(
@@ -956,6 +1080,7 @@ def check_overlap(snapshot: DocumentSnapshot, *, overlap: bool, occluded: bool) 
         return []
     candidates = [o for o in snapshot.objects if o.visible and o.areal]
     findings: list[dict[str, Any]] = []
+    cache: InkCache = {}
     for i, a in enumerate(candidates):
         for b in candidates[i + 1 :]:
             if a.group_id is not None and a.group_id == b.group_id:
@@ -1003,7 +1128,7 @@ def check_overlap(snapshot: DocumentSnapshot, *, overlap: bool, occluded: bool) 
             if smaller <= 0.0:
                 continue
             ratio = inter_area / smaller
-            if ratio < OVERLAP_MIN_RATIO or not overlap_harms(front, back):
+            if ratio < OVERLAP_MIN_RATIO or not overlap_harms(front, back, cache):
                 continue
             mover, anchor = overlap_mover(a, b)
             findings.append(
@@ -1041,6 +1166,42 @@ def overlap_mover(a: ObjectSnapshot, b: ObjectSnapshot) -> tuple[ObjectSnapshot,
     return (a, b) if a.z_index > b.z_index else (b, a)
 
 
+def _color_under(grid: ObjectSnapshot, obj: ObjectSnapshot) -> str | None:
+    """`obj` の文字の矩形の半分以上を塗ったセルが覆うなら、そのうち最も広い色。"""
+    x, y, w, h = bx.normalized(grid.box)
+    own = bx.box_center(bx.normalized(obj.box))
+    quad = []
+    for corner in bx.corners(obj.text_rect or obj.box):
+        turned = bx.rotate_point(corner, own, obj.rotation)
+        px, py = bx.rotate_point(turned, (x + w / 2.0, y + h / 2.0), -grid.rotation)
+        quad.append((px - x, py - y))
+    left, right = min(p[0] for p in quad), max(p[0] for p in quad)
+    top, bottom = min(p[1] for p in quad), max(p[1] for p in quad)
+    xs = spans(w, len(grid.cells[0]), grid.cell_gap)
+    areas: dict[str, float] = {}
+    for (y0, y1), row in zip(spans(h, len(grid.cells), grid.cell_gap), grid.cells, strict=False):
+        if y1 <= top or y0 >= bottom:
+            continue
+        for (x0, x1), cell in zip(xs, row, strict=False):
+            if x1 <= left or x0 >= right or not is_cell_color(cell):
+                continue
+            clipped = bx.clip_polygon(quad, bx.corners((x0, y0, x1 - x0, y1 - y0)))
+            areas[cell] = areas.get(cell, 0.0) + bx.polygon_area(clipped)
+    if not areas or sum(areas.values()) < bx.polygon_area(quad) / 2.0:
+        return None
+    return max(areas, key=areas.__getitem__)
+
+
+def _in_grid_gap(grid: ObjectSnapshot, px: float, py: float) -> bool:
+    """grid の箱の中の点（左上が原点）が、セルの間のすき間にあるか。"""
+    _x, _y, w, h = bx.normalized(grid.box)
+    if not grid.cells or not grid.cells[0]:
+        return False
+    xs = spans(w, len(grid.cells[0]), grid.cell_gap)
+    ys = spans(h, len(grid.cells), grid.cell_gap)
+    return not (any(a <= px <= b for a, b in xs) and any(a <= py <= b for a, b in ys))
+
+
 def background_behind(snapshot: DocumentSnapshot, obj: ObjectSnapshot) -> tuple[str | None, str]:
     """`obj` の背後の色と、その出どころ。
 
@@ -1071,6 +1232,9 @@ def background_behind(snapshot: DocumentSnapshot, obj: ObjectSnapshot) -> tuple[
             color = cell_color_at(
                 other.cells, other.cell_gap, box[2], box[3], x - box[0], y - box[1]
             )
+            if color is None and _in_grid_gap(other, x - box[0], y - box[1]):
+                # 中心がすき間でも、文字はセルに乗っていることがあるので面積で見る。
+                color = _color_under(other, obj)
             if color is None:
                 continue  # null セル・すき間は透けるので、さらに下を見る
             return (color, f"object:{other.id}")

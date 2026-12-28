@@ -255,6 +255,13 @@ def test_text_content_follow_equivalence_across_paths(
     item.commit_text(_NEW_CONTENT)
     assert stack.index() == idx0 + 1, "commit_text は1 undo マクロにまとまるはず"
 
+    if sized == "auto":
+        # エージェント経路だけは、内容ちょうどの 1 行ラベルの幅も測り直す。
+        font = font_for(obj_update)
+        natural = default_text_size(_NEW_CONTENT, font)
+        assert (obj_update.width, obj_update.height) == pytest.approx(natural)
+        assert _geom(obj_panel) == _geom(obj_commit)
+        return
     assert _geom(obj_panel) == _geom(obj_update) == _geom(obj_commit), (
         f"valign={valign} sized={sized}: "
         f"panel={_geom(obj_panel)} update={_geom(obj_update)} commit_text={_geom(obj_commit)}"

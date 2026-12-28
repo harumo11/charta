@@ -168,6 +168,8 @@ _EXEC_NOTES: tuple[str, ...] = (
     "（timeout_s で調整）",
     "実行全体が 1 undo マクロ（ラベル 'AI: exec'）にまとまるので、"
     "人間は Ctrl+Z 一発で結果をまるごと戻せる",
+    "途中で例外が出ても、そこまでの変更は戻らず 1 件の undo として残る"
+    "（error.partial_changes が true。undo_redo で戻す）",
     "GUI スレッドで走るため実行中は画面が固まる。長い処理には向かない",
     "3 手以上の複合操作（グリッド配置・一括リスタイル等）は、宣言的ツールを"
     "何度も呼ぶよりこちらのほうが往復が減って速い",
@@ -193,8 +195,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "get_scene": MethodSpec(
         summary="存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 選択）。",
-        example={"detail": "summary", "format": "outline"},
+        example={"format": "outline"},
         notes=(
+            'format="outline" は objects の代わりに 1 行 1 オブジェクトの表 outline を返す'
+            "（group 列つき。非表示は hidden、ロックは locked。detail は効かない。"
+            '本文や色が要るときは format="json"）',
             'detail="full" のコネクタは、解いた経路の点列 route も返す',
             'detail="full" の curve / freehand は、頂点の絶対座標 points_px も返す'
             "（32 点を超えると省略）",
@@ -202,7 +207,10 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "get_svg": MethodSpec(
         summary="SVG テキストとしての「読める」ビュー（画像を含む図では巨大になりうる）。",
-        notes=("max_bytes（既定 100000）を超えるとエラー。画像は Base64 で入るので大きくなる",),
+        notes=(
+            "max_bytes（既定 100000）を超えるとエラー。画像は Base64 で入るので大きくなる",
+            "charta_exec の print は 20,000 文字で切れる。全文は export_file で書き出して読む",
+        ),
         mcp_tool=None,
         alternative="export_file(kind='svg') で書き出し、そのファイルを読む",
     ),
@@ -221,7 +229,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         "出力実寸で小さすぎる文字・塗りも線も無く不可視な図形）。読み取り専用。",
         example={"checks": ["overlap", "low_contrast"]},
         notes=(
-            "PNG を書き出さないので render より安く、判定もぶれない。"
+            "PNG を書き出さないので render_canvas より安く、判定もぶれない。"
             "描いた直後に 1 回呼ぶと「見えているつもり」の失敗をまとめて潰せる",
             "所見の corrected_call はそのまま送れる"
             "（move_objects / update_objects / order_objects のいずれか）。"
@@ -230,12 +238,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "（part='label'）。相手が図形なら other_part は無い。other_part='line' は他の線で、"
             "relation='struck' は文字の上を線が通る、'covers' はラベルが線を隠す。"
             "other_part='label' は他のラベルで、1 組 1 件、id は奥の方",
-            "塗りなし（fill=null）の rect / ellipse は輪郭線だけとして扱う。強調の枠を他の"
-            "図形・画像の上に重ねても overlap は出ない（線が文字の上を通るときと、塗りのある"
-            "図形や画像が手前から枠線を隠すときは出る）。枠どうしの衝突も出ないので、塗りなしの"
-            "箱を並べた図は render_canvas でも確かめる。意図して重ねたものは "
-            "order_objects(action='group') で 1 つのグループにすると"
-            " overlap も occluded も出ない。",
+            schema._CRITIQUE_NOTE,
             "ラベル同士の所見の案は、奥のラベルに置き場が無いと手前（other_id）のラベルを動かす",
             "ラベルの所見は、自分の線の近く（64px か箱の高さ以内）に、その所見を消せる位置が"
             "無いとき（線・ラベルとの重なりと small_text は、何にも掛からない位置が無いとき）は"
@@ -258,7 +261,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "checks 省略で全件。ids を渡すと、その id を参照する所見だけに絞る",
             "async_=True で即座に job_id を返しワーカースレッドで解析する"
             "（オブジェクトが数百ある図向け）。結果は get_job で拾う",
-            "render(include=['warnings']) も同じ検査を返すが、suggestion は付かない",
+            "render_canvas(include=['warnings']) も同じ検査を返すが、corrected_call は付かない",
         ),
     ),
     "create_objects": MethodSpec(
@@ -267,7 +270,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             param="items",
             element=_CREATE_ITEM_FIELDS,
             reserved=_reserved("create_item"),
-            note="type / ref 以外のキーはすべて type ごとのプロパティ"
+            note="type / ref と配置・所属の指定（"
+            + " / ".join(sorted(_RESERVED["create_item"] - {"type", "ref"}))
+            + "）以外のキーはすべて type ごとのプロパティ"
             "（describe_schema(type=...) で確認）。全件検証が通るまで 1 つも適用しない",
         ),
         example={
@@ -407,6 +412,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "位置を変えたいなら move_objects のほうが確実（line/arrow でも正しく動く）",
             "x / y（line は p1 / p2）を書き換えてもコネクタの経由点は運ばない。"
             "取り残されたコネクタは waypoints_left に出る",
+            "text の本文を変えると、width を指定せず箱が内容ちょうどの 1 行ラベルなら幅も測り直す"
+            "（align の辺を保ち、高さは valign を保つ。同じ undo）。"
+            "手で大きさを変えた箱と複数行の text は幅を保つ",
             schema._POINTS_PX_NOTE,
             schema._CENTER_NOTE,
         ),
@@ -417,7 +425,9 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             param="items",
             element=_MOVE_ITEM_FIELDS,
             reserved=_reserved("move_item"),
-            note="{id, dx, dy} / {id, to, anchor} / {id, relative} のいずれか 1 つ",
+            note="{id, dx, dy} / {id, to, anchor} / {id, relative} のいずれか 1 つ。"
+            "他のキー、移動指定なし、to の無い anchor、to と dx / dy の併用、"
+            "relative の中の未知キーはエラー",
         ),
         example={
             "items": [
@@ -435,6 +445,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "取り残されたコネクタは waypoints_left に出る",
             "ロック済みオブジェクトは force=true が無ければ拒否される（何も動かさない）",
             "座標と移動量は有限の数（絶対値 1e7 まで）",
+            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る",
             "図形につながっていて経由点があるコネクタは to / relative で動かせない"
             "（dx / dy か update_objects の waypoints を使う）",
         ),
@@ -445,10 +456,16 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     ),
     "duplicate_objects": MethodSpec(
         summary="オブジェクトを少しずらして複製する。",
-        notes=("グループは新しい共通の group_id になる。戻り値の created は ids と同じ順",),
+        notes=(
+            "グループは新しい共通の group_id になる。戻り値の created は ids と同じ順",
+            "複製は元から x / y とも +20 px ずれた位置にできる（dx / dy の引数は無い）",
+        ),
         mcp_tool=None,
-        alternative="get_scene(detail='full') の値から create_objects で作り直す"
-        "（画像は place_image。マスクは引き継げない）",
+        alternative="get_scene(detail='full') の properties から id / z / group_id を除いて"
+        " create_objects に渡す（line / arrow は x / y / width / height / rotation も除いて"
+        " p1 / p2 で書き、グループは group で指定）。コネクタは connect_objects で結び直す。"
+        "32 点を超える curve / freehand と 400 セルを超える grid は値が省略されるので"
+        "複製できない。画像は place_image（マスクは引き継げない）",
     ),
     "arrange_objects": MethodSpec(
         summary="整列（左/右/上/下/水平中央/垂直中央）または等間隔分布。",
@@ -463,6 +480,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "relative_to に id を渡すと、その辺・中心を基準に ids を揃える"
             "（基準自身は動かない）。distribute_* との併用はエラー",
             "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
+            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る",
             "ロック済みは force=true が無ければ除いて続行する（除いた id は返らない）",
         ),
     ),
@@ -483,7 +501,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "混在した型に同じ見た目を配るならこちらを使う",
             "幾何・内容・識別のキー（x / latex / src 等）は受け付けない"
             "（それらは update_objects の仕事）",
-            "v1 ではスタイルの削除は提供しない（charta_exec が逃げ道）",
+            "v1 ではスタイルの削除は提供しない（charta_exec が使えるなら、それが逃げ道）",
         ),
     ),
     "layout_objects": MethodSpec(
@@ -500,6 +518,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "mode='grid' には columns が必須。列幅は各列の最大幅、行高は各行の最大高",
             "origin 省略時は対象全体の現在の外接矩形の左上から並べ直す",
             "位置だけを変える（サイズは変えない）。コネクタとロック済みは対象外",
+            "グループは一緒に動かない。指定しなかったメンバーは group_members_left に出る",
             "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
         ),
     ),
@@ -575,7 +594,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             # 名前空間に無い変数を参照しないこと（そのまま送って NameError になる
             # 実例は、発見性を上げるどころか最初の 1 往復を無駄にする）。
             "source": (
-                "ids = [o['id'] for o in api.get_scene()['objects']]\n"
+                "ids = [o['id'] for o in api.get_scene()['objects']\n"
+                "       if o['type'] != 'connector' and not o['locked']]\n"
                 "for i, oid in enumerate(ids):\n"
                 "    api.move_objects([{'id': oid, "
                 "'to': [60 + (i % 4) * 440, 60 + (i // 4) * 320]}])"
@@ -591,6 +611,37 @@ METHOD_SPECS: dict[str, MethodSpec] = {
 API_ONLY_METHODS: tuple[str, ...] = tuple(
     sorted(name for name, spec in METHOD_SPECS.items() if spec.mcp_tool is None)
 )
+
+
+_SEE_CREATE = "points_px / center / at の書き方は create_objects の notes と同じ"
+
+#: 全件を返すときだけ短い参照に差し替える notes（メソッド名 -> {含む文面: 参照}）。
+#: 差し替え先の全文は object_types の note か create_objects の notes にある。
+_SHARED_NOTES: dict[str, dict[str, str]] = {
+    "create_objects": {
+        schema._WAYPOINTS_NOTE: "connections の線が通る点は waypoints で指定できる"
+        "（書き方は object_types.connector の waypoints の note）",
+        schema._GRID_NOTE: "cells の書き方は object_types.grid の cells の note",
+    },
+    "connect_objects": {
+        schema._ORTHOGONAL_ANCHOR_NOTE: "アンカーと経路の関係は "
+        "object_types.connector の routing の note",
+        schema._WAYPOINTS_NOTE: "waypoints の書き方は "
+        "object_types.connector の waypoints の note",
+    },
+    "update_objects": {
+        schema._POINTS_PX_NOTE: _SEE_CREATE,
+        schema._CENTER_NOTE: _SEE_CREATE,
+    },
+}
+
+
+def _notes_for(name: str, spec: MethodSpec, short: bool) -> list[str]:
+    if not short:
+        return list(spec.notes)
+    shared = _SHARED_NOTES.get(name, {})
+    notes = [next((ref for text, ref in shared.items() if text in n), n) for n in spec.notes]
+    return list(dict.fromkeys(notes))
 
 
 def deprecated_params(method: str) -> frozenset[str]:
@@ -612,6 +663,7 @@ def describe_methods(
     `only` を指定すると 1 件に絞る。存在しない名前は `KeyError` を投げる
     （呼び出し側でエージェント向けのエラー `unknown_method` に変換すること）。
     `exec_enabled` が False なら、MCP ツールの無いメソッドの `via` は None になる。
+    全件（`only` なし）は object_types と一緒に返すので、共有の長い notes を参照に置き換える。
     """
     if only is not None and only not in METHOD_SPECS:
         raise KeyError(only)
@@ -634,6 +686,7 @@ def describe_methods(
             entry["call"] = f"api.{name}(...)"
             entry["alternative"] = spec.alternative
         if name == "charta_exec":
+            entry["enabled"] = exec_enabled
             entry["api_only_methods"] = list(API_ONLY_METHODS)
         if spec.batch is not None:
             entry["batch"] = {
@@ -650,6 +703,6 @@ def describe_methods(
         if spec.deprecated_aliases:
             entry["deprecated_aliases"] = dict(spec.deprecated_aliases)
         if spec.notes:
-            entry["notes"] = list(spec.notes)
+            entry["notes"] = _notes_for(name, spec, short=only is None)
         methods[name] = entry
     return {"methods": methods}

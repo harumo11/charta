@@ -370,7 +370,9 @@ class AgentHost(QObject):
         if not self._exec_enabled:
             raise AgentError(
                 "not_editable",
-                "charta_exec は無効化されています（--no-agent-exec で起動されています）",
+                "charta_exec は無効化されています（--no-agent-exec で起動されています）。"
+                "api_only_methods の代わりは "
+                "describe_schema(method=<名前>) の alternative にあります",
             )
         from app.agent.exec_env import run_exec
 

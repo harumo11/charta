@@ -90,7 +90,7 @@ def build_namespace(api: AgentAPI, window: MainWindow) -> dict[str, Any]:
     }
 
 
-def _install_watchdog(deadline: float) -> Any:
+def _install_watchdog(deadline: float, timeout: float) -> Any:
     """`sys.settrace` で行ごとに期限を確認し、超えたら例外を投げるフックを入れる。
 
     Python の実行を外から中断する手段が無いので、トレースフックで自発的に
@@ -100,7 +100,10 @@ def _install_watchdog(deadline: float) -> Any:
 
     def _trace(frame: Any, event: str, arg: Any) -> Any:
         if time.monotonic() > deadline:
-            raise ExecTimeout(f"{deadline} を超えたため実行を打ち切りました")
+            raise ExecTimeout(
+                f"{timeout:g} 秒を超えたため実行を打ち切りました"
+                f"（timeout_s で延長できる。上限 {MAX_TIMEOUT_S:g} 秒）"
+            )
         return _trace
 
     return _trace
@@ -133,13 +136,21 @@ def run_exec(
     # マクロを開く」を実現する。こうすれば 1 つも push されなければマクロは開かず、
     # 失敗した exec が空の undo エントリを残さない。
     original_push = undo.push
+    original_begin = undo.beginMacro
 
     def guarded_push(command: Any) -> None:
         macro.open()
         original_push(command)
         macro.count += 1
 
+    # api / edit は push より先に自分のラベルで beginMacro するので、そこでも先に
+    # 外側を開く（開かないと内側のラベルが履歴に残る）。
+    def guarded_begin(text: str) -> None:
+        macro.open()
+        original_begin(text)
+
     undo.push = guarded_push  # type: ignore[method-assign]
+    undo.beginMacro = guarded_begin  # type: ignore[method-assign]
 
     previous_trace = sys.gettrace()
     deadline = time.monotonic() + timeout
@@ -147,8 +158,8 @@ def run_exec(
     started = time.monotonic()
     try:
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            sys.settrace(_install_watchdog(deadline))
-            threading.settrace(_install_watchdog(deadline))
+            sys.settrace(_install_watchdog(deadline, timeout))
+            threading.settrace(_install_watchdog(deadline, timeout))
             try:
                 exec(compile(source, "<charta_exec>", "exec"), namespace)  # noqa: S102
             finally:
@@ -180,6 +191,7 @@ def run_exec(
     finally:
         macro.close()
         undo.push = original_push  # type: ignore[method-assign]
+        undo.beginMacro = original_begin  # type: ignore[method-assign]
 
     # マクロが開いていれば、その中に何コマンド入っていても undo スタック上は 1 件。
     undo_entries_added = undo.index() - index_before
@@ -208,6 +220,8 @@ def run_exec(
 
 def _plain(value: Any) -> Any:
     """JSON にできない値の変換。NumPy の数値を文字列にしない（id が壊れるため）。"""
+    if hasattr(value, "tolist"):
+        return value.tolist()
     if isinstance(value, numbers.Integral):
         return int(value)
     if isinstance(value, numbers.Real):

@@ -30,7 +30,7 @@ import numpy as np
 from app.graphics import boxes as bx
 from app.graphics import diagnostics, legibility
 from app.graphics.avoid import collect_obstacles
-from app.graphics.grid import is_cell_color, is_cell_stroked, rows_of
+from app.graphics.grid import has_filled_cell, is_cell_color, is_cell_stroked, rows_of
 from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import _model_anchor_sets, connector_path, connector_route
 from app.graphics.strokes import FILL_TYPES, is_stroked, is_unfilled
@@ -72,6 +72,15 @@ _LABEL_SEARCH_BUDGET = 30_000_000
 #: 移し先の候補をまとめて判定する数。多くは最初の数個で決まるので小さく始めて 4 倍ずつ増やす。
 _LABEL_FIRST_CHUNK = 32
 _LABEL_MAX_CHUNK = 256
+
+#: グループの一部だけを動かす案を出さない理由（所見の `hint`）。
+_HINT_GROUP_MOVED = "このグループ全体を動かす案は先の所見に付けてあります（2 回動かすとずれます）"
+_HINT_GROUP_NO_FIX = (
+    "グループの一部だけを動かすと図が崩れるので修正案はありません。"
+    "動かすときは move_objects でグループ全員を同じ dx/dy だけ動かしてください"
+)
+#: `overlap` の移動案で、相手との間に空ける距離(px)。
+_OVERLAP_GAP_PX = 40
 
 #: 紙の外の経由点を寄せるときに、アートボードの端との間に空ける余裕(px)。
 _WAYPOINT_MARGIN_PX = 12.0
@@ -252,6 +261,7 @@ def _object_snapshot(
             "cell_gap": float(obj.cell_gap),
             "cell_radius": float(obj.cell_radius),
             "cell_stroked": is_cell_stroked(obj),
+            "cell_stroke_width": float(obj.cell_stroke_width),
         }
     return diagnostics.ObjectSnapshot(
         **grid,
@@ -301,13 +311,18 @@ def _object_snapshot(
 def _needs_text_metrics(document: Document, enabled: set[str]) -> bool:
     """text の採寸が要るか。
 
-    `overlap` は塗りなしの図形があるときだけ字面の矩形（`text_rect`）を読む。無いと箱で
-    代用して、全検査の critique と結果が食い違う。curve は箱型でないので数えない。
+    `overlap` は面を塗らない図形があるとき、`low_contrast` は塗った grid があるとき
+    （すき間の判定）に字面の矩形（`text_rect`）を読む。無いと箱で代用して、全検査の
+    critique と結果が食い違う。curve は箱型でないので数えない。
     """
     if enabled & _CHECKS_NEEDING_TEXT_METRICS:
         return True
+    if "low_contrast" in enabled and any(
+        obj.type == "grid" and has_filled_cell(obj.cells) for obj in document.objects
+    ):
+        return True
     return "overlap" in enabled and any(
-        is_unfilled(obj) and obj.type != "curve" for obj in document.objects
+        diagnostics.only_lines(obj) and obj.type != "curve" for obj in document.objects
     )
 
 
@@ -447,26 +462,131 @@ def suggest_fix(
     接続端がある線・コネクタのはみ出しの移動案（接続端は動かないので、同じ所見が
     残る）。同期・非同期の両方がここを通る。
 
+    グループの一員だけを動かす案も返さない（`_group_move`）。
+
     ここで返すものは**そのまま送れる呼び出し**であること。`tests/test_agent_methods.py`
     の `test_corrected_calls_bind_to_the_real_signature` が実シグネチャに束縛できる
     ことを恒久的に守る（提示した修正案が古くなる、が潰したかった失敗そのもの）。
     """
+    return _fix(finding, snapshot, planner)[0]
+
+
+def _fix(
+    finding: dict[str, Any],
+    snapshot: diagnostics.DocumentSnapshot,
+    planner: _LabelPlanner | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """`suggest_fix` の本体。(修正案, 案を付けない理由の hint)。"""
     obj = _object(snapshot, finding.get("id"))
     if obj is None:
-        return None
+        return None, None
     corrected = _raw_fix(finding, obj, snapshot, planner)
     if corrected is None:
-        return None
+        return None, None
+    other = _object(snapshot, finding.get("other_id", finding.get("host_id")))
+    group = None
+    if _splits_group(finding, corrected, obj, other):
+        group = obj.group_id
+        moved = set() if planner is None else planner.moved_groups
+        if group in moved or (other is not None and other.group_id in moved):
+            return None, _HINT_GROUP_MOVED
+        corrected = _group_move(finding, obj, other, snapshot)
+        if corrected is None:
+            return None, _HINT_GROUP_NO_FIX
     moves = corrected["tool"] == "move_objects"
     if moves and finding.get("code") in ("clipped", "offscreen") and obj.bound:
-        return None
+        return None, None
     arguments = corrected["arguments"]
     written = [item["id"] for item in arguments.get("items", ())] + list(arguments.get("ids", ()))
     for oid in written:
         target = _object(snapshot, oid)
         if target is not None and target.locked:
+            return None, None
+    if group is not None and planner is not None:
+        planner.moved_groups.add(group)
+    return corrected, None
+
+
+def _splits_group(
+    finding: dict[str, Any],
+    corrected: dict[str, Any],
+    obj: diagnostics.ObjectSnapshot,
+    other: diagnostics.ObjectSnapshot | None,
+) -> bool:
+    """案がグループの一員だけの位置を変えるか（相手が同じグループなら中の調整なので除く）。"""
+    if obj.group_id is None or finding.get("part") == "label":
+        return False
+    if other is not None and other.group_id == obj.group_id:
+        return False
+    if corrected["tool"] == "move_objects":
+        return True
+    items = corrected["arguments"].get("items", ())
+    return corrected["tool"] == "update_objects" and any("x" in item for item in items)
+
+
+def _union(boxes: list[diagnostics.Box]) -> diagnostics.Box:
+    return _extent([p for x, y, w, h in boxes for p in ((x, y), (x + w, y + h))])
+
+
+def _drawn_boxes(obj: diagnostics.ObjectSnapshot) -> list[diagnostics.Box]:
+    return [obj.drawn_box] + ([] if obj.label_box is None else [obj.label_box])
+
+
+def _touches(a: list[diagnostics.Box], b: list[diagnostics.Box]) -> bool:
+    return any(bx.boxes_overlap(p, q) for p in a for q in b)
+
+
+def _group_move(
+    finding: dict[str, Any],
+    obj: diagnostics.ObjectSnapshot,
+    other: diagnostics.ObjectSnapshot | None,
+    snapshot: diagnostics.DocumentSnapshot,
+) -> dict[str, Any] | None:
+    """グループの動かせる全員を同じ量だけ動かす案。収束を確かめられなければ None。
+
+    移し先がアートボードに収まらないか、いま触れていないものに触れるなら出さない。
+    """
+    code = finding.get("code")
+    if code not in ("overlap", "clipped", "offscreen") or obj.locked:
+        return None
+    members = [o for o in snapshot.objects if o.group_id == obj.group_id and not o.locked]
+    shown = [o for o in members if o.visible]
+    if not shown:
+        return None
+    x, y, w, h = _union([box for o in shown for box in _drawn_boxes(o)])
+    width, height = snapshot.artboard.width_px, snapshot.artboard.height_px
+    if code == "overlap":
+        if other is None:
             return None
-    return corrected
+        anchors = [other]
+        if other.group_id is not None:
+            anchors = [o for o in snapshot.objects if o.visible and o.group_id == other.group_id]
+        ax, ay, aw, ah = _union([o.drawn_box for o in anchors])
+        dx = ax + aw / 2.0 - (x + w / 2.0)
+        dy = ay + ah + _OVERLAP_GAP_PX - y
+    else:
+        dx = min(max(x, 0.0), max(width - w, 0.0)) - x
+        dy = min(max(y, 0.0), max(height - h, 0.0)) - y
+    dx, dy = round(dx, 1), round(dy, 1)
+    outside = [o for o in snapshot.objects if o.visible and o.group_id != obj.group_id]
+    # locked な仲間は残るので、相手と同じに扱う。
+    outside += [
+        o for o in snapshot.objects if o.group_id == obj.group_id and o.locked and o.visible
+    ]
+    for member in shown:
+        before = _drawn_boxes(member)
+        after = [(left + dx, top + dy, w_, h_) for left, top, w_, h_ in before]
+        if not all(diagnostics.box_inside_artboard(box, width, height) for box in after):
+            return None
+        for target in outside:
+            boxes = _drawn_boxes(target)
+            if _touches(after, boxes) and not _touches(before, boxes):
+                return None
+    return {
+        "tool": "move_objects",
+        "arguments": {"items": [{"id": o.id, "dx": dx, "dy": dy} for o in members]},
+        "note": "グループの並びを保ったまま、全員を同じ量だけ動かします",
+    }
 
 
 def _raw_fix(
@@ -575,7 +695,7 @@ def _raw_fix(
                         "relative": {
                             "to": finding["other_id"],
                             "side": "below",
-                            "gap": 40,
+                            "gap": _OVERLAP_GAP_PX,
                             "align": "center",
                         },
                     }
@@ -1025,6 +1145,8 @@ class _LabelPlanner:
 
     def __init__(self, snapshot: diagnostics.DocumentSnapshot) -> None:
         self.snapshot = snapshot
+        # この呼び出しで全員を動かす案を付けたグループ。
+        self.moved_groups: set[int] = set()
         self.budget = _LABEL_SEARCH_BUDGET
         self._found: dict[int, tuple[int, float, tuple[float, float]] | None] = {}
         #: id -> 文字を大きくするか。
@@ -1412,6 +1534,32 @@ def with_suggestions(
         planner.enlarge(obj, scale)
     enriched: list[dict[str, Any]] = []
     for finding in findings:
-        corrected = suggest_fix(finding, snapshot, planner)
-        enriched.append(finding if corrected is None else {**finding, "corrected_call": corrected})
+        corrected, why = _fix(finding, snapshot, planner)
+        extra: dict[str, Any] = {} if corrected is None else {"corrected_call": corrected}
+        hints = [h for h in (why, _group_hint(finding, snapshot)) if h]
+        if hints:
+            extra["hint"] = "。".join(hints)
+        enriched.append({**finding, **extra} if extra else finding)
     return enriched
+
+
+def _group_hint(finding: dict[str, Any], snapshot: diagnostics.DocumentSnapshot) -> str | None:
+    """図形同士の重なりに、意図したものならグループにする手を添える。
+
+    文字が絡むものは除く（文字の重なりを黙らせる手を勧めない）。相手のグループを
+    割らないよう、ids には両方のグループの全員を入れる。
+    """
+    if finding.get("code") != "overlap" or "part" in finding:
+        return None
+    pair = [_object(snapshot, finding.get(key)) for key in ("id", "other_id")]
+    if any(o is None or o.type in _TEXTUAL_TYPES for o in pair):
+        return None
+    groups = {o.group_id for o in pair if o.group_id is not None}
+    ids = {o.id for o in pair}
+    members = [o for o in snapshot.objects if o.id in ids or o.group_id in groups]
+    if any(o.locked for o in members):
+        return None
+    return (
+        f"意図した重なりなら order_objects(ids={[o.id for o in members]}, action='group')"
+        " でグループにすると出なくなる"
+    )

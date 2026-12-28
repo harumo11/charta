@@ -19,6 +19,7 @@ charta が起動していない場合もブリッジは死なず、起動方法�
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import socket
@@ -32,6 +33,7 @@ from app.agent import paths  # noqa: E402  (sys.path 調整の後に import す�
 
 try:
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import CallToolResult, TextContent
 except ModuleNotFoundError:  # pragma: no cover - 依存グループ未導入時の案内
     print(
         "charta MCP ブリッジには mcp パッケージが必要です。\n"
@@ -66,118 +68,52 @@ charta は研究図用の単ページ・ベクター作図アプリ（ローカ�
 人間はあなたの 1 回の呼び出しを Ctrl+Z 一発で取り消せる。
 
 ## 進め方
-1. セッション開始時に `describe_schema` を 1 回。全オブジェクト型・書き込めるキー・値域・
-   enum の選択肢が返る。**キー名を推測しないこと。**
+1. 使う型は `describe_schema(type="rect")`、引数形は `describe_schema(method="create_objects")` の
+   ように要る分を引く（引数なしの全件は大きい）。**キー名を推測しないこと。**
 2. `get_scene` で現状を把握（id / 型 / 名前 / bbox / z順 / 選択）。
-3. 変更する: `create_objects` / `update_objects` / `move_objects` / `connect_objects`。
-   1 呼び出し = 1 undo エントリ。論理的にひとまとまりの作業は 1 呼び出しにまとめること。
-   **全バッチメソッドの配列引数は `items`、要素はフラット**
-   （`update_objects` の要素は `{"id": 5, "fill": "#ff0000"}` のように直接プロパティを
-   並べる。`{"id":.., "set": {...}}` 形は廃止された）。
-   引数形を忘れたら `describe_schema(method="create_objects")` のように引くこと
-   （バッチ要素の形・実例・廃止された引数名まで機械可読で返る）。
-4. `critique` で機械可読に点検する（診断だけなら目視より安く、判定もぶれない）。
-   崩れた図を直すだけの往復が要るなら `render_canvas` で目視すること。
+3. `create_objects` / `update_objects` / `move_objects` / `connect_objects` で変更する。
+   1 呼び出し = 1 undo エントリなので、ひとまとまりの作業は 1 呼び出しにする。
+   **配列引数は `items`、要素はフラット**（`{"id": 5, "fill": "#ff0000"}`。
+   `{"id":.., "set": {...}}` 形は廃止）。作ってつなぐのは `create_objects` の
+   `ref` + `connections` で 1 往復。
+4. `critique` で機械可読に点検し、必要なら `render_canvas` で目視する。
    **思った通りに描けたと仮定しないこと。**
 
-## 作る → つなぐは 1 往復で
-`create_objects` の `items` に `"ref": "A"` を付け、同じ呼び出しの `connections` から
-`{"source_ref": "A", "target_ref": "B"}` で参照すると、作成 → id を見る → 接続の
-2 往復が 1 往復になる（戻り値の `refs` に ref -> id が入る）。
-
-## 複合操作は charta_exec で 1 往復
-グリッド配置・一括リスタイルなど**3 手以上の複合操作**は、宣言的ツールを何度も
-往復するより `charta_exec` で Python を 1 回書くほうが速い。名前空間・タイムアウト・
-実例は `describe_schema(method="charta_exec")` で確認できる。
-
-次の操作には MCP ツールが無い。`charta_exec` の中で `api.<名前>(...)` として呼ぶ
-（引数は `describe_schema(method=<名前>)`。結果を見るには `print` する）:
+## 複合操作は charta_exec
+3 手以上の複合操作（グリッド配置・一括リスタイル等）は `charta_exec` で Python を 1 回書く
+（`describe_schema(method="charta_exec")`）。次の操作には MCP ツールが無く、その中で
+`api.<名前>(...)` として呼ぶ（引数は `describe_schema(method=<名前>)`。結果は `print`）:
 - `api.layout_objects`: 行 / 列 / グリッドに座標を計算して並べる
-- `api.arrange_objects`: 整列（左右上下・中央）と等間隔分布
+- `api.arrange_objects`: 整列と等間隔分布
 - `api.duplicate_objects`: 複製（画像・マスクごと）
-- `api.apply_style`: 見た目の束を配る・名前を付けて `project.json` に登録する
-- `api.get_svg`: SVG テキスト（`print` は 20,000 文字で切れる。
-  全文は `export_file` で書き出して読む）
-
-## render_canvas の戻り値は既定で軽い
-既定では `path` / `view` / `warnings` しか返らない（可視オブジェクト全件の bbox である
-`objects` は opt-in）。id とピクセルの対応が要るときだけ `include=["objects"]` を渡すこと。
-
-## 書き出し
-`export_file` の `path` は**相対にする**（`"figure.svg"` など）。保存済みなら
-`<project>/exports/`、未保存ならランタイム配下に置かれる。絶対パスは許可ルートの配下のみで、
-現在の値は `describe_state` の `paths.default_export_dir` / `paths.allowed_roots` で事前に引ける。
-`outline_text` の既定は False（投稿規定が編集可能なテキストを要求するため）。
-
-## 画像の見方（重要）
-`render_canvas` は PNG を書き出して **ファイルパスを返す**。返ってきた `path` を
-あなたの組込みのファイル読み取りツールで開くこと（画像として読める）。
-インライン base64 はトークンを 10 倍以上消費するので既定では返さない。
-
-## 座標
-- 単位はアートボード px（文字の大きさだけは別。下記）。原点は左上、
-  +x は右、+y は下。寸法は `describe_schema` にある。
-- 座標と寸法の入出力はすべてアートボード px。画像 px を扱うのは `render_canvas` の戻り値だけで、
-  そこには `region` / `scale_x` / `scale_y` と変換式が必ず付く:
-  `artboard_x = region.x + image_x / scale_x`
-- `rotation` は度・時計回り・box の bbox 中心まわり。
-- **`font_size`（text）と `label_font_size` はポイント（96dpi）で、アートボード px ではない。**
-  文字は font_size × 4/3 を整数に丸めた px で描かれる（18 → 24px、20 → 27px）ので、
-  px で決めた大きさは 0.75 倍して書く。`math` の `font_size` はほぼそのまま px
-  （箱に合わせて拡縮する）なので、text と大きさをそろえるなら 4/3 倍にする。
-- mm 指定は `px = mm * artboard.px_per_mm`。`export_px` は書き出し時のラスター寸法であって
-  座標ではない。**座標として使わないこと。**
-
-## 落とし穴
-- **line / arrow に x / y / width / height は無い。** 幾何の真実源は `p1` / `p2`（絶対座標）。
-  移動は `move_objects` を使えばどの幾何種別でも正しく動く。
-- **connector の端は座標ではなく `source_id` / `target_id` ＋ アンカーで決まる。**
-  途中で通る点だけは `waypoints`（絶対座標）で指定できる。作成は `connect_objects`。
-  box のアンカーは tl top tr left center right bl bottom br、
-  line のアンカーは start center end、共通で nearest。
-- **z 順は `get_scene` の配列順**（後ろほど前面）。`z` フィールドは派生キャッシュなので
-  書いてはいけない。`order_objects` を使う。
-- 行列・ヒートマップ・表の下地は `rect` を並べず `grid` 1 個で作る（`cells` = 行の配列、
-  各要素は色か null。`stroke` は外枠、セルの線は `cell_stroke`）。数値は `text` を重ねる。
-- 色は厳密に `#rrggbb`（7 文字）。`grid` の `stroke`・`cell_stroke`・`cells` の各要素、
-  `rect`/`ellipse`/`curve` の `fill`・`stroke`、`text` の
-  `background`、`image` の `mask_color` は null 可（null の `mask_color` は対象外領域を
-  切り抜く。`fill`/`stroke` の null は塗り/線なし、`background` の null は背景なし）。
-  `line`/`arrow`/`freehand`/`connector` の `stroke` は null 不可（消すには `stroke_width` を
-  0 にする）。
-- `opacity` は 0.0–1.0（パーセントではない）。
-- 多角形・台形という型は無い。`curve` に `points_px`（絶対座標の頂点）・`closed=true`・
-  `tension=0` を指定して作る。
-- 箱型を中心で置くなら `x` / `y` の代わりに `center: [cx, cy]`（大きさを省いた text / math も
-  採寸後に中心が合うので、作ってから測って動かさなくてよい）。
-  中心以外の点で合わせるなら `at: [x, y]` と `anchor`（`left` / `right` など）。
-- 重ねて作る要素は `create_objects` の `group`（同じ名前）で作成時にグループ化できる。
-  同じグループの中の重なりは `critique` が報告しないので、わざと重ねた要素だけに付ける。
-- 線や矢印の説明文は、別の `text` を重ねずに `label` を使うと線に付いて動く。ずれ
-  `label_offset` は `[dx, dy]`（+y が下。線の上側に離すなら dy を負に）。
-- `math` は matplotlib mathtext（LaTeX のサブセット）。`\\usepackage` 不可・**日本語不可**。
-  不正な式は適用前に弾かれ、matplotlib のエラーメッセージがそのまま返る。
-- `text` の既定フォントは Noto Sans CJK JP。`width` / `height` を省くと内容に合わせて採寸される。
-- `rect` / `ellipse` の既定は塗りあり（薄いグレー）・線なし。`fill` を明示的に null にし、
-  かつ線も無い（`stroke` が null または `stroke_width<=0`）状態にすると完全に不可視になる
-  （エラーにはならないが `critique` の `invisible` が検出する）。width > 0 かつ
-  height > 0 でないと不可視になるのも同様（エラーにはならない）。
-- `id` / `type` / `z` / `src` / `mask_src` は書けない。
+- `api.apply_style`: 見た目の束を配る・名前を付けて登録する
+- `api.get_svg`: SVG テキスト
 
 ## 作法
 - **人間の選択状態を奪わないこと。** 生成系の `select` は既定 false。
-  指し示したいときは `highlight_objects`（一時マーカー。ドキュメントには何も足さない）。
-- 作ったオブジェクトには `name` を付ける。人間はレイヤーパネルでそれを見る。
+  指し示したいときは `highlight_objects`（一時マーカー）。
+- 作ったオブジェクトには `name` を付ける（人間はレイヤーパネルで見る）。
 - `busy` が返ったら人間が操作中（ダイアログ・メニュー・ドラッグ・曲線の作図 / crop /
-  SAM3 マスク / 曲線ノード / テキストの編集）。
-  `retry_after_ms` 待って再試行する。force しない。
-- `result_unknown` が返ったら、その変更は**適用済みかもしれない**。同じ呼び出しを
-  すぐ送り直さず、`get_scene` で状態を確かめてから続きを決める。
-- すべての応答に `revision` が付く。呼び出しの間で飛んでいたら人間が編集したということなので、
-  `get_scene` で読み直す。前提が崩れると困る変更には `expect_revision` を渡す。
-- 込み入ったレイアウト作業（グリッド配置・一括リスタイル等）は `charta_exec` で
-  Python を書くほうが往復が激減する。名前空間に `api` / `doc` / `scene` / `window` /
-  `undo` / `cmds` / `bounding_box` などが入っている。
+  SAM3 マスク / 曲線ノード / テキストの編集）。`retry_after_ms` 待って再試行する。force しない。
+- `result_unknown` が返ったら、その変更は**適用済みかもしれない**。送り直す前に
+  `get_scene` で状態を確かめる。
+- 応答の `revision` が呼び出しの間で飛んでいたら人間が編集したので、`get_scene` で読み直す。
+  前提が崩れると困る変更には `expect_revision` を渡す。
+
+## 画像と座標
+- `render_canvas` は PNG の**ファイルパス**を返す。組込みのファイル読み取りツールで開く
+  （インライン base64 はトークンを 10 倍以上使う）。
+- 単位はアートボード px。原点は左上、+x は右、+y は下。画像 px は `render_canvas` の
+  戻り値だけで、`artboard_x = region.x + image_x / scale_x`。
+- **text の `font_size` と `label_font_size` はポイントで px ではない**（math はほぼ px）。
+- mm は `px = mm * artboard.px_per_mm`。`export_px` は書き出しのラスター寸法で、座標ではない。
+
+## 落とし穴
+- line / arrow に x / y / width / height は無い（`p1` / `p2`）。connector の端は接続先とアンカー。
+- z 順は `get_scene` の配列順（後ろほど前面）。変えるのは `order_objects`。
+- 色は `#rrggbb`。null を書けるキーと型ごとのキーは `describe_schema` で確認する。
+- 行列・表は `grid`、多角形は `curve` の `points_px`、中心で置くのは `center` / `at`、
+  重ねる要素は `group`、線の説明は `label`（どれも `create_objects` の説明にある）。
 """
 
 
@@ -381,7 +317,61 @@ def _call(_rpc_method: str, /, **params: Any) -> dict[str, Any]:
 # ツール定義
 # --------------------------------------------------------------------------
 
-mcp = FastMCP("charta", instructions=INSTRUCTIONS)
+
+#: ツールの引数名の取り違え（本体のメソッドの引数名など）-> ブリッジの引数名。
+_ARGUMENT_ALIASES = {"async_": "run_async", "async": "run_async"}
+
+
+def _compact(structured: dict[str, Any]) -> CallToolResult:
+    text = json.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)], structuredContent=structured
+    )
+
+
+class _CompactMCP(FastMCP):
+    """ツールの戻り値を改行・字下げなしの JSON にする（FastMCP の既定は indent=2）。
+
+    ツールに無い引数は拒否する。FastMCP は知らない引数を黙って捨てるので、そのままだと
+    `critique(async_=true)` が同期で走り、`dry_run=true` を付けた変更が実際に適用される。
+    """
+
+    def _unknown_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            return None
+        allowed = sorted(tool.parameters.get("properties", {}))
+        unknown = sorted(set(arguments or {}) - set(allowed))
+        if not unknown:
+            return None
+        hints = {}
+        for key in unknown:
+            alias = _ARGUMENT_ALIASES.get(key)
+            near = [alias] if alias in allowed else difflib.get_close_matches(key, allowed, n=1)
+            if near:
+                hints[key] = near[0]
+        error: dict[str, Any] = {
+            "ok": False,
+            "code": "unknown_argument",
+            "message": f"{name} に {unknown} という引数はありません。何も実行していません",
+            "unknown": unknown,
+            "allowed": allowed,
+        }
+        if hints:
+            error["suggestion"] = hints
+        return error
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        error = self._unknown_arguments(name, arguments)
+        if error is not None:
+            return _compact(error)
+        result = await super().call_tool(name, arguments)
+        if not (isinstance(result, tuple) and isinstance(result[1], dict)):
+            return result
+        return _compact(result[1])
+
+
+mcp = _CompactMCP("charta", instructions=INSTRUCTIONS)
 
 
 @mcp.tool()
@@ -398,12 +388,13 @@ def describe_schema(
 ) -> dict[str, Any]:  # noqa: A002
     """全オブジェクト型の**書き込めるキー・型・値域・enum の選択肢・既定値**と、
     幾何種別の契約（どのキーが真実源か）、そして**メソッドの引数形**を返す。
-    セッション開始時に 1 回呼ぶこと。
+    全部を返すと大きい（6 万文字超）ので、要る型・メソッドに絞って呼ぶ。
 
     `type` を指定すると 1 オブジェクト型に絞れる（`methods` は省かれる）。
     `method` を指定すると 1 メソッドの引数形（バッチ要素の形・実例・廃止された
-    引数名）に絞れる（`object_types` は省かれる）。**メソッドの引数形が分からなく
-    なったら** `describe_schema(method="create_objects")` のように呼ぶこと
+    引数名）に絞れる（`object_types` は省かれる。MCP ツール名でも引ける）。
+    **メソッドの引数形が分からなくなったら**
+    `describe_schema(method="create_objects")` のように呼ぶこと
     （`charta_exec` を含む全 RPC メソッドがここで引ける）。両方省略すると
     全型 + 全メソッド + 落とし穴一覧が返る。"""
     return _call("describe_schema", type=type, method=method)
@@ -417,13 +408,14 @@ def get_scene(
     detail: str = "summary",
     format: str = "json",  # noqa: A002
 ) -> dict[str, Any]:
-    """存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 可視 / ロック / 選択）。
+    """存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 可視 / ロック / グループ / 選択）。
 
     `ids`・`types`・`intersecting`（[x,y,w,h] のアートボード px）で絞り込める。
     `detail="full"` で全プロパティ（コネクタは解いた経路の点列 `route`、curve / freehand は
     頂点の絶対座標 `points_px` も返る。32 点を超えると省略）、
-    `format="outline"` で 1 行 1 オブジェクトのコンパクトなテキスト表
-    （オブジェクトが多いときはこちらが安い）。"""
+    `format="outline"` は `objects` の代わりに 1 行 1 オブジェクトのテキスト表を返す
+    （group 列つき。非表示は hidden、ロックは locked。`detail` は効かない。
+    オブジェクトが多いときはこちらが安い）。"""
     return _call(
         "get_scene",
         ids=ids,
@@ -496,11 +488,22 @@ def critique(
     （`move_objects` / `update_objects` / `order_objects` のいずれか、
     そのまま送れる形）が付く（収束する直し方が無い所見には付かない）。
 
-    塗りなし（fill=null）の rect / ellipse は輪郭線だけとして扱う。強調の枠を他の
-    図形・画像の上に重ねても overlap は出ない（線が文字の上を通るときと、塗りのある
-    図形や画像が手前から枠線を隠すときは出る）。枠どうしの衝突も出ないので、塗りなしの
-    箱を並べた図は render_canvas でも確かめる。意図して重ねたものは
-    order_objects(action='group') で 1 つのグループにすると overlap も occluded も出ない。
+    塗りなし（fill=null）の rect / ellipse と、塗ったセルの無い grid は、線だけとして扱う。
+    強調の枠を他の図形・画像の上に重ねても overlap は出ない。出るのは、線が文字の上を通るとき、
+    塗りのある図形や画像が手前から線を隠すとき、太い線（奥のものの短辺の半分以上）が
+    奥の塗りの半分以上を覆うとき。枠どうしの衝突も出ないので、塗りなしの箱を並べた図は
+    render_canvas でも確かめる。意図して重ねたものは order_objects(action='group') で
+    1 つのグループにすると overlap も occluded も出ない
+    （線のラベルの重なり part='label' は同じグループでも報告する）。
+    グループの外との重なりと、はみ出し（clipped / offscreen）では、
+    グループの一員だけの位置を変える案は出さない。案があれば、グループの動かせる全員を
+    同じ量だけ動かす move_objects で、1 回の critique で同じグループには 1 件だけ付く。
+    同じグループの 2 件目以降と、全員を安全に動かせない所見は、
+    corrected_call が無く hint が付く。
+    送ったらもう一度 critique を呼ぶ。図形どうしの overlap の hint には、
+    意図した重なりをグループにする order_objects の呼び出しが入る。
+    checks=['overlap'] だけで呼ぶと、完全に覆われた text / math も overlap として出る
+    （全件の検査では occluded）。
 
     ラベルの重なり（`code='overlap'`, `part='label'`）は、相手が図形なら
     `other_part` が無い。`other_part='line'` は他の線で、`relation='struck'` は
@@ -570,10 +573,13 @@ def create_objects(
       text をこの箱に置き align='center', valign='middle' にする
 
     - points_px は curve / freehand の頂点 `[[x, y], ...]`（絶対アートボード px）。
-      x / y / width / height / points はサーバが計算するので一緒に書かない。
+      x / y / width / height / points / rotation / at / anchor / center とは一緒に書かない
+      （位置・大きさ・向きは点から決まる）。
       多角形・台形は type=curve に closed=true・tension=0（角ばった直線。0.5 は滑らかな曲線）で
       作る。塗りだけなら角は尖り、線の角は線幅の半分だけ丸い。最初の点を最後に繰り返さなくてよい。
-      回転した図形に書いても、点は指定した位置に描かれる
+      すでに回転している図形に update_objects で書いても、点は指定した位置に描かれる。
+      描いた形を回すなら、後の要素か次の呼び出しで rotation を書く。
+      freehand は smoothing=0（既定）のとき点を通り、0 より大きいと途中の点は通らない
     - center は箱型（rect / ellipse / text / math / curve / freehand / grid。image は
       update_objects で）の中心 `[cx, cy]`。大きさを省いた text / math も、
       採寸した後で中心を合わせるので、作ってから動かす必要がない。x / y とは一緒に書けない。
@@ -585,7 +591,10 @@ def create_objects(
       （2 つ以上。戻り値の `groups` に 名前 -> group_id）。
       整数を渡すと既存の group_id に加わる（200 件を超えて呼び出しを分けるとき）。
       同じグループの中の重なりと遮蔽は critique が報告しないので、
-      わざと重ねた要素だけに付ける（パネル全体に付けると本当の重なりも報告されなくなる）
+      わざと重ねた要素だけに付ける（パネル全体に付けると本当の重なりも報告されなくなる）。
+      線のラベルの重なり（part='label'）は同じグループでも報告する。
+      グループは移動や整列では一緒に動かない（指定しなかったメンバーは置いていかれ、
+      戻り値の group_members_left に出る）
 
     **作る → つなぐを 1 往復で**: 要素に `"ref": "A"` を付け、`connections` から
     `{"source_ref": "A", "target_ref": "B"}` で参照する。端点は `*_id`（既存）と
@@ -636,18 +645,11 @@ def update_objects(
     （エラーには許容値と修正候補が入る）。ロック済みオブジェクトは `force=true` が要る。
     位置を変えたいときは `move_objects` のほうが確実（line/arrow でも正しく動く）。
 
-    - points_px は curve / freehand の頂点 `[[x, y], ...]`（絶対アートボード px）。
-      x / y / width / height / points はサーバが計算するので一緒に書かない。
-      多角形・台形は type=curve に closed=true・tension=0（角ばった直線。0.5 は滑らかな曲線）で
-      作る。塗りだけなら角は尖り、線の角は線幅の半分だけ丸い。最初の点を最後に繰り返さなくてよい。
-      回転した図形に書いても、点は指定した位置に描かれる
-    - center は箱型（rect / ellipse / text / math / curve / freehand / grid。image は
-      update_objects で）の中心 `[cx, cy]`。大きさを省いた text / math も、
-      採寸した後で中心を合わせるので、作ってから動かす必要がない。x / y とは一緒に書けない。
-      update_objects では latex や font_size の変更で箱の大きさが変わっても中心がそこに来る。
-      text は後で伸びたときも中心を保つなら align='center' にする。
-      中心以外の点で合わせるなら at: [x, y] と anchor（tl top tr left center right bl bottom br。
-      回転前の箱の点）を書く。center は anchor='center' の短い形
+    `points_px` / `center` / `at` + `anchor` もここで書ける（書き方は `create_objects` の
+    説明と同じ。image の center / at はここでだけ使える）。
+    text の本文を変えると、width を指定せず箱が内容ちょうどの 1 行ラベルなら幅も測り直す
+    （align の辺を保ち、高さは valign を保つ。同じ undo）。手で大きさを変えた箱と
+    複数行の text は幅を保つ。
 
     経由点が取り残されたコネクタは戻り値の `waypoints_left` に出る。"""
     return _call(
@@ -683,6 +685,9 @@ def move_objects(
     ロック済みオブジェクトは `force=true` が無ければ拒否される（何も動かさない）。
     座標と移動量は有限の数（絶対値 1e7 まで）。
     図形につながっていて経由点があるコネクタは `to` / `relative` で動かせない。
+    要素のキーは id / dx / dy / to / anchor / relative だけ。他のキー、移動指定なし、
+    `to` の無い `anchor`、`to` と dx / dy の併用、`relative` の中の未知キーはエラー。
+    グループは一緒に動かない。指定しなかったメンバーは戻り値の `group_members_left` に出る。
     要素は**配列順に解決する**ので、同じ呼び出しの中で先に動かした相手を後の
     要素の `relative.to` に指定できる（「A の下に B、B の下に C」が 1 往復）:
 
@@ -921,8 +926,17 @@ def charta_exec(source: str, timeout_s: float = 10.0) -> dict[str, Any]:
     `window` / `undo`（QUndoStack）/ `edit`（EditController）/ `cmds`（QUndoCommand 群）/
     `objects` / `geometry` / `serialize` / `arrange` / `bounding_box` / `translate_geom`。
 
+    MCP ツール名と違うもの: render_canvas は `api.render`、undo_redo は `api.history`
+    （exec の中の変更は戻せないので、終わってから undo_redo）、critique の run_async は `async_`。
+    `api.duplicate_objects` は dx / dy を取らず、元から x / y とも 20 px ずれた位置に作る。
+    例（元の 200 px 右に置く）:
+    `r = api.duplicate_objects([4])` の後
+    `api.move_objects([{"id": c["id"], "dx": 180, "dy": -20} for c in r["created"]])`
+    座標や点の配列は tuple / NumPy でもよい。
+
     実行全体が 1 undo エントリ（`AI: exec`）になる。stdout / stderr が返る。
-    例外はトレースバックごと返るので、そのまま直して再実行できる。
+    例外はトレースバックごと返る。途中で例外が出ても、そこまでの変更は戻らず 1 件の undo
+    として残る（`error.partial_changes` が true。undo_redo で戻してから直して再実行する）。
     api の検証エラーは error.detail に errors / suggestion / corrected_call ごと返る。
     GUI スレッドで走るため実行中は画面が固まる。既定 10 秒で打ち切られる。
 

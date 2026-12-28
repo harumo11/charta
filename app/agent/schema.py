@@ -151,11 +151,14 @@ _WAYPOINTS_NOTE = (
 #: tools/charta_mcp.py は同じ文面を持つ）。
 _POINTS_PX_NOTE = (
     "points_px は curve / freehand の頂点 [[x, y], ...]（絶対アートボード px）。"
-    "x / y / width / height / points はサーバが計算するので一緒に書かない。"
+    "x / y / width / height / points / rotation / at / anchor / center とは一緒に書かない"
+    "（位置・大きさ・向きは点から決まる）。"
     "多角形・台形は type=curve に closed=true・tension=0"
     "（角ばった直線。0.5 は滑らかな曲線）で作る。"
     "塗りだけなら角は尖り、線の角は線幅の半分だけ丸い。最初の点を最後に繰り返さなくてよい。"
-    "回転した図形に書いても、点は指定した位置に描かれる"
+    "すでに回転している図形に update_objects で書いても、点は指定した位置に描かれる。"
+    "描いた形を回すなら、後の要素か次の呼び出しで rotation を書く。"
+    "freehand は smoothing=0（既定）のとき点を通り、0 より大きいと途中の点は通らない"
 )
 _CENTER_NOTE = (
     "center は箱型（rect / ellipse / text / math / curve / freehand / grid。"
@@ -173,7 +176,31 @@ _GROUP_NOTE = (
     "（2 つ以上。戻り値の groups に 名前 -> group_id）。"
     "整数を渡すと既存の group_id に加わる（200 件を超えて呼び出しを分けるとき）。"
     "同じグループの中の重なりと遮蔽は critique が報告しないので、"
-    "わざと重ねた要素だけに付ける（パネル全体に付けると本当の重なりも報告されなくなる）"
+    "わざと重ねた要素だけに付ける（パネル全体に付けると本当の重なりも報告されなくなる）。"
+    "線のラベルの重なり（part='label'）は同じグループでも報告する。"
+    "グループは移動や整列では一緒に動かない（指定しなかったメンバーは置いていかれ、"
+    "戻り値の group_members_left に出る）"
+)
+
+#: critique の overlap とグループの説明（methods.py はこれを参照し、api.py の docstring と
+#: tools/charta_mcp.py は同じ文面を持つ）。
+_CRITIQUE_NOTE = (
+    "塗りなし（fill=null）の rect / ellipse と、塗ったセルの無い grid は、線だけとして扱う。"
+    "強調の枠を他の図形・画像の上に重ねても overlap は出ない。出るのは、線が文字の上を通るとき、"
+    "塗りのある図形や画像が手前から線を隠すとき、太い線（奥のものの短辺の半分以上）が"
+    "奥の塗りの半分以上を覆うとき。枠どうしの衝突も出ないので、塗りなしの箱を並べた図は "
+    "render_canvas でも確かめる。意図して重ねたものは order_objects(action='group') で "
+    "1 つのグループにすると overlap も occluded も出ない"
+    "（線のラベルの重なり part='label' は同じグループでも報告する）。"
+    "グループの外との重なりと、はみ出し（clipped / offscreen）では、"
+    "グループの一員だけの位置を変える案は出さない。案があれば、グループの動かせる全員を"
+    "同じ量だけ動かす move_objects で、1 回の critique で同じグループには 1 件だけ付く。"
+    "同じグループの 2 件目以降と、全員を安全に動かせない所見は、"
+    "corrected_call が無く hint が付く。"
+    "送ったらもう一度 critique を呼ぶ。図形どうしの overlap の hint には、"
+    "意図した重なりをグループにする order_objects の呼び出しが入る。"
+    "checks=['overlap'] だけで呼ぶと、完全に覆われた text / math も overlap として出る"
+    "（全件の検査では occluded）"
 )
 
 #: grid のセルの説明（methods.py はこれを参照し、tools/charta_mcp.py は同じ文面を持つ）。
@@ -193,6 +220,7 @@ _GRID_NOTE = (
 _KEY_NOTES: dict[str, str] = {
     "fill": "null = 塗りなし",
     "stroke": "null = 線なし（rect/ellipse/curve/grid のみ）。grid では外枠",
+    "group_id": "作成時は create_objects の group（文字列の名前か既存の group_id）で指定",
     "cells": _GRID_NOTE,
     "cell_gap": "セルの間のすき間(px)。大きさを変えても伸縮しない",
     "cell_radius": "セルの角丸(px)。セルの半分で頭打ち",
@@ -205,8 +233,8 @@ _KEY_NOTES: dict[str, str] = {
     "アートボード px で書くなら points_px",
     "waypoints": _WAYPOINTS_NOTE,
     "z": "配列順から導出される派生キャッシュ。書いてはいけない（order_objects を使う）",
-    "source_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
-    "target_anchor": f"{_ANCHOR_NOTE}。{_ORTHOGONAL_ANCHOR_NOTE}",
+    "source_anchor": f"{_ANCHOR_NOTE}。orthogonal の経路との関係は routing の note",
+    "target_anchor": f"{_ANCHOR_NOTE}。orthogonal の経路との関係は routing の note",
     "p1_anchor": _ANCHOR_NOTE,
     "p2_anchor": _ANCHOR_NOTE,
     # pN_id/source_id・target_id が非 None の間、pN/source_point・target_point は
@@ -231,7 +259,8 @@ _KEY_NOTES: dict[str, str] = {
     "label_font_size": "ポイント（96dpi）。アートボード px ではない。"
     "文字は label_font_size × 4/3 を整数に丸めた px で描かれる（18 → 24px、20 → 27px）ので、"
     "px で決めた大きさは 0.75 倍して書く",
-    "latex": "matplotlib mathtext（LaTeX のサブセット）。\\usepackage 不可・日本語不可",
+    "latex": "matplotlib mathtext（LaTeX のサブセット）。\\usepackage 不可・日本語不可。"
+    "不正な式は適用前に弾かれ、matplotlib のエラーメッセージがそのまま返る",
     "routing": "straight = 直線（何も避けない）/ orthogonal = 直角折れ線で"
     "間にある図形を避ける（近似。避けきれない配置では交差の少ない経路になる）。"
     + _ORTHOGONAL_ANCHOR_NOTE,
@@ -397,16 +426,22 @@ def types_with_key(key: str) -> list[str]:
 def placement_keys(type_name: str) -> dict[str, str]:
     """その型を `create_objects` で作るときに使える配置指定キー -> 説明。
 
-    image は作成が `place_image`（x / y が中心）なので載せない（`update_objects` の
-    `center` は使える。`_CENTER_NOTE` に書いてある）。
+    image は作成が `place_image`（x / y が中心）なので、`update_objects` でだけ使える
+    `center` / `at` として載せる。
     """
     keys: dict[str, str] = {}
     # 型ごとに繰り返すので 1 行にする（全文はメソッドの notes にある）。
     if type_name in types_with_key("points"):
-        keys["points_px"] = "頂点 [[x, y], ...]（絶対アートボード px）。位置・大きさは点から決まる"
-    if OBJECT_REGISTRY[type_name].GEOMETRY == "box" and type_name not in _CREATE_TOOLS:
-        keys["center"] = "箱の中心 [cx, cy]（x / y の代わり。採寸の後で合わせる）"
-        keys["at"] = "anchor で選ぶ箱の点を置く [x, y]（anchor が必須）"
+        keys["points_px"] = (
+            "頂点 [[x, y], ...]（絶対アートボード px）。位置・大きさ・向きは点から決まる"
+        )
+    if OBJECT_REGISTRY[type_name].GEOMETRY == "box":
+        only = "（update_objects でだけ）" if type_name in _CREATE_TOOLS else ""
+        keys["center"] = f"箱の中心 [cx, cy]（x / y の代わり。採寸の後で合わせる）{only}"
+        keys["at"] = (
+            "anchor で選ぶ箱の点を置く [x, y]（anchor が必須: "
+            f"{' '.join(BOX_ANCHOR_FRACTIONS)}）{only}"
+        )
     return keys
 
 
@@ -465,7 +500,7 @@ TRAPS: list[str] = [
     "（エラーにはならないが critique の invisible が検出する）。"
     "width > 0 かつ height > 0 でないと不可視になるのも同様（エラーにはならない）。"
     "画像や図形の上に枠だけを重ねるときは fill を null、stroke を色にする"
-    "（critique の overlap は出ない）",
+    "（線が文字の上を通らず、太い線でもなければ critique の overlap は出ない）",
     "locked=true は人間がロックしたもの。force=true が無いときの扱いはメソッドで違う: "
     "update_objects・move_objects・api.apply_style は拒否して何も適用しない。"
     "order_objects（z 順と group）・api.arrange_objects・api.layout_objects はロック済みを除いて"
@@ -477,8 +512,9 @@ TRAPS: list[str] = [
     "align='center' + valign='middle' にする（楕円でも同じ）。y を手計算する必要はない",
     "既存オブジェクトを別のオブジェクトの中央に置くなら move_objects の "
     "relative={'to': <基準id>, 'side': 'inside', 'align': 'center'}（縦横とも中央）。"
-    "片方の軸だけそろえるなら charta_exec の中で "
-    "api.arrange_objects([...], 'center_v', relative_to=<基準id>)。基準は動かない",
+    "片方の軸だけそろえるなら get_scene の bbox から差を計算して move_objects の dx / dy"
+    "（charta_exec が使えるなら api.arrange_objects([...], 'center_v', relative_to=<基準id>)。"
+    "基準は動かない）",
     "全バッチメソッドの配列引数は items で、要素はフラット。引数形を忘れたら "
     "describe_schema(method='create_objects') で引ける",
     "「作る → つなぐ」は create_objects の items に ref を付け、"

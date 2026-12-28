@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import math
+import numbers
 import re
+import warnings
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar
 
@@ -82,6 +84,20 @@ class BaseObject:
         """自分のフィールドのみ受理して生成する（未知キー無視・欠落は既定値）。"""
         valid_keys = {f.name for f in fields(cls)}
         kwargs = {k: v for k, v in d.items() if k in valid_keys}
+        # 手編集の project.json の null・文字列・NaN は、描画と SVG が例外になる。
+        bad = [
+            f
+            for f in fields(cls)
+            if f.type == "float" and f.name in kwargs and not _is_finite_number(kwargs[f.name])
+        ]
+        for f in bad:
+            kwargs[f.name] = f.default
+        if bad:
+            keys = ", ".join(f.name for f in bad)
+            warnings.warn(
+                f"object id={d.get('id')}: 数値でない値を既定値にしました ({keys})",
+                stacklevel=2,
+            )
         return cls(**kwargs)
 
 
@@ -127,7 +143,7 @@ class EllipseObject(BaseObject):
 
 
 def _is_finite_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return False
     try:
         return math.isfinite(value)
