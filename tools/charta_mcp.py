@@ -401,8 +401,9 @@ def get_scene(
     """存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 可視 / ロック / 選択）。
 
     `ids`・`types`・`intersecting`（[x,y,w,h] のアートボード px）で絞り込める。
-    `detail="full"` で全プロパティ、`format="outline"` で 1 行 1 オブジェクトの
-    コンパクトなテキスト表（オブジェクトが多いときはこちらが安い）。"""
+    `detail="full"` で全プロパティ（コネクタは解いた経路の点列 `route` も返る）、
+    `format="outline"` で 1 行 1 オブジェクトのコンパクトなテキスト表
+    （オブジェクトが多いときはこちらが安い）。"""
     return _call(
         "get_scene",
         ids=ids,
@@ -559,6 +560,7 @@ def create_objects(
     null は背景なし。
     `connections` の線が通る点は `waypoints`（`[[x, y], ...]`）で指定できる
     （指定した線は間の図形を避けない。詳しくは `connect_objects`）。
+    戻り値の `connectors` には解いた経路の点列 `route` が入る。
     有効なキーは `describe_schema` で確認すること。items も connections も
     1 件でも不正なら**何も適用されない**。"""
     return _call(
@@ -585,7 +587,8 @@ def update_objects(
     なら `{"ids": [7, 8], "opacity": 0.5}`。
     値は型・値域・enum に照らして検証され、1 件でも不正なら**何も適用されない**
     （エラーには許容値と修正候補が入る）。ロック済みオブジェクトは `force=true` が要る。
-    位置を変えたいときは `move_objects` のほうが確実（line/arrow でも正しく動く）。"""
+    位置を変えたいときは `move_objects` のほうが確実（line/arrow でも正しく動く）。
+    経由点が取り残されたコネクタは戻り値の `waypoints_left` に出る。"""
     return _call(
         "update_objects",
         items=items,
@@ -600,6 +603,7 @@ def move_objects(
     items: list[dict[str, Any]],
     undo_label: str | None = None,
     expect_revision: int | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """オブジェクトを移動する。**幾何種別を問わず正しく動く唯一の移動手段。**
 
@@ -614,6 +618,8 @@ def move_objects(
     box 型は x/y、line/arrow は p1 と p2 を一緒に、connector は固定端点と経由点を動かす
     （図形につながった端は動かない）。両端の図形を同じ量だけ動かすと経由点も一緒に動き
     （戻り値の `carried`）、取り残されたコネクタは `waypoints_left` に出る。
+    ロック済みオブジェクトは `force=true` が無ければ拒否される（何も動かさない）。
+    座標と移動量は有限の数（絶対値 1e7 まで）。
     図形につながっていて経由点があるコネクタは `to` / `relative` で動かせない。
     要素は**配列順に解決する**ので、同じ呼び出しの中で先に動かした相手を後の
     要素の `relative.to` に指定できる（「A の下に B、B の下に C」が 1 往復）:
@@ -623,7 +629,11 @@ def move_objects(
             {"id": C, "relative": {"to": B, "side": "below", "gap": 40}},
         ])"""
     return _call(
-        "move_objects", items=items, undo_label=undo_label, expect_revision=expect_revision
+        "move_objects",
+        items=items,
+        undo_label=undo_label,
+        expect_revision=expect_revision,
+        force=force,
     )
 
 
@@ -656,7 +666,8 @@ def arrange_objects(
     基準自身は動かず `moved` にも出ない（`ids` に含めても同じ）。基準ありなら対象 1 個で
     成立する。例: ラベル 7 を矩形 6 の中心に置く →
     `arrange_objects(ids=[7], action="center_v", relative_to=6)` と `center_h` の 2 回。
-    分布 (distribute_*) との併用はエラー。"""
+    分布 (distribute_*) との併用はエラー。
+    経由点が取り残されたコネクタは戻り値の `waypoints_left` に出る。"""
     return _call("arrange_objects", ids=ids, action=action, force=force, relative_to=relative_to)
 
 
@@ -683,7 +694,8 @@ def layout_objects(
     - `gap` が主軸方向の間隔、`gap_y` を省くと grid の行間にも `gap` を使う。
     - `align`: start | center | end（交差軸方向の揃え）。
     - `origin` 省略時は対象全体の現在の外接矩形の左上から並べ直す。
-    - **サイズは変えない（位置だけ）。** コネクタとロック済みは対象外。"""
+    - **サイズは変えない（位置だけ）。** コネクタとロック済みは対象外。
+    - 経由点が取り残されたコネクタは戻り値の `waypoints_left` に出る。"""
     return _call(
         "layout_objects",
         ids=ids,
@@ -760,7 +772,8 @@ def connect_objects(
     "target_anchor": "left", "routing": "straight"|"orthogonal", "arrow_end": "triangle",
     "arrow_size": 12, "arrow_start": "none", "corner_radius": 0}`。
     矢じり（`arrow_start` / `arrow_end`）は none / triangle / open / circle / bar（`bar` は抑制を
-    表す T 字）。`corner_radius` は orthogonal の折れ角を丸める半径（0 = 直角）。
+    表す T 字）。`corner_radius` は折れ角を丸める半径（0 = 直角。折れ角のある経路、
+    つまり orthogonal と経由点つきの straight で効く）。
     アンカーは box 型が tl/top/tr/left/center/right/bl/bottom/br、line が start/center/end、
     共通で "nearest"（既定）。
     orthogonal は辺のアンカー（top / bottom / left / right）から垂直に出入りする。
@@ -785,11 +798,14 @@ def connect_objects(
     （例: 上へ出て y=896 で右へ、x=755 で下へ → `[[755, 896]]`）。
     orthogonal は点と点の間を直角に折れ、straight は直線で結ぶ。
     経由点を指定した線は間の図形を避けない（critique も言わない）。
-    接続先の片方だけを動かしても経由点は動かない（両端の図形を同じ量だけ動かすと一緒に動く）。
+    接続先の片方だけを動かしても経由点は動かない
+    （move_objects などで両端の図形を同じ量だけ動かすと一緒に動く。
+    ロック済みのコネクタは動かない）。
     `[]` で解除して自動の経路に戻す。
 
     これから作る図形も一緒に結ぶなら `create_objects` の `items`（`ref` 付き）+
-    `connections` のほうが 1 往復で済む。"""
+    `connections` のほうが 1 往復で済む。
+    戻り値の `created` には解いた経路の点列 `route` が入る。"""
     return _call(
         "connect_objects",
         items=items,

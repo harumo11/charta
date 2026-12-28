@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QPointF, QRectF, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsObject,
@@ -163,6 +163,16 @@ class BaseItem(StableBoundsMixin, QGraphicsObject):
     # ------------------------------------------------------------------
     # マウス
     # ------------------------------------------------------------------
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        # movable でない item（コネクタ等）は右 press を無視し、Qt が選択を消す
+        # （入ったグループや複数選択が崩れる）。ロック済みは selectable でないので下へ流れる。
+        if event.button() != Qt.MouseButton.LeftButton and (
+            self.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+        ):
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         """Qt の既定ドラッグ（`ItemIsMovable`）を使わない。
 

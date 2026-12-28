@@ -23,10 +23,11 @@ from PySide6.QtWidgets import QGraphicsItem, QGraphicsSceneMouseEvent
 from app.export.line_label import has_label
 from app.graphics import waypoint_edit
 from app.graphics.constraints import constrain_to_axis_or_diagonal
-from app.graphics.polyline import label_anchor, project_onto_polyline
+from app.graphics.polyline import label_anchor, project_onto_polyline, simplify_polyline
 from app.graphics.routing import Point
 from app.model.objects import MAX_WAYPOINTS
 from app.scene.anchor_snap import scene_threshold
+from app.scene.hit import _accepts_button, _items_at
 from app.scene.snapping import ALIGN_SNAP_SCREEN_PX, guides_active, snap_edge
 
 if TYPE_CHECKING:
@@ -413,6 +414,8 @@ class _WaypointHandleItem(_HandleItem):
 
     _PAINT_SIZE = 8.0
     kind = ""
+    #: 修飾付きの押下を受けて何も始めなかった（release も何もしない）。
+    _swallowed = False
 
     def __init__(self, owner: Any, parent_item: QGraphicsItem) -> None:
         super().__init__(owner, "midpoint:0", parent_item, shape="circle", size=10.0)
@@ -438,12 +441,33 @@ class _WaypointHandleItem(_HandleItem):
         painter.drawEllipse(QRectF(-h / 2.0, -h / 2.0, h, h))
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
-        if event.modifiers() & (
-            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
-        ):
-            event.ignore()  # 選択操作。下の線の item へ渡す
+        self._swallowed = False
+        if event.modifiers() & _SELECT_MODIFIERS and event.button() == Qt.MouseButton.LeftButton:
+            # 選択操作は下の item へ渡す。下に何も無ければ受けて何もしない
+            # （流すとラバーバンドが始まって選択が変わる）。
+            below = press_target_skipping(
+                self.scene(), event.scenePos(), None, "midpoint", "waypoint"
+            )
+            if below is None:
+                self._swallowed = True
+                event.accept()
+            else:
+                event.ignore()
             return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if self._swallowed:
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if self._swallowed:
+            self._swallowed = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 def _restore_item_from_model(item: Any) -> None:
@@ -1250,6 +1274,29 @@ _WAYPOINT_DRAG_START_SCREEN_PX = 3.0  # これ未満の揺れはクリック扱�
 _MIDPOINT_MIN_RUN_SCREEN_PX = 32.0  # これより短い直線には中点を出さない。
 _MIDPOINT_LABEL_PAD_SCREEN_PX = 6.0  # 中点がラベルの箱から空ける距離。
 _RUN_INSET = 24.0  # 端につながる直線をずらすとき、端点の手前に残す長さ（シーン px）。
+# 中点の中心がアンカードットの中心から空ける距離（中点の半径 5 + ドットの半径 3）と、
+# ドットをよけた残りに中点を置ける最小の長さ（中点の直径）。
+_MIDPOINT_DOT_PAD_SCREEN_PX = 8.0
+_MIDPOINT_MIN_PIECE_SCREEN_PX = 10.0
+
+_SELECT_MODIFIERS = Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+
+
+def press_target_skipping(
+    scene: Any, scene_pos: QPointF, event: Any, *kinds: str
+) -> QGraphicsItem | None:
+    """左 press が渡る item を、`kinds`（"midpoint" / "waypoint"）のハンドルを飛ばして返す。
+
+    `press_target_item_at` と同じ規則（ロック済み・左を受けない item は飛ばす）。
+    """
+    for item in _items_at(scene, scene_pos, event):
+        if str(getattr(item, "role", "")).partition(":")[0] in kinds:
+            continue
+        if getattr(getattr(item, "obj", None), "locked", False):
+            continue
+        if _accepts_button(item, Qt.MouseButton.LeftButton):
+            return item
+    return None
 
 
 class _WaypointHandles:
@@ -1301,11 +1348,23 @@ class _WaypointHandles:
         label = parent.label_rect()
         box = None if label is None else label.adjusted(-pad, -pad, pad, pad).getRect()
         room = scene_threshold(scene, _MIDPOINT_MIN_RUN_SCREEN_PX)
-        # 直線を 1 本ずらすと最大で角の分だけ点が増える。
-        full = len(waypoints) + 4 > MAX_WAYPOINTS
+        piece = scene_threshold(scene, _MIDPOINT_MIN_PIECE_SCREEN_PX)
+        dot_pad = scene_threshold(scene, _MIDPOINT_DOT_PAD_SCREEN_PX)
+        dots = [
+            (d.scenePos().x() - dot_pad, d.scenePos().y() - dot_pad, 2 * dot_pad, 2 * dot_pad)
+            for d in self.owner._dot_set.dots.values()
+        ]
+        # straight は 1 点ずつ、orthogonal は直線を 1 本ずらすと最大で角の分だけ点が増える。
+        grow = 1 if parent.obj.routing == "straight" else 4
+        full = len(waypoints) + grow > MAX_WAYPOINTS
         for handle, (points, info) in zip(self.mids, runs, strict=True):
             clear = waypoint_edit.longest_clear_run(points, box)
             if full or clear is None or math.dist(*clear) < room:
+                handle.setVisible(False)
+                continue
+            # アンカードットは中点より手前なので、重ならない部分へ寄せる。
+            clear = waypoint_edit.longest_clear_run(points, box, *dots)
+            if clear is None or math.dist(*clear) < piece:
                 handle.setVisible(False)
                 continue
             shape = Qt.CursorShape.SizeAllCursor
@@ -1394,6 +1453,8 @@ class _WaypointHandles:
         base = list(self.parent_item.route_legs()[0])
         at = (item.scenePos().x(), item.scenePos().y())
         drag: dict[str, Any] = {"item": item, "press": QPointF(scene_pos), "at": at}
+        if name == "midpoint":
+            drag["route"] = simplify_polyline(self.parent_item._points)
         if name == "waypoint":
             drag |= {"origin": base[index], "before": base[:index], "after": base[index + 1 :]}
         else:
@@ -1421,6 +1482,7 @@ class _WaypointHandles:
         run = drag.get("run")
         if run is not None:
             x, y = (ox, y) if run.horizontal else (x, oy)
+        raw = (x, y)
         guides: list[tuple[str, float]] = []
         if guides_active(scene):
             xs, ys = self._snap_lines(drag)
@@ -1441,13 +1503,32 @@ class _WaypointHandles:
         if run is None:
             self.parent_item.set_live_waypoints([*drag["before"], (x, y), *drag["after"]])
             return
-        delta = y - oy if run.horizontal else x - ox
+        shift = self._shifted(drag, y - oy if run.horizontal else x - ox)
+        if (x, y) != raw and shift is not None and not self._reaches(shift):
+            # 吸着先に直線を置けない（接続先の辺の高さなど）。吸着しない位置でやり直す。
+            x, y = raw
+            drag["at"] = raw
+            if callable(set_guides):
+                set_guides([])
+            shift = self._shifted(drag, y - oy if run.horizontal else x - ox)
+        drag["shift"] = shift
+        self.parent_item.set_live_waypoints(None if shift is None else shift[0])
+
+    def _shifted(self, drag: dict[str, Any], delta: float) -> Any:
         if abs(delta) < 1e-6:
-            drag["shift"] = None
-            self.parent_item.set_live_waypoints(None)
-            return
-        drag["shift"] = waypoint_edit.shift_run(drag["vertices"], run, delta, _RUN_INSET)
-        self.parent_item.set_live_waypoints(drag["shift"][0])
+            return None
+        return waypoint_edit.shift_run(drag["vertices"], drag["run"], delta, _RUN_INSET)
+
+    def _reaches(self, shift: Any) -> bool:
+        """ずらした直線（の中ほど）を、解いた経路が通るか。"""
+        points, _old, ((ax, ay), (bx, by)) = shift
+        mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
+        route = self.parent_item.solve_waypoints(points)
+        return any(
+            min(p[0], q[0]) - 1e-6 <= mx <= max(p[0], q[0]) + 1e-6
+            and min(p[1], q[1]) - 1e-6 <= my <= max(p[1], q[1]) + 1e-6
+            for p, q in zip(route, route[1:], strict=False)
+        )
 
     def _snap_lines(self, drag: dict[str, Any]) -> tuple[list[float], list[float]]:
         """そろえる x / y。動かしている点に依存しない値だけを使う。"""
@@ -1480,6 +1561,10 @@ class _WaypointHandles:
         live = item.live_waypoints()
         if live is not None and drag.get("run") is not None:
             live = waypoint_edit.prune(item.solve_waypoints, *drag["shift"])
+        # 中点から引いても経路が変わらなければ、見えない経由点も空の undo も残さない。
+        if live is not None and "route" in drag:
+            if waypoint_edit.same_route(simplify_polyline(item._points), drag["route"]):
+                live = None
         obj = item.obj
         old = [list(p) for p in obj.waypoints]
         new = None if live is None else [[float(x), float(y)] for x, y in live]
@@ -1801,6 +1886,10 @@ class ConnectorHandleSet:
                 return  # 取り消したドラッグの続きの move で動き直さない（Box/Endpoint と同じ）
             self._drag_moved = True
             self.parent_item.drag_endpoint(role, (scene_pos.x(), scene_pos.y()))
+
+    def waypoint_dragging(self) -> bool:
+        """経由点・中点をドラッグ中か（押下時の経路の形を前提にしている）。"""
+        return self._waypoints._drag is not None
 
     def set_endpoint_snapped(self, which: str, snapped: bool) -> None:
         """`which`（"source"/"target"）の端点ハンドルの見た目をスナップ中/非スナップで

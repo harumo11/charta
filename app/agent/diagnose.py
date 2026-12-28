@@ -34,7 +34,7 @@ from app.graphics.polyline import label_anchor, project_onto_polyline
 from app.graphics.routing import _model_anchor_sets, connector_path, connector_route
 from app.graphics.strokes import FILL_TYPES, is_stroked
 from app.model.geometry import translate_geom
-from app.model.objects import MAX_WAYPOINTS
+from app.model.objects import binding_slots
 
 if TYPE_CHECKING:
     from app.export.line_label import RouteMemo
@@ -149,21 +149,27 @@ class _WaypointRoute:
             target_point=[float(v) for v in obj.target_point],
         )
         self._sets = _model_anchor_sets(document, obj)
-        # 経由点を書き換える案が通るか。ロック済みと上限超え（接続先の削除の焼き込み）は
-        # update_objects が拒む。
-        self.editable = not obj.locked and len(obj.waypoints) <= MAX_WAYPOINTS
-        # 経由点つきの経路は障害物を見ないので、ここで集める箱は「新しく図形を通るか」の
-        # 判定だけに使う。自分の接続先も数える（`collect_obstacles` は除くので足す）。
-        boxes = collect_obstacles(document, obj, padding=0.0)
-        bodies = [*boxes, *boxes.attached]
-        for end_id in (obj.source_id, obj.target_id):
-            end = document.object_by_id(end_id) if end_id is not None else None
-            if end is not None and end.visible and end.GEOMETRY == "box":
-                bodies.append(
-                    bx.rotated_aabb((end.x, end.y, end.width, end.height), float(end.rotation))
+        # 経由点を書き換える案が通るか。ロック済みは update_objects が拒む。
+        self.editable = not obj.locked
+        # 経由点つきの経路は障害物を見ないので、ここで写す図形は「新しく図形を通るか」の
+        # 判定だけに使う（自分の接続先も数える）。外接矩形ではなく実際の形で持つ
+        # （外接矩形の隅をかすめる線が「もう通っている」扱いになり、貫通を見逃すため）。
+        # 縁をかすめるだけは数えないので 1px 縮める。
+        self._bodies: list[tuple[diagnostics.Box, float, bool, float]] = []
+        for body in document.objects:
+            if body.GEOMETRY != "box" or not body.visible:
+                continue
+            if body.width <= 2.0 or body.height <= 2.0:
+                continue
+            radius = float(getattr(body, "corner_radius", 0.0)) if body.type == "rect" else 0.0
+            self._bodies.append(
+                (
+                    bx.inflate((body.x, body.y, body.width, body.height), -1.0),
+                    float(body.rotation),
+                    body.type == "ellipse",
+                    max(radius - 1.0, 0.0),
                 )
-        # 縁をかすめるだけは数えない。
-        self._bodies = [b for b in (bx.inflate(b, -1.0) for b in bodies) if b[2] > 0 and b[3] > 0]
+            )
 
     def solve(self, waypoints: list[list[float]]) -> list[tuple[float, float]]:
         return connector_path(self._conn, *self._sets, [], live_waypoints=waypoints).points
@@ -176,9 +182,9 @@ class _WaypointRoute:
     def crossed(self, points: list[tuple[float, float]]) -> set[int]:
         return {
             i
-            for i, body in enumerate(self._bodies)
+            for i, (box, rotation, ellipse, radius) in enumerate(self._bodies)
             if any(
-                bx.segment_intersects_box(p, q, body)
+                bx.segment_crosses_shape(p, q, box, rotation, ellipse=ellipse, corner_radius=radius)
                 for p, q in zip(points, points[1:], strict=False)
             )
         }
@@ -249,6 +255,8 @@ def _object_snapshot(
         background=getattr(obj, "background", None) if obj.type == "text" else None,
         has_alpha=bool(getattr(obj, "has_alpha", False)),
         corner_radius=float(obj.corner_radius) if obj.type == "rect" else 0.0,
+        locked=bool(obj.locked),
+        bound=any(getattr(obj, key) is not None for key, _, _ in binding_slots(obj.type)),
         text=str(getattr(obj, "text", "")),
         font_size=float(getattr(obj, "font_size", 0.0)),
         text_layout_size=layout_size,
@@ -405,14 +413,36 @@ def suggest_fix(
 ) -> dict[str, Any] | None:
     """所見 1 件に対する `{tool, arguments, note}`。作れなければ None。
 
+    `move_objects` の案は、送っても直らないものを返さない: ロック済みを動かす案
+    （force が無いと拒否される）と、接続端がある線・コネクタのはみ出しの移動案
+    （接続端は動かないので、同じ所見が残る）。同期・非同期の両方がここを通る。
+
     ここで返すものは**そのまま送れる呼び出し**であること。`tests/test_agent_methods.py`
     の `test_corrected_calls_bind_to_the_real_signature` が実シグネチャに束縛できる
     ことを恒久的に守る（提示した修正案が古くなる、が潰したかった失敗そのもの）。
     """
-    code = finding.get("code")
     obj = _object(snapshot, finding.get("id"))
     if obj is None:
         return None
+    corrected = _raw_fix(finding, obj, snapshot, planner)
+    if corrected is None or corrected["tool"] != "move_objects":
+        return corrected
+    if finding.get("code") in ("clipped", "offscreen") and obj.bound:
+        return None
+    for item in corrected["arguments"]["items"]:
+        target = _object(snapshot, item["id"])
+        if target is not None and target.locked:
+            return None
+    return corrected
+
+
+def _raw_fix(
+    finding: dict[str, Any],
+    obj: diagnostics.ObjectSnapshot,
+    snapshot: diagnostics.DocumentSnapshot,
+    planner: _LabelPlanner | None,
+) -> dict[str, Any] | None:
+    code = finding.get("code")
     artboard = snapshot.artboard
 
     # 線のラベルの所見は `label_*` を直す（line/connector に font_size / color は無い）。

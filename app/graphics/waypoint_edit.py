@@ -148,9 +148,9 @@ def prune(
 
 
 def longest_clear_run(
-    points: Sequence[Point], box: tuple[float, float, float, float] | None = None
+    points: Sequence[Point], *boxes: tuple[float, float, float, float] | None
 ) -> tuple[Point, Point] | None:
-    """`points` の直線区間から `box`（x, y, w, h）の内側を除いた、いちばん長い 1 本。
+    """`points` の直線区間から `boxes`（x, y, w, h）の内側を除いた、いちばん長い 1 本。
 
     同じ長さなら始端に近い方。長さのある部分が無ければ None。
     """
@@ -160,7 +160,9 @@ def longest_clear_run(
     for a, b in zip(line, line[1:], strict=False):
         length = math.dist(a, b)
         cuts = [(0.0, 1.0)]
-        if box is not None:
+        for box in boxes:
+            if box is None:
+                continue
             t0, t1 = 0.0, 1.0
             for axis in (0, 1):
                 lo, hi = box[axis], box[axis] + box[axis + 2]
@@ -172,7 +174,12 @@ def longest_clear_run(
                 enter, leave = sorted(((lo - a[axis]) / d, (hi - a[axis]) / d))
                 t0, t1 = max(t0, enter), min(t1, leave)
             if t0 < t1:
-                cuts = [(0.0, t0), (t1, 1.0)]
+                cuts = [
+                    piece
+                    for s0, s1 in cuts
+                    for piece in ((s0, min(s1, t0)), (max(s0, t1), s1))
+                    if piece[0] < piece[1]
+                ]
         for t0, t1 in cuts:
             visible = (t1 - t0) * length
             if visible > best_length + (_EPS if best is not None else 0.0):

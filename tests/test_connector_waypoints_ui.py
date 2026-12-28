@@ -18,7 +18,8 @@ from PySide6.QtWidgets import QApplication, QStyleOptionGraphicsItem
 from app.commands.commands import RemoveObjectCommand, SetGeometryCommand, SetPropertyCommand
 from app.graphics.polyline import simplify_polyline
 from app.graphics.routing import model_connector_route
-from app.model.objects import MAX_WAYPOINTS, ConnectorObject, LineObject
+from app.model.objects import MAX_WAYPOINTS, ConnectorObject, LineObject, RectObject, TextObject
+from app.scene.handles import press_target_skipping
 from app.scene.items.connector_item import ConnectorItem
 from tests.test_mouse_gesture_routing import DRAG, NO, Env, K, L, M, R, _ctrl, env  # noqa: F401
 
@@ -1033,3 +1034,500 @@ def test_lost_release_after_midpoints_shrink_during_end_drag(env):
     e.release(q)
     assert e.stack.index() == idx and len(ws(e, c).mids) == before
     check(e, c)
+
+
+# ----------------------------------------------------------------------
+# 画面側のレビュー所見（中点の吸着・自動ドット・引き直し・破棄・右クリック・2 度押し・修飾キー）
+# ----------------------------------------------------------------------
+SHIFT = Qt.KeyboardModifier.ShiftModifier
+CTRL = Qt.KeyboardModifier.ControlModifier
+
+
+def _top_to_top(e):
+    c = e.add(
+        ConnectorObject,
+        source_id=e.rect.id,
+        target_id=e.other.id,
+        source_anchor="top",
+        target_anchor="top",
+    )
+    e.select(c)
+    return c
+
+
+def _horizontal_mid(e, c):
+    return next(
+        m
+        for m in ws(e, c).mids
+        if m.isVisible() and m.cursor().shape() == Qt.CursorShape.SizeVerCursor
+    )
+
+
+@pytest.mark.parametrize("grid", [False, True])
+def test_mid_drag_does_not_snap_to_an_unreachable_line(env, grid):
+    e = env
+    e.scene.set_snap_enabled(True)
+    if grid:
+        e.scene.set_grid(True, 20)
+    c = _top_to_top(e)
+    mid = _horizontal_mid(e, c)
+    y0 = mid.scenePos().y()
+    p = e.of(mid)
+    e.press(p)
+    e.move(p + QPoint(0, 10))
+    for k in (18, 20, 22, 30):  # 接続先の辺（y=300）の付近
+        e.move(p + QPoint(0, k))
+        assert min(q[1] for q in e.item(c)._points) > y0 or k > 22, k
+    e.move(p + QPoint(0, 20))
+    assert min(q[1] for q in e.item(c)._points) == pytest.approx(y0 + 20, abs=1.01)
+    assert e.scene.snap_guides == []
+    idx = e.stack.index()
+    e.release(p + QPoint(0, 20))
+    assert e.stack.index() == idx + 1
+    check(e, c)
+
+
+@pytest.mark.parametrize("snap", [False, True])
+def test_mid_drag_never_pushes_an_unchanged_route(env, snap):
+    e = env
+    e.scene.set_snap_enabled(snap)
+    c = _top_to_top(e)
+    route = simplify_polyline(e.item(c)._points)
+    unchanged = []
+    for k in range(4, 41):
+        p = e.of(_horizontal_mid(e, c))
+        idx = e.stack.index()
+        e.press(p)
+        e.move(p + QPoint(0, 8))
+        e.move(p + QPoint(0, k))
+        e.release(p + QPoint(0, k))
+        if e.stack.index() != idx:
+            if simplify_polyline(e.item(c)._points) == route:
+                unchanged.append(k)
+            e.stack.undo()
+        else:
+            assert c.waypoints == []
+        check(e, c)
+    assert unchanged == []
+
+
+def test_waypoint_drag_back_to_the_start_pushes_nothing(env):
+    e = env
+    c = conn(e, [[420.0, 430.0]])
+    p = e.of(h(e, "waypoint:0"))
+    idx = e.stack.index()
+    e.press(p)
+    e.move(p + DRAG)
+    e.move(p)
+    e.release(p)
+    assert e.stack.index() == idx
+    check(e, c)
+
+
+@pytest.mark.parametrize("zoom", [1.0, 2.0])
+def test_midpoints_are_not_under_the_anchor_dots(env, zoom):
+    e = env
+    e.view._apply_zoom_factor(zoom)
+    e.view.centerOn(QPointF(535.0, 275.0))
+    c = _top_to_top(e)
+    e.stack.push(SetPropertyCommand(e.d, c, "waypoints", [[670.0, 250.0]], []))
+    vis = [m for m in ws(e, c).mids if m.isVisible()]
+    assert vis
+    for m in vis:
+        assert e.tm._topmost_item_at(e.view.mapToScene(e.of(m))) is m, m.role
+    if zoom == 1.0:  # 端の 50px の直線は、ドットをよけた側に中点が残る
+        assert any(abs(m.scenePos().x() - 400) < 1 for m in vis)
+
+
+@pytest.mark.parametrize("count, shown", [(29, True), (31, True), (32, False)])
+def test_straight_midpoints_near_the_point_limit(env, count, shown):
+    e = env
+    w = [[300.0 + 1.0 * i, 500.0] for i in range(count)]
+    conn(e, w, routing="straight", source_point=[100.0, 500.0], target_point=[700.0, 500.0])
+    assert bool(roles(e, "midpoint")) is shown
+
+
+def test_unrelated_change_does_not_resolve_waypoint_connectors(env, monkeypatch):
+    e = env
+    from app.scene.items import connector_item
+
+    conns = [
+        e.add(
+            ConnectorObject,
+            source_point=[100.0, 700.0 + i],
+            target_point=[700.0, 800.0 + i],
+            waypoints=[[400.0, 720.0 + i]],
+        )
+        for i in range(100)
+    ]
+    QTest.qWait(5)
+    e.select(e.other)
+    solved = []
+    collected = []
+    orig = connector_item.connector_path
+    orig_collect = connector_item.collect_obstacles
+
+    def counting(conn, *a, **kw):
+        if conn.waypoints:
+            solved.append(conn.id)
+        return orig(conn, *a, **kw)
+
+    def collecting(doc, conn, **kw):
+        collected.append(conn.id)
+        return orig_collect(doc, conn, **kw)
+
+    monkeypatch.setattr(connector_item, "connector_path", counting)
+    monkeypatch.setattr(connector_item, "collect_obstacles", collecting)
+    e.drag(e.at(670, 340))
+    QTest.qWait(5)
+    assert solved == []
+    assert not {c.id for c in conns} & set(collected)
+    assert e.mismatches() == []
+
+
+@pytest.mark.parametrize("how", ["move", "remove", "restore"])
+def test_waypoint_connector_still_follows_through_a_line(env, how):
+    e = env
+    line = e.add(LineObject, p1=[0.0, 0.0], p2=[650.0, 600.0], p1_id=e.spare.id, p1_anchor="center")
+    c = e.add(
+        ConnectorObject,
+        source_point=[100.0, 500.0],
+        target_id=line.id,
+        target_anchor="start",
+        waypoints=[[200.0, 560.0]],
+    )
+    QTest.qWait(2)
+    if how == "move":
+        e.stack.push(SetGeometryCommand(e.d, e.spare, {"x": 420.0}, {"x": 300}))
+    else:
+        e.d.remove_object(e.spare)
+        if how == "restore":
+            QTest.qWait(2)
+            e.d.add_object(e.spare)
+    QTest.qWait(2)
+    assert [list(p) for p in e.item(c)._points] == [list(p) for p in model_connector_route(e.d, c)]
+
+
+def _set(e, obj, key, value):
+    old = getattr(obj, key)
+    e.stack.push(SetPropertyCommand(e.d, obj, key, value, old, mergeable=False))
+
+
+@pytest.mark.parametrize("role", ["midpoint", "waypoint"])
+@pytest.mark.parametrize(
+    "change", ["move", "resize", "routing", "anchor", "target_id", "source_id", "chain"]
+)
+def test_undo_of_what_the_route_depends_on_discards_the_drag(env, role, change):
+    e = env
+    c = e.add(
+        ConnectorObject,
+        source_id=e.rect.id,
+        target_id=e.other.id,
+        source_anchor="right",
+        target_anchor="left",
+        waypoints=[[560.0, 200.0]],
+    )
+    if change == "chain":
+        line = e.add(
+            LineObject, p1=[0.0, 0.0], p2=[720.0, 600.0], p1_id=e.spare.id, p1_anchor="right"
+        )
+        _set(e, c, "target_anchor", "start")
+        _set(e, c, "target_id", line.id)
+        e.stack.push(SetGeometryCommand(e.d, e.spare, {"y": 500.0}, {"y": 600}))
+    elif change == "move":
+        e.stack.push(SetGeometryCommand(e.d, e.other, {"x": 700.0}, {"x": 620}))
+    elif change == "resize":
+        e.stack.push(SetGeometryCommand(e.d, e.other, {"height": 160.0}, {"height": 80}))
+    elif change == "routing":
+        _set(e, c, "routing", "straight")
+    elif change == "anchor":
+        _set(e, c, "target_anchor", "bottom")
+    elif change == "target_id":
+        _set(e, c, "target_id", e.spare.id)
+    else:
+        _set(e, c, "source_id", e.spare.id)
+    e.select(c)
+    pool = ws(e, c).mids if role == "midpoint" else ws(e, c).points
+    p = e.of(next(m for m in pool if m.isVisible()))
+    e.press(p)
+    e.move(p + DRAG / 2)
+    e.move(p + DRAG)
+    assert e.item(c).live_waypoints() is not None
+    _ctrl(e, K.Key_Z)
+    model, idx = e.model(), e.stack.index()
+    e.move(p + DRAG * 1.5)
+    e.release(p + DRAG * 1.5)
+    assert e.model() == model and e.stack.index() == idx and e.stack.canRedo()
+    check(e, c)
+    assert e.mismatches() == []
+
+
+def test_anchor_dot_click_is_not_discarded(env):
+    e = env
+    c = _top_to_top(e)
+    idx = e.stack.index()
+    dot = h(e, "anchor:source:left")
+    p = e.of(dot)
+    e.press(p)
+    e.release(p)
+    assert c.source_anchor == "left" and e.stack.index() == idx + 1
+    check(e, c)
+
+
+@pytest.mark.parametrize("direction", ["leaves", "joins"])
+def test_carry_drag_is_discarded_when_the_carried_set_changes(env, direction):
+    e = env
+    a, b = e.other.id, e.spare.id
+    if direction == "joins":
+        a, b = b, a
+    c = e.add(ConnectorObject, source_id=e.rect.id, target_id=a, waypoints=[[560.0, 200.0]])
+    _set(e, c, "target_id", b)
+    e.select(e.rect, e.other)
+    p = e.at(330, 370)
+    e.press(p)
+    e.move(p + DRAG / 2)
+    _ctrl(e, K.Key_Z)
+    model, idx = e.model(), e.stack.index()
+    e.move(p + DRAG)
+    assert e.mismatches() == [] and e.tm.is_interacting()  # 押している間は何も動かない
+    e.release(p + DRAG)
+    assert e.model() == model and e.stack.index() == idx and e.stack.canRedo()
+    assert e.item(c).live_waypoints() is None and e.mismatches() == []
+    e.assert_idle()
+
+
+@pytest.mark.parametrize("where", ["entered", "multi", "single"])
+def test_right_click_on_connector_keeps_the_selection(env, monkeypatch, where):
+    e = env
+    c = conn(e, [[420.0, 430.0]])
+    if where == "entered":
+        c.group_id = e.spare.group_id = 7
+        e.scene.set_entered_group(7)
+        e.select(c)
+    elif where == "multi":
+        e.select(c, e.rect)
+    before = e.selected()
+    p = e.at(420, 430)
+    # 実の右 press はメニューを開くので、外しておく（下で `_menu` が組み立てを調べる）。
+    e.view.context_menu_requested.disconnect()
+    e.press(p, R)
+    e.release(p, R)
+    assert e.selected() == before
+    items = _menu(e, monkeypatch, p)
+    if where != "multi":
+        assert items[:2] == ["この経由点を削除", "経由点をすべて削除"]
+        assert where != "entered" or e.scene.entered_group_id() == 7
+
+
+def _double_click(e, p):
+    """前の押下と 1 組にならないようにしてから、実機と同じ順序で 2 回押す。"""
+    previous = QApplication.doubleClickInterval()
+    QApplication.setDoubleClickInterval(0)
+    QTest.qWait(3)
+    QApplication.setDoubleClickInterval(100000)
+    try:
+        e.press(p)
+        e.release(p)
+        e.press(p)
+        e.release(p)
+    finally:
+        QApplication.setDoubleClickInterval(previous)
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_double_click_on_a_waypoint_inside_the_label(env, selected):
+    e = env
+    c = conn(
+        e,
+        [[450.0, 480.0]],
+        routing="straight",
+        target_point=[650.0, 480.0],
+        label="説明の長い文",
+    )
+    assert e.item(c).label_rect().contains(QPointF(450.0, 480.0))
+    if not selected:
+        e.scene.clearSelection()
+    seen = []
+    e.scene.label_edit_requested.connect(seen.append)
+    _double_click(e, e.at(450, 480))
+    assert seen == [c]
+    check(e, c)
+    e.view.setFocus()
+    e.select(c)
+    offset = list(c.label_offset)
+    e.drag(e.at(450, 480))
+    assert c.waypoints != [[450.0, 480.0]] and c.label_offset == offset
+
+
+def _front(e, cls, **kw):
+    c = conn(e, routing="straight", target_point=[650.0, 480.0])
+    front = e.add(cls, x=400, y=465, width=100, height=30, **kw)
+    e.select(c)
+    assert h(e, "midpoint:0").scenePos() == QPointF(450.0, 480.0)
+    return c, front
+
+
+@pytest.mark.parametrize("tool", ["select", "rect", "line", "connector"])
+def test_double_click_on_text_over_a_midpoint_edits_the_text(env, tool):
+    e = env
+    c, text = _front(e, TextObject, text="手前の本文")
+    seen = []
+    e.scene.label_edit_requested.connect(seen.append)
+    e.tm.set_tool(tool)
+    _double_click(e, e.at(450, 480))
+    assert seen == []
+    assert e.scene.active_text_edit_item() is e.item(text)
+    e.item(text).cancel_text_edit()
+
+
+@pytest.mark.parametrize("tool", ["rect", "line"])
+def test_draw_tool_can_start_over_a_midpoint_with_a_double_press(env, tool):
+    e = env
+    _front(e, RectObject)
+    seen = []
+    e.scene.label_edit_requested.connect(seen.append)
+    e.tm.set_tool(tool)
+    n = len(e.d.objects)
+    p = e.at(450, 480)
+    e.double_press(p)
+    e.move(p + DRAG)
+    e.release(p + DRAG)
+    assert seen == [] and len(e.d.objects) == n + 1
+
+
+def _mod_drag(e, p, modifier):
+    win = e.w.windowHandle()
+    QTest.mousePress(win, L, modifier, e.win(p))
+    QApplication.processEvents()
+    e.move(p + DRAG / 2)
+    band = not e.view.rubberBandRect().isNull()
+    e.move(p + DRAG)
+    QTest.mouseRelease(win, L, modifier, e.win(p + DRAG))
+    QApplication.processEvents()
+    return band
+
+
+@pytest.mark.parametrize("modifier", [SHIFT, CTRL])
+def test_modified_drag_over_a_midpoint_moves_the_figure_below(env, modifier):
+    e = env
+    c, front = _front(e, RectObject)
+    band = _mod_drag(e, e.at(450, 480), modifier)
+    assert not band
+    assert (front.x, front.y) == (460.0, 505.0)
+    assert c.waypoints == []
+    e.assert_idle()
+
+
+@pytest.mark.parametrize("modifier", [SHIFT, CTRL])
+@pytest.mark.parametrize("role", ["midpoint:0", "waypoint:0"])
+def test_modified_drag_off_the_line_starts_no_rubber_band(env, modifier, role):
+    e = env
+    # 45 度の細い V 字なら、ハンドルの角は線の当たり判定の外になる。
+    conn(
+        e,
+        [[400.0, 500.0]],
+        routing="straight",
+        source_point=[300.0, 400.0],
+        target_point=[500.0, 400.0],
+        stroke_width=0.5,
+    )
+    before = (e.selected(), e.model())
+    p = e.of(h(e, role)) + QPoint(4, -4 if role.startswith("mid") else 4)
+    assert getattr(e.scene.itemAt(e.view.mapToScene(p), e.view.transform()), "role", None) == role
+    pos = e.view.mapToScene(p)
+    assert press_target_skipping(e.scene, pos, None, "midpoint", "waypoint") is None
+    band = _mod_drag(e, p, modifier)
+    assert not band and (e.selected(), e.model()) == before
+    e.assert_idle()
+
+
+@pytest.mark.parametrize("role", ["midpoint:0", "waypoint:0"])
+def test_modifier_pressed_during_a_drag_still_commits(env, role):
+    e = env
+    c = conn(e, [[450.0, 400.0]], routing="straight")
+    p = e.of(h(e, role))
+    idx = e.stack.index()
+    e.press(p)
+    e.move(p + DRAG)
+    QTest.mouseRelease(e.w.windowHandle(), L, SHIFT, e.win(p + DRAG))
+    QApplication.processEvents()
+    assert e.stack.index() == idx + 1
+    check(e, c)
+
+
+@pytest.mark.parametrize("how", ["restore", "unlock"])
+def test_carry_drag_is_discarded_when_a_connector_joins(env, how):
+    e = env
+    c = e.add(
+        ConnectorObject,
+        source_id=e.rect.id,
+        target_id=e.other.id,
+        waypoints=[[560.0, 200.0]],
+    )
+    if how == "restore":
+        e.stack.push(RemoveObjectCommand(e.d, c))
+    else:
+        _set(e, c, "locked", True)
+        _set(e, c, "locked", False)
+        e.stack.undo()
+    e.select(e.rect, e.other)
+    p = e.at(330, 370)
+    e.press(p)
+    e.move(p + DRAG / 2)
+    if how == "restore":
+        _ctrl(e, K.Key_Z)
+    else:
+        e.stack.undo()  # ロックを外れた状態へ戻す
+    assert c in e.d.objects and not c.locked
+    model, idx = e.model(), e.stack.index()
+    e.move(p + DRAG)
+    assert e.mismatches() == [] and e.tm.is_interacting()
+    e.release(p + DRAG)
+    assert e.model() == model and e.stack.index() == idx
+    assert e.mismatches() == []
+    e.assert_idle()
+
+
+def test_midpoint_on_a_short_stub_is_not_under_the_dot(env):
+    """端の 24px の直線は、拡大すると中ほどが自動ドットと重なる。"""
+    e = env
+    e.view._apply_zoom_factor(2.0)
+    e.view.centerOn(QPointF(535.0, 275.0))
+    c = _top_to_top(e)
+    for m in (m for m in ws(e, c).mids if m.isVisible()):
+        assert e.tm._topmost_item_at(e.view.mapToScene(e.of(m))) is m, m.role
+
+
+def test_endpoint_drag_is_not_discarded_by_a_target_change(env):
+    """形を前提にしない端点ドラッグは、接続先が動いても続く（経由点のドラッグだけを破棄）。"""
+    e = env
+    c = e.add(ConnectorObject, source_id=e.rect.id, target_point=[650.0, 560.0])
+    e.stack.push(SetGeometryCommand(e.d, e.rect, {"x": 340.0}, {"x": 300}))
+    e.select(c)
+    p = e.of(e.item(c)._handles._endpoint_handles["target"])
+    e.press(p)
+    e.move(p + DRAG / 2)
+    _ctrl(e, K.Key_Z)
+    idx = e.stack.index()
+    e.move(p + DRAG)
+    e.release(p + DRAG)
+    assert e.stack.index() == idx + 1 and c.target_point != [650.0, 560.0]
+    check(e, c)
+
+
+def test_double_click_off_the_line_on_a_midpoint_does_not_edit_the_label(env):
+    e = env
+    conn(
+        e,
+        [[400.0, 500.0]],
+        routing="straight",
+        source_point=[300.0, 400.0],
+        target_point=[500.0, 400.0],
+        stroke_width=0.5,
+    )
+    seen = []
+    e.scene.label_edit_requested.connect(seen.append)
+    p = e.of(h(e, "midpoint:0")) + QPoint(4, -4)
+    assert press_target_skipping(e.scene, e.view.mapToScene(p), None, "midpoint") is None
+    _double_click(e, p)
+    assert seen == []

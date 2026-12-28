@@ -458,6 +458,42 @@ async def run(socket_path: str) -> None:
         )
         check(restyled["ok"] is True, "登録名からの apply_style が成功")
 
+        print("\n[21] 経由点つきのコネクタを作り、両端を動かして critique")
+        routed = payload(
+            await session.call_tool(
+                "create_objects",
+                {
+                    "items": [
+                        {
+                            "ref": "S",
+                            "type": "rect",
+                            "x": 900,
+                            "y": 120,
+                            "width": 160,
+                            "height": 90,
+                        },
+                        {
+                            "ref": "T",
+                            "type": "rect",
+                            "x": 1300,
+                            "y": 320,
+                            "width": 160,
+                            "height": 90,
+                        },
+                    ],
+                    "connections": [
+                        {"source_ref": "S", "target_ref": "T", "waypoints": [[1200, 80]]}
+                    ],
+                },
+            )
+        )
+        wp_id = routed["connectors"][0]["id"]
+        ends = [{"id": routed["refs"][r], "dx": 20, "dy": 10} for r in ("S", "T")]
+        moved = payload(await session.call_tool("move_objects", {"items": ends}))
+        check(moved.get("carried") == [wp_id], "両端を動かすと経由点も運ばれる")
+        report = payload(await session.call_tool("critique", {"ids": [wp_id]}))
+        check(report["ok"] is True and not report["findings"], "critique の所見が無い")
+
 
 def main() -> int:
     runtime = Path(tempfile.mkdtemp(prefix="charta_smoke_rt_"))

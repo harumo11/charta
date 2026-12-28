@@ -35,6 +35,7 @@ from app.agent.validate import (
     AgentError,
     FieldError,
     batch_error,
+    check_coordinate,
     check_locked,
     check_type_name,
     renamed_argument,
@@ -114,41 +115,6 @@ _TOOL_CREATED_TYPES: dict[str, str] = {"image": "place_image", "connector": "con
 _RELATIVE_SIDES = ("above", "below", "left_of", "right_of", "inside")
 _RELATIVE_ALIGNS = ("start", "center", "end")
 _RELATIVE_DEFAULT_GAP = 24.0
-
-
-def _drop_unconvergent_move_suggestions(
-    document: Document, findings: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """`clipped`/`offscreen` の `corrected_call` のうち、対象が接続端を持つ場合は外す。
-
-    `move_objects`/`translate_geom` は接続端（line/arrow の `pN_id`、connector の
-    `source_id`/`target_id`）が非 None の側の baked 座標を動かせない（§9.3・
-    「## 9.5 の既知の制限2」）ため、その端が原因で `clipped`/`offscreen` になって
-    いる場合、提示した dx/dy を送り返しても実効座標（アンカー解決後）は変わらず、
-    次の `critique` が全く同じ `corrected_call` を返し続けて往復が終わらない
-    （レビュー major所見。実測: 右端外の rect に接着した line へ move_objects の
-    提案を送っても bbox の右端が動かない）。
-
-    「修正案は送り返せば直ることが要件」（CLAUDE.md「## 図の破綻を機械可読に
-    点検する」節）なので、収束を保証できない場合は corrected_call を付けない
-    （`diagnose.suggest_fix` が既に「案なし」に None を使っている場所と同じ
-    語彙）。`clipped(fits=False)`（縮小案・`update_objects`）や `overlap`/
-    `occluded`/`text_overflow`/`low_contrast`/`small_text` の修正案は対象の型を
-    問わず収束することが元から保証されているため、ここでは `clipped`/
-    `offscreen` の `move_objects` 提案だけを対象にする。
-    """
-    result: list[dict[str, Any]] = []
-    for finding in findings:
-        if (
-            finding.get("code") in ("clipped", "offscreen")
-            and finding.get("corrected_call", {}).get("tool") == "move_objects"
-        ):
-            obj = document.object_by_id(finding.get("id"))
-            slots = binding_slots(obj.type) if obj is not None else ()
-            if obj is not None and slots and any(getattr(obj, k) is not None for k, _, _ in slots):
-                finding = {k: v for k, v in finding.items() if k != "corrected_call"}
-        result.append(finding)
-    return result
 
 
 def _suggest(value: Any, candidates: tuple[str, ...]) -> str | None:
@@ -733,7 +699,6 @@ class AgentAPI:
         findings, snapshot = diagnose.collect_detailed(document, checks_tuple, ids_tuple)
         if include_suggestions:
             findings = diagnose.with_suggestions(findings, snapshot)
-            findings = _drop_unconvergent_move_suggestions(document, findings)
         return self._ok(
             findings=findings,
             summary=diagnostics.summarize(findings),
@@ -886,6 +851,10 @@ class AgentAPI:
             if math_error is not None:
                 errors.append(math_error)
                 continue
+            binding_errors = self._binding_errors(None, coerced, index=index, type_name=type_name)
+            if binding_errors:
+                errors.extend(binding_errors)
+                continue
             if ref is not None:
                 declared_refs[ref] = len(planned)
             # 採寸は検証後に行う（不正な値で採寸してもエラーが分かりにくくなるだけ）。
@@ -1011,6 +980,9 @@ class AgentAPI:
         importer = self._window._image_import
         importer._ensure_base_dir_for_import()
 
+        for key, value in (("x", x), ("y", y), ("width", width)):
+            if value is not None:
+                _coordinate(key, value)
         center = None
         if x is not None and y is not None:
             center = (float(x), float(y))
@@ -1253,6 +1225,36 @@ class AgentAPI:
     # 編集
     # ------------------------------------------------------------------
 
+    def _binding_errors(
+        self,
+        obj: BaseObject | None,
+        values: dict[str, Any],
+        *,
+        index: int,
+        type_name: str | None = None,
+    ) -> list[FieldError]:
+        """接続先の id（`source_id` / `target_id` / `p1_id` / `p2_id`）を書く値の検証。
+
+        `connect_objects` と同じく、存在しない id とコネクタは接続先にできない。
+        いまの値をそのまま書き戻すのは通す。line / arrow が自分自身を指すのは
+        未接着として扱う既存の規則なので通す。
+        """
+        errors: list[FieldError] = []
+        oid_of_self = None if obj is None else obj.id
+        for key, _anchor_key, _point_key in binding_slots(type_name or obj.type):
+            oid = values.get(key)
+            if oid is None or (obj is not None and getattr(obj, key) == oid):
+                continue
+            target = self._document.object_by_id(oid)
+            if target is None:
+                code, message = "unknown_id", f"{key}={oid} が見つかりません"
+            elif target.type == "connector":
+                code, message = "type_mismatch", "コネクタは接続先にできません"
+            else:
+                continue
+            errors.append(FieldError(code, message, key=key, index=index, id=oid_of_self))
+        return errors
+
     def update_objects(
         self,
         items: list[dict[str, Any]] | None = None,
@@ -1341,10 +1343,20 @@ class AgentAPI:
                     errors.append(locked_error)
                     continue
                 coerced, value_errors = _validate_values(
-                    obj.type, values, obj_id=obj.id, index=index
+                    obj.type,
+                    values,
+                    obj_id=obj.id,
+                    index=index,
+                    current_waypoints=len(getattr(obj, "waypoints", ())),
                 )
                 if value_errors:
+                    if obj.locked:
+                        _add_force(value_errors)
                     errors.extend(value_errors)
+                    continue
+                binding_errors = self._binding_errors(obj, coerced, index=index)
+                if binding_errors:
+                    errors.extend(binding_errors)
                     continue
                 # 数式は「適用してから描画に失敗」だとサイレント no-op になるので先に検証する。
                 merged = {
@@ -1359,6 +1371,7 @@ class AgentAPI:
                     continue
                 planned.append((obj, coerced))
 
+        errors.extend(_self_loop_errors(planned))
         if errors:
             raise batch_error(errors)
 
@@ -1470,10 +1483,7 @@ class AgentAPI:
                 index=index,
                 suggestion=_suggest(align, _RELATIVE_ALIGNS),
             )
-        try:
-            gap = float(spec.get("gap", _RELATIVE_DEFAULT_GAP))
-        except (TypeError, ValueError):
-            raise AgentError("type_mismatch", "gap は数値です", index=index) from None
+        gap = _coordinate("gap", spec.get("gap", _RELATIVE_DEFAULT_GAP), index)
 
         rx, ry, rw, rh = planned_boxes.get(ref.id) or resolved_bounding_box(self._document, ref)
         _x, _y, w, h = box
@@ -1494,6 +1504,7 @@ class AgentAPI:
         items: list[dict[str, Any]] | None = None,
         undo_label: str | None = None,
         expect_revision: int | None = None,
+        force: bool = False,
         *,
         moves: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -1512,6 +1523,9 @@ class AgentAPI:
         `relative` を使うと、呼び出し側が bbox を取って算術する往復が要らなくなる。
         要素は**配列順に解決する**ので、同じ呼び出しの中で先に動かしたオブジェクトを
         後の要素の基準にできる（鎖状のレイアウトが 1 往復で書ける）。
+
+        ロック済みオブジェクトは `force=true` が無ければ拒否し、何も動かさない。
+        座標と移動量は有限の数（絶対値 1e7 まで）。
         """
         if moves is not None:
             raise renamed_argument("move_objects", "moves", "items")
@@ -1526,6 +1540,7 @@ class AgentAPI:
         planned_boxes: dict[int, tuple[float, float, float, float]] = {}
         # id -> 移動量。経由点を運ぶかは、全部の移動量をそろえて 1 回で決める。
         deltas: dict[int, tuple[float, float]] = {}
+        locked: list[FieldError] = []
         for index, spec in enumerate(items):
             if not isinstance(spec, dict) or "id" not in spec:
                 raise AgentError(
@@ -1534,11 +1549,15 @@ class AgentAPI:
                     index=index,
                 )
             obj = self._resolve(spec["id"], index=index)
+            locked_error = check_locked(obj, force, index=index)
+            if locked_error is not None:
+                locked.append(locked_error)
+                continue
             # ここは意図的に生の bbox を使う（`translate_geom` が動かすのと同じ
             # フィールドを基準にしないと `to` の計算がずれるため）。
             box = bounding_box(obj)
             if spec.get("to") is not None or spec.get("relative") is not None:
-                _reject_placing_waypoint_connector(obj, index)
+                _reject_placing_waypoint_connector(document, obj, index)
             if spec.get("relative") is not None:
                 if spec.get("to") is not None or "dx" in spec or "dy" in spec:
                     raise AgentError(
@@ -1560,15 +1579,17 @@ class AgentAPI:
                         "anchor は 'top_left' か 'center' です",
                         allowed=["top_left", "center"],
                     )
+                x = _coordinate("to", to[0], index)
+                y = _coordinate("to", to[1], index)
                 if anchor == "center":
-                    dx = float(to[0]) - (box[0] + box[2] / 2.0)
-                    dy = float(to[1]) - (box[1] + box[3] / 2.0)
+                    dx = x - (box[0] + box[2] / 2.0)
+                    dy = y - (box[1] + box[3] / 2.0)
                 else:
-                    dx = float(to[0]) - box[0]
-                    dy = float(to[1]) - box[1]
+                    dx = x - box[0]
+                    dy = y - box[1]
             else:
-                dx = float(spec.get("dx", 0.0))
-                dy = float(spec.get("dy", 0.0))
+                dx = _coordinate("dx", spec.get("dx", 0.0), index)
+                dy = _coordinate("dy", spec.get("dy", 0.0), index)
             planned_boxes[obj.id] = (box[0] + dx, box[1] + dy, box[2], box[3])
             if abs(dx) < 1e-9 and abs(dy) < 1e-9:
                 deltas.setdefault(obj.id, (0.0, 0.0))
@@ -1576,6 +1597,9 @@ class AgentAPI:
             deltas[obj.id] = (dx, dy)
             old_geom, new_geom = translate_geom(obj, dx, dy)
             planned.append((obj, new_geom, old_geom))
+
+        if locked:
+            raise batch_error(locked)
 
         # 両端の図形が同じ量だけ動くコネクタは、経由点も同じマクロで運ぶ。
         carried, left = carried_waypoints(document, deltas)
@@ -1997,6 +2021,11 @@ class AgentAPI:
             )
         if origin is not None and (not isinstance(origin, list | tuple) or len(origin) != 2):
             raise AgentError("type_mismatch", "origin は [x, y] です")
+        gap = _coordinate("gap", gap)
+        if gap_y is not None:
+            gap_y = _coordinate("gap_y", gap_y)
+        if origin is not None:
+            origin = [_coordinate("origin", v) for v in origin]
 
         objs = self._resolve_many(ids)
         before = _positions(objs)
@@ -2427,23 +2456,70 @@ def _position_deltas(
     return deltas
 
 
-def _reject_placing_waypoint_connector(obj: BaseObject, index: int) -> None:
+def _coordinate(key: str, value: Any, index: int | None = None) -> float:
+    """移動量・座標の引数 1 個を検証する（有限の数で、範囲内）。"""
+    error = check_coordinate(key, value)
+    if error is not None:
+        extra = dict(error.extra)
+        if index is not None:
+            extra["index"] = index
+        raise AgentError(error.code, error.message, **extra)
+    return float(value)
+
+
+def _add_force(errors: list[FieldError]) -> None:
+    """ロック済みへ `force=true` で書いたときの案内は、案にも force が要る。"""
+    for error in errors:
+        call = error.extra.get("corrected_call")
+        if call and call.get("tool") in ("move_objects", "update_objects") and "arguments" in call:
+            call["arguments"]["force"] = True
+
+
+def _self_loop_errors(planned: list[tuple[BaseObject, dict[str, Any]]]) -> list[FieldError]:
+    """書き込みでコネクタの両端が同じ図形になるなら拒否する（元から同じものは通す）。"""
+    merged: dict[int, tuple[BaseObject, dict[str, Any]]] = {}
+    for obj, values in planned:
+        if obj.type == "connector":
+            merged.setdefault(obj.id, (obj, {}))[1].update(values)
+    errors: list[FieldError] = []
+    for obj, values in merged.values():
+        source = values.get("source_id", obj.source_id)
+        target = values.get("target_id", obj.target_id)
+        if source is None or source != target:
+            continue
+        if (source, target) != (obj.source_id, obj.target_id):
+            errors.append(
+                FieldError(
+                    "self_reference", "source_id と target_id は別である必要があります", id=obj.id
+                )
+            )
+    return errors
+
+
+def _reject_placing_waypoint_connector(document: Document, obj: BaseObject, index: int) -> None:
     """経由点と接続端の両方があるコネクタは `to` / `relative` で置けない。
 
     基準になる矩形が接続端の古いキャッシュなので、経由点が意味の無い量だけ動く。
     """
     if obj.type != "connector" or not obj.waypoints:
         return
-    if obj.source_id is None and obj.target_id is None:
+    # 存在しない id の端は固定端として扱う（`carried_waypoints` と同じ判定）。
+    if all(
+        oid is None or document.object_by_id(oid) is None for oid in (obj.source_id, obj.target_id)
+    ):
         return
-    extra: dict[str, Any] = {}
-    # ロック済み・上限超え（焼き込みで起きる）は update_objects が拒むので、案を付けない。
-    if not obj.locked and len(obj.waypoints) <= MAX_WAYPOINTS:
-        extra["corrected_call"] = {
+    arguments: dict[str, Any] = {
+        "items": [{"id": obj.id, "waypoints": [list(p) for p in obj.waypoints]}]
+    }
+    if obj.locked:  # ここへ来るのは force=true のときだけ
+        arguments["force"] = True
+    extra: dict[str, Any] = {
+        "corrected_call": {
             "tool": "update_objects",
-            "arguments": {"items": [{"id": obj.id, "waypoints": [list(p) for p in obj.waypoints]}]},
+            "arguments": arguments,
             "note": "座標を通したい点に書き換えて送ってください（いまの値が入っています）",
         }
+    }
     raise AgentError(
         "invalid_value",
         f"コネクタ {obj.id} は図形につながっているので to / relative では動かせません。"

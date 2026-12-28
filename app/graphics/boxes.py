@@ -357,3 +357,43 @@ def segment_box_penetration(p: Point, q: Point, box: Box) -> float:
     if span is None:
         return 0.0
     return math.hypot(q[0] - p[0], q[1] - p[1]) * (span[1] - span[0])
+
+
+def segment_crosses_shape(
+    p: Point,
+    q: Point,
+    box: Box,
+    rotation: float = 0.0,
+    *,
+    ellipse: bool = False,
+    corner_radius: float = 0.0,
+) -> bool:
+    """線分が図形（回転矩形・角丸矩形・楕円）の**内部**を通るか。縁に接するだけは False。"""
+    x, y, w, h = normalized(box)
+    if w <= 0.0 or h <= 0.0:
+        return False
+    cx, cy = box_center((x, y, w, h))
+    p = rotate_point(p, (cx, cy), -rotation)
+    q = rotate_point(q, (cx, cy), -rotation)
+    if ellipse:
+        a = ((p[0] - cx) / (w / 2.0), (p[1] - cy) / (h / 2.0))
+        b = ((q[0] - cx) / (w / 2.0), (q[1] - cy) / (h / 2.0))
+        return _segment_distance((0.0, 0.0), a, b) < 1.0 - EPS
+    r = max(min(corner_radius, w / 2.0, h / 2.0), 0.0)
+    if r <= 0.0:
+        return segment_intersects_box(p, q, (x, y, w, h))
+    # 角丸矩形 = 十字の 2 矩形 + 四隅の円。
+    inner = [(x + r, y, w - 2.0 * r, h), (x, y + r, w, h - 2.0 * r)]
+    if any(b[2] > 0.0 and b[3] > 0.0 and segment_intersects_box(p, q, b) for b in inner):
+        return True
+    centers = [(x + r, y + r), (x + w - r, y + r), (x + r, y + h - r), (x + w - r, y + h - r)]
+    return any(_segment_distance(c, p, q) < r - EPS for c in centers)
+
+
+def _segment_distance(c: Point, p: Point, q: Point) -> float:
+    """点 `c` から線分 `pq` までの距離。"""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    length = dx * dx + dy * dy
+    t = ((c[0] - p[0]) * dx + (c[1] - p[1]) * dy) / length if length > 0.0 else 0.0
+    t = min(max(t, 0.0), 1.0)
+    return math.hypot(c[0] - p[0] - t * dx, c[1] - p[1] - t * dy)

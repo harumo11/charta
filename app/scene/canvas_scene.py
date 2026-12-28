@@ -100,6 +100,15 @@ DRAG_GEOMETRY_KEYS = frozenset(
 )
 
 
+#: 接着のつなぎ方（line / arrow とコネクタ）。
+_BINDING_KEYS = frozenset(
+    {"p1_id", "p2_id", "p1_anchor", "p2_anchor"}
+    | {"source_id", "target_id", "source_anchor", "target_anchor"}
+)
+#: 経由点・中点のドラッグ中にコネクタ自身で変わったら、ドラッグを破棄するキー。
+_ROUTE_KEYS = frozenset({"routing", "source_id", "target_id", "source_anchor", "target_anchor"})
+
+
 class CanvasScene(QGraphicsScene):
     """Document を描画・編集する QGraphicsScene。"""
 
@@ -388,7 +397,11 @@ class CanvasScene(QGraphicsScene):
         try:
             for item in list(self._items.values()):
                 refresh = getattr(item, "refresh_route", None)
-                if callable(refresh) and getattr(item.obj, "routing", None) == "orthogonal":
+                if (
+                    callable(refresh)
+                    and getattr(item.obj, "routing", None) == "orthogonal"
+                    and item.depends_on_other_shapes()
+                ):
                     refresh()
         finally:
             self.shared_obstacle_boxes = None
@@ -658,15 +671,44 @@ class CanvasScene(QGraphicsScene):
             self.set_snap_guides([])
 
     def _cancel_stale_handle_drag(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
-        """ハンドルドラッグ中の対象の幾何がモデル側で変わったら（Ctrl+Z 等）破棄する。
+        """ハンドルドラッグが前提にしている値がモデル側で変わったら（Ctrl+Z 等）破棄する。
 
         続けると、押下時に撮った古い旧幾何のまま確定して undo が直前の状態へ戻らない。
+        経由点・中点のドラッグは押下時の経路の形を使うので、接続先の幾何とコネクタの
+        つなぎ方・routing も見る。
         """
         owner = self.active_handle_owner
-        if owner is None or not DRAG_GEOMETRY_KEYS.intersection(keys):
+        if owner is None:
             return
-        if getattr(getattr(owner, "parent_item", None), "obj", None) is obj:
+        target = getattr(getattr(owner, "parent_item", None), "obj", None)
+        if target is None:
+            return
+        dragging = getattr(owner, "waypoint_dragging", None)
+        shaped = callable(dragging) and dragging()
+        if target is obj:
+            watched = DRAG_GEOMETRY_KEYS | (_ROUTE_KEYS if shaped else frozenset())
+        elif shaped and obj.id in self._route_shape_ids(target):
+            watched = DRAG_GEOMETRY_KEYS | _BINDING_KEYS
+        else:
+            return
+        if watched.intersection(keys):
             self.cancel_handle_drag()
+
+    def _route_shape_ids(self, conn: BaseObject) -> set[int]:
+        """`conn` の端の位置を決めるオブジェクトの id（line / arrow の接着先もたどる）。"""
+        found: set[int] = set()
+        pending = [conn]
+        while pending:
+            obj = pending.pop()
+            for id_key, _anchor_key, _point_key in binding_slots(obj.type):
+                oid = getattr(obj, id_key)
+                if oid is None or oid in found:
+                    continue
+                bound = self.document.object_by_id(oid)
+                if bound is not None:
+                    found.add(oid)
+                    pending.append(bound)
+        return found
 
     def cancel_handle_drag(self) -> None:
         """進行中のハンドルドラッグ（リサイズ・端点）をモデル変更なしで破棄する。

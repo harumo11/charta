@@ -138,6 +138,10 @@ class ObjectSnapshot:
     has_alpha: bool = False
     #: rect の角丸半径(px)。
     corner_radius: float = 0.0
+    #: ロック済み（`move_objects` は force が無いと拒否する）。
+    locked: bool = False
+    #: 線の端・コネクタの端のどれかが図形につながっている。
+    bound: bool = False
     #: text / math の内容とサイズ。
     text: str = ""
     font_size: float = 0.0

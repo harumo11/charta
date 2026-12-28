@@ -51,6 +51,7 @@ from app.scene.anchor_snap import (
     scene_threshold,
 )
 from app.scene.canvas_scene import DRAG_GEOMETRY_KEYS
+from app.scene.handles import press_target_skipping
 from app.scene.hit import press_target_item_at
 from app.scene.items.line_label_item import LineLabelMixin
 from app.scene.snapping import (
@@ -78,6 +79,9 @@ _TOOLS = (
     "curve",
 )
 _DRAW_TOOLS = ("rect", "ellipse", "line", "arrow")
+
+#: 選択ドラッグ中に変わると、経由点を運ぶコネクタの集合が変わり得るキー。
+_CARRY_KEYS = frozenset({"source_id", "target_id", "p1_id", "p2_id", "waypoints", "locked"})
 
 # 最小生成サイズのしきい値(px)。浮動小数の厳密等値比較を避けるための距離マージン。
 # 描画ツール（rect/ellipse の `_draw_release` クリック判定・line/arrow・freehand・
@@ -333,13 +337,15 @@ class ToolManager(QObject):
     # ------------------------------------------------------------------
     def on_object_added(self, obj: BaseObject, index: int) -> None:  # noqa: ARG002
         self._remember_style(obj)
+        self._discard_uneditable_select_drag(check_carried=True)
 
     def on_object_removed(self, obj: BaseObject) -> None:  # noqa: ARG002
-        self._discard_uneditable_select_drag()
+        self._discard_uneditable_select_drag(check_carried=True)
 
     def on_object_changed(self, obj: BaseObject, keys: tuple[str, ...]) -> None:
-        if "locked" in keys or "visible" in keys or DRAG_GEOMETRY_KEYS.intersection(keys):
-            self._discard_uneditable_select_drag()
+        carry = bool(_CARRY_KEYS.intersection(keys))
+        if carry or "visible" in keys or DRAG_GEOMETRY_KEYS.intersection(keys):
+            self._discard_uneditable_select_drag(check_carried=carry)
         if _STYLE_KEYS.intersection(keys):
             self._remember_style(obj)
 
@@ -735,6 +741,11 @@ class ToolManager(QObject):
         ロック済みを飛ばすのは、Qt が press をその下の item へ流すため。arm する対象が
         ずれると、掴めたように見えるのにモデルが動かない。
         """
+        if _event_modifiers(event) & (
+            Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+        ):
+            # 修飾付きの press は中点・経由点を通り抜けて下へ届く（`_WaypointHandleItem`）。
+            return press_target_skipping(self.scene, scene_pos, event, "midpoint", "waypoint")
         return press_target_item_at(self.scene, scene_pos, event)
 
     def _select_press(self, event: Any, scene_pos: QPointF) -> bool:
@@ -1179,15 +1190,26 @@ class ToolManager(QObject):
             item.ensure_waypoints_solved()
         return False
 
-    def _discard_uneditable_select_drag(self) -> None:
+    def _carried_set_changed(self) -> bool:
+        """一緒に経由点を運ぶコネクタの集合が、押下時から変わったか。"""
+        followers = {oid for oid, geom in self._select_start.items() if geom.get("_follower")}
+        moving = {oid: (1.0, 1.0) for oid in self._select_start if oid not in followers}
+        carried = carried_waypoints(self.scene.document, moving)[0]
+        return followers != {conn.id for conn, _old, _new in carried}
+
+    def _discard_uneditable_select_drag(self, *, check_carried: bool = False) -> None:
         """ドラッグ対象が途中でロック/非表示/削除になるか、押下時の幾何から変わったら、
         ドラッグ全体を破棄する。
 
         幾何が変わったまま続けると（ドラッグ中の Ctrl+Z など）、押下時の古い値を旧幾何にした
         undo が積まれる。モデル変更・undo push はしない（Ctrl+Z でロックに戻した場合に redo 履歴を
-        消さないため）。選択が外れただけでは破棄しない。
+        消さないため）。選択が外れただけでは破棄しない。`check_carried` なら、経由点を一緒に運ぶ
+        コネクタの集合が変わった場合も破棄する。
         """
+        if not self._select_start:
+            return
         document = self.scene.document
+        changed = check_carried and self._carried_set_changed()
         for oid, start in self._select_start.items():
             obj = document.object_by_id(oid)
             if obj is None or obj.locked or (oid in self._select_visible_ids and not obj.visible):
@@ -1199,7 +1221,8 @@ class ToolManager(QObject):
             ):
                 break
         else:
-            return
+            if not changed:
+                return
         still_pressed = self._left_press_active
         discarded_ids = tuple(self._select_start)
         self._abort_select_drag()

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsView, QWidge
 from app.commands.commands import SetArtboardCommand
 from app.model.document import ARTBOARD_PX_MAX, artboard_with_pixel_size
 from app.scene.canvas_scene import CanvasScene
+from app.scene.handles import press_target_skipping
 from app.scene.hit import press_target_item_at
 from app.scene.items.line_label_item import LineLabelMixin
 
@@ -1490,7 +1491,10 @@ class CanvasView(QGraphicsView):
             event.accept()
             return
         if self._double_click_opens_editor(event):
+            hidden = self._pass_through_midpoint(event)
             super().mouseDoubleClickEvent(event)
+            if hidden is not None and shiboken6.isValid(hidden) and hidden.scene() is not None:
+                hidden.owner.update_positions()
             return
         self.mousePressEvent(self._converted(event, QEvent.Type.MouseButtonPress))
         event.accept()
@@ -1502,7 +1506,7 @@ class CanvasView(QGraphicsView):
         scene = self.scene()
         if scene is None:
             return False
-        hit = press_target_item_at(scene, self.mapToScene(event.pos()), event)
+        hit = self._double_click_target(event)
         if hit is None:
             return False
         text_item = self._active_text_edit_item()
@@ -1528,6 +1532,39 @@ class CanvasView(QGraphicsView):
             if cls.__module__.startswith("app.")
         )
 
+    def _double_click_target(self, event: QMouseEvent) -> QGraphicsItem | None:
+        """ダブルクリックが指している item。
+
+        中点は線の真ん中に出るので、手前に線以外のもの（text 等）が重なっていれば
+        中点を飛ばしてそれを返す。
+        """
+        scene = self.scene()
+        pos = self.mapToScene(event.pos())
+        top = press_target_item_at(scene, pos, event)
+        if not str(getattr(top, "role", "")).startswith("midpoint:"):
+            return top
+        under = press_target_skipping(scene, pos, event, "midpoint")
+        line = top.owner_item
+        if under is line or getattr(under, "owner_item", None) is line:
+            return top
+        return under  # 中点の下に何も無ければ None（線の外の角）
+
+    def _pass_through_midpoint(self, event: QMouseEvent) -> QGraphicsItem | None:
+        """中点の下の item で編集を開くときは中点を隠し、隠した中点を返す。
+
+        選択ツールでは 1 回目の press を中点が掴んでいる。Qt は直前に掴んでいた item と
+        違う相手へのダブルクリックを press に格下げするので、下の item を 1 回押して離して
+        おく（作図ツールは press を消費するので中点は掴まれていない）。
+        """
+        top = press_target_item_at(self.scene(), self.mapToScene(event.pos()), event)
+        if not str(getattr(top, "role", "")).startswith("midpoint:"):
+            return None
+        top.setVisible(False)
+        if self.tool_manager is None or self.tool_manager.current_tool() == "select":
+            super().mousePressEvent(self._converted(event, QEvent.Type.MouseButtonPress))
+            super().mouseReleaseEvent(self._converted(event, QEvent.Type.MouseButtonRelease))
+        return top
+
     def _double_click_on_label(self, event: QMouseEvent) -> bool:
         """線のラベルの掴み用 item の上の左ダブルクリックなら、ラベル欄への移動を要求する。
 
@@ -1545,10 +1582,17 @@ class CanvasView(QGraphicsView):
         grab = self._label_grab_at(event)
         if grab is None:
             # 経由点を作る中点は線の真ん中にある。未選択の線の 1 回目の押下で現れて
-            # 2 回目がここに当たるので、ラベル欄への移動を引き継ぐ。
-            top = press_target_item_at(scene, self.mapToScene(event.pos()), event)
-            if str(getattr(top, "role", "")).startswith("midpoint:"):
+            # 2 回目がここに当たるので、ラベル欄への移動を引き継ぐ（手前に別のものが
+            # あればそちらを優先する）。経由点は、その点が同じ線のラベルの中なら引き継ぐ。
+            top = self._double_click_target(event)
+            kind = str(getattr(top, "role", "")).partition(":")[0]
+            if kind == "midpoint":
                 grab = top
+            elif kind == "waypoint":
+                line = top.owner_item
+                label = line.label_rect()
+                if label is not None and label.contains(line.mapFromScene(top.scenePos())):
+                    grab = top
         if grab is None:
             return False
         signal.emit(grab.owner_item.obj)

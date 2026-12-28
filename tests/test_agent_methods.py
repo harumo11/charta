@@ -277,7 +277,25 @@ def test_corrected_calls_bind_to_the_real_signature(api: AgentAPI) -> None:
     # 2026-09-25: `invisible` 診断コードの追加で 1 件、レビュー所見#2 で curve 用の
     # `invisible` サンプルをもう 1 件増やしたので、21 + 2 = 23 件。ラベルに他の線が
     # 掛かる所見の 1 件を足して 24 件。経由点の 5 件を足して 29 件。
-    assert len(corrected_calls) == 29
+    # line に waypoints（connector で書けないキーは引き継がない）・route 別名・
+    # ロック済みへの force=true の案。
+    with pytest.raises(AgentError) as excinfo:
+        api.create_objects(
+            [{"type": "line", "p1": [0, 0], "p2": [9, 9], "waypoints": [[5, 0]], "rotation": 3}]
+        )
+    corrected_calls.append(excinfo.value.to_dict()["errors"][0]["corrected_call"])
+    for force, values in (
+        (False, {"route": [[0, 0], [5, 5], [9, 9]]}),
+        (True, {"via": [[5, 5]]}),
+    ):
+        cid = api.create_objects(
+            [], connections=[{"source_point": [0, 0], "target_point": [9, 9], "locked": force}]
+        )["connectors"][0]["id"]
+        with pytest.raises(AgentError) as excinfo:
+            api.update_objects([{"id": cid, **values}], force=force)
+        corrected_calls.append(excinfo.value.to_dict()["errors"][0]["corrected_call"])
+
+    assert len(corrected_calls) == 32
     for corrected in corrected_calls:
         _assert_corrected_call_is_valid(corrected)
 

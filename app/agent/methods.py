@@ -155,6 +155,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
     "get_scene": MethodSpec(
         summary="存在するオブジェクトの一覧（id / 型 / 名前 / bbox / z順 / 選択）。",
         example={"detail": "summary", "format": "outline"},
+        notes=('detail="full" のコネクタは、解いた経路の点列 route も返す',),
     ),
     "get_svg": MethodSpec(
         summary="SVG テキストとしての「読める」ビュー（画像を含む図では巨大になりうる）。",
@@ -251,6 +252,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "（空白だけはラベルなし。label_position は 0〜1、label_offset は [dx, dy](px)・"
             "+y が下で、線の上側に離すなら dy を負に。label_bold / label_italic は bool、"
             "label_background の null は背景なし）",
+            "戻り値の connectors には、解いた経路の点列 route が入る",
             "connections の線が通る点は waypoints（[[x, y], ...]）で指定できる。"
             + schema._WAYPOINTS_NOTE,
         ),
@@ -294,9 +296,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "その箱から出入りする線がまっすぐ横切る"
             "（背景を付けた text・見出しは避ける）",
             schema._WAYPOINTS_NOTE,
+            "戻り値の created には、解いた経路の点列 route が入る",
             "矢じり arrow_start（既定 none）/ arrow_end（既定 triangle）は "
             "none / triangle / open / circle / bar（bar は抑制を表す T 字）",
-            "corner_radius は orthogonal の折れ角を丸める半径（既定 0 = 直角。straight では無効）。"
+            "corner_radius は折れ角を丸める半径（既定 0 = 直角。折れ角のある経路、"
+            "つまり orthogonal と経由点つきの straight で効く）。"
             "arrow_start / arrow_end / corner_radius は "
             "create_objects の connections でも指定できる",
             "これから作る図形も一緒に結ぶなら create_objects の items（ref 付き）+ "
@@ -345,6 +349,8 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "connector は固定端点と経由点を動かす（図形につながった端は動かない）。"
             "両端の図形を同じ量だけ動かすと経由点も一緒に動き（carried）、"
             "取り残されたコネクタは waypoints_left に出る",
+            "ロック済みオブジェクトは force=true が無ければ拒否される（何も動かさない）",
+            "座標と移動量は有限の数（絶対値 1e7 まで）",
             "図形につながっていて経由点があるコネクタは to / relative で動かせない"
             "（dx / dy か update_objects の waypoints を使う）",
         ),
@@ -361,6 +367,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         notes=(
             "relative_to に id を渡すと、その辺・中心を基準に ids を揃える"
             "（基準自身は動かない）。distribute_* との併用はエラー",
+            "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
         ),
     ),
     "apply_style": MethodSpec(
@@ -389,6 +396,7 @@ METHOD_SPECS: dict[str, MethodSpec] = {
             "mode='grid' には columns が必須。列幅は各列の最大幅、行高は各行の最大高",
             "origin 省略時は対象全体の現在の外接矩形の左上から並べ直す",
             "位置だけを変える（サイズは変えない）。コネクタとロック済みは対象外",
+            "経由点が取り残されたコネクタは戻り値の waypoints_left に出る",
         ),
     ),
     "order_objects": MethodSpec(

@@ -183,7 +183,12 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         # 渡すのはキャンバス側だけで、エクスポータはモデル値を使う。回転の適用は
         # `collect_obstacles` の中に閉じ込めてあるので、確定状態では両者が一致する。
         obstacles: list[Box] = []
-        if conn.routing == "orthogonal" and self._document is not None:
+        # 経由点のある経路は障害物を見ないので、集めない。
+        if (
+            conn.routing == "orthogonal"
+            and self._document is not None
+            and not self._effective_waypoints()
+        ):
             # 除外するのは「いま経路がつながっている図形」。端点ドラッグ中は
             # モデルの接続先ではなく吸着先（固定点なら無し）で、確定後と同じになる。
             effective = SimpleNamespace(
@@ -248,6 +253,14 @@ class ConnectorItem(LineLabelMixin, BaseItem):
         if shared is not None:
             shared.append(boxes)
         return boxes
+
+    def depends_on_other_shapes(self) -> bool:
+        """接続先でない図形の変更で経路が変わり得るか（全体の引き直しの対象か）。
+
+        経由点があれば障害物を見ないので変わらない。接続先（line を介した接着の先を
+        含む）の動きは `geometryChanged` で届く。
+        """
+        return not self._effective_waypoints()
 
     def refresh_route(self) -> None:
         """経路を計算し直して再描画する（自分以外の図形が動いたときに呼ばれる）。
