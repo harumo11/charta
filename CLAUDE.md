@@ -215,6 +215,10 @@ myproject/
 > `text_font_px` / `font_size_for_px`（Qt の 2 段の丸めと同じ式。Qt 非依存）と `diagnostics.drawn_font_px`
 > （math だけそのまま返す）に一本化してある。**描画側（`font_for`）は変えていない。** エージェントには
 > `describe_schema` の `font_size` / `label_font_size` の note と MCP の説明文で単位を伝える。
+> **上限は 5000**（`properties.FONT_SIZE_LIMIT`。text・math の `font_size` と `label_font_size`。2026-12-28）。Qt は描く px が
+> 約 65000 を超えると文字のレイアウトで segfault する（約 49000pt）。エージェントの検証とパネルのスピンは `PropSpec.maximum` で
+> 弾き、手で書いた project.json の巨大値は描画側（`text_item.font_for`・`svg_exporter._build_text_font`）で同じ値に頭打ちにする
+> （2 か所は同じ上限にすること。片方だけだと画面と SVG の大きさが食い違う）。
 
 **connector**（図形に追従する矢印）
 | フィールド | 型 | 説明 |
@@ -907,6 +911,9 @@ orthogonal のコネクタは、**辺・角のアンカーから外向きに出�
     `(向きの違反＋経由点での折り返し, 自分の接続先を通る回数, その貫通長, 矢じりが収まらない端, 折れ数, 総長, 新しく作った座標の数, …)`。
     「新しく作った座標の数」があるので、**置いた点が曲がり角になる**（例: 上へ出て y=896 で右へ、x=755 で下へ → `[[755, 896]]`）。
   - 1px 未満の折り返しは違反に数えない（`HAIR_LENGTH`）。数えると、接続先や経由点が 1px 未満ずれただけで線が数十 px 跳んだ。
+  - **向きの無い端（`center`・固定点・line の `start` / `end`）から 1px 未満の経由点は、端と同じ点とみなして飛ばす**（`waypoints._used`）。
+    通ると、1px 未満の最後の区間が矢じりの向きを決め、線の進む向きと 90° 違う矢じりになる（エージェントが `route` を両端ごと
+    整数に丸めて書き戻すと 75% で起きていた）。向きのある端（辺・角・`nearest`）には掛けていない（掛けると別の跳びが増えた）。
   - `ConnectorPath`（`connector_path` / `model_connector_path`）は点列と区間（`legs`）を返す。`legs` は常に
     `len(waypoints) + 1` 個で、飛ばした点（直前の点・終点と同じ）の区間は `[w, w]`。画面のハンドルはこれを読む。
   - 経由点を読むときは `getattr(conn, "waypoints", ())`（テストの conn は属性を持たない）。値は常に新しいリストで差し替える。
@@ -947,7 +954,10 @@ orthogonal のコネクタは、**辺・角のアンカーから外向きに出�
     （§9.3b と同じ事情）、変えるときは同じ図集で前後を数えること。
   - 1px 未満の段差が角に付くと、その角の `corner_radius` が効かない（隣の区間の半分までしか丸めないため。`corner_radius` 0 なら見えない）。
     エージェントが `route` の折れ点を整数に丸めて `waypoints` に書くと起きやすい。
-  - 接続先の削除・片側だけの複製での焼き込みは、両端 `nearest` の一部で形が変わる（約 1%）。
+  - 接続先の削除・片側だけの複製での焼き込みは、両端 `nearest` の一部で形が変わる（約 1%）。終端の区間が 1px 未満だった線は、
+    端が固定点になるとその手前の経由点が飛ばされ（上の規則）、形が 1px 未満変わって矢じりが 90° 回ることがある（つまんだ線の 0〜3%）。
+  - 向きのある端のすぐ後ろ（1px 未満）に経由点があると、線が 24px 出て戻る。端数の違う座標の図形を複数選択してパネルの ▲ で
+    動かすと、図形ごとに表示桁へ丸めるので両端の移動量が 0.05px 以内で食い違い、角に 1px 未満の段差ができる。
   - 同じ線を何度もつまむと、点と小さなコの字（ひげ）がたまる（「経由点をすべて削除」でやり直せる）。経由点が 28 個前後の線では、
     中点のドラッグが上限（32 点）を超えて、黙って元に戻ることがある。内角がちょうど 60° の角は、画面と SVG で面取りの有無が
     食い違うことがある。経由点の上に手前の text が重なっていても、線の選択中は 2 度押しでその text の編集は開かない（線の選択を外せば開く）。
@@ -1510,7 +1520,8 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
   3 か所に同じ文面で置いてある（曲がり角にしたい座標を渡す・間の図形を避けない・片方だけ動かしても動かない）。
   - 検証（`validate._waypoints_error`）: 点の形の崩れ（平らな数列・`{"x":..,"y":..}`）は直した形を `corrected_call` に付ける。
     点数は「32 以下、または今の点数以下」（接続先の削除で焼き込まれて 32 を超えた線も、減らす方向には書ける）。
-    別名（`validate._WAYPOINT_ALIASES`。`via` / `bends` / `route` / `corners` など。`route` は両端を除いた値を案にする）と、
+    別名（`validate._WAYPOINT_ALIASES`。`via` / `bends` / `route` / `corners` など。`route` は両端を除いた値を案にし、
+    「最初と最後は線の両端なので除く」と伝える。説明文にも「`route` を書き戻すときは両端を除く」と書いてある）と、
     line / arrow に書いた `waypoints` は、connector の
     `waypoints` への案を付ける（line の接着キーは引き継がない）。
   - 読み取り: `get_scene(detail="full")` のコネクタ、`create_objects` の `connectors`、`connect_objects` の `created` は、
@@ -1524,12 +1535,28 @@ printf '{"jsonrpc":"2.0","id":1,"method":"describe_state","params":{}}\n' \
 - **座標は有限で絶対値 1e7 まで**（`validate.COORDINATE_LIMIT`）。点・経由点・固定端・`x`/`y`/`width`/`height`・
   `move_objects` の dx / dy / to / gap・`layout_objects` の gap / origin・`place_image` の位置が対象。以前は 1e12 や inf が
   一部だけ適用され、Qt 側で図が壊れた。数値の文字列（`"10"`）も拒否する。
+  `set_artboard` も適用の前に全引数を検証する（px 1〜20000、dpi 72〜1200、mm は 0 より大きく 10000 以下。以前は NaN が
+  例外を返しつつ適用され、以後の読み取りが全部失敗した）。`layout_objects` の `columns` は有限の整数だけを受け、対象の数で
+  頭打ちにする（1e300 で固まっていた）。`place_image` の width が 0 以下なら拒否する。NumPy の数値（`np.int64` など。
+  `charta_exec` の中で普通に出る）は通す（判定は `numbers.Real`）。上限は `describe_state` の `limits.coordinate_abs_max` に出る。
 - **`move_objects` はロック済みを動かさない**（`force=true` が無ければ `validation_failed`、要素の code は `locked`。何も動かさない）。
-  以前は `move_objects` だけがロックを見ていなかった。critique は、ロック済みを動かす `move_objects` の案を付けない。
+  以前は `move_objects` だけがロックを見ていなかった。MCP ブリッジは `force` を true のときだけ本体へ送る（古い本体に
+  つないでも、`force` なしの移動は通る）。
+- **critique は、ロック済みのオブジェクトを書き換える修正案を付けない**（`move_objects`・`update_objects`・`order_objects` とも。
+  所見は残す。判定は `diagnose.suggest_fix` 1 か所）。以前は、送ると `locked` で失敗する案や、`ok` のまま何も変わらない
+  `order_objects` の案が出ていた。ロック済みの奥のラベルと重なる所見は、手前のラベルを動かす案になる。
+- **ロックの扱いはメソッドで違う**（既存の挙動。説明文 `schema.TRAPS`・`methods.py`・ブリッジを実挙動に合わせた）:
+  `update_objects`・`apply_style`・`move_objects` は拒否（`force=true` で書ける）、`arrange_objects`・`layout_objects`・
+  `order_objects`（z 順・group）はロック済みを除いて続行、`delete_objects` と ungroup はロックを見ない。
+  そろえるかどうかはユーザーの判断待ち（ロックの方針の未決事項と同じ扱い）。
 - **接続先の id は検証する**: 存在しない id・コネクタを接続先にする書き込み・connector の両端を新しく同じ図形にする書き込みは
   拒否する（`create_objects` の line の `p1_id` / `p2_id` も同じ）。line の弦（両端が同じ図形）は従来どおり通る。
 - 同期の critique と `async_=True` は同じ案を返す（移動案を落とす処理を `diagnose.suggest_fix` に寄せた。以前は接着した線の
   移動案が async 側にだけ残っていた）。
+- 既知の制約（2026-12-28 のレビューで数えた。どれも以前からある）: 回転した図形が絡む `overlap` の移動案は、送っても同じ所見が
+  残ることがある（移動案の約 1.3%。案は回転前の矩形で置き場所を決め、検出は回転後の形で見る）。エージェントの API で line 同士を
+  互いに接着する（循環）と、画面と書き出しで端点が食い違う（画面の操作では作れない。`update_objects` に循環の検査が無い）。
+  同じ値を書く `update_objects` / `apply_style` でも undo が 1 件増える。
 
 ### ブリッジの再送規則・保存・選択（2026-12-24 追加）
 
