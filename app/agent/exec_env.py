@@ -34,6 +34,8 @@ DEFAULT_TIMEOUT_S = 10.0
 MAX_TIMEOUT_S = 120.0
 #: 出力が巨大になってもエージェントの文脈を潰さないよう切り詰める。
 MAX_OUTPUT_CHARS = 20_000
+#: エージェントのスクリプトを compile するときのファイル名。ウォッチドッグがこれで見分ける。
+SCRIPT_FILENAME = "<charta_exec>"
 
 #: `build_namespace` が入れる名前（`__name__` / `__builtins__` を除く）。
 #: `app/agent/methods.py` の `charta_exec` 記述と
@@ -90,15 +92,22 @@ def build_namespace(api: AgentAPI, window: MainWindow) -> dict[str, Any]:
     }
 
 
-def _install_watchdog(deadline: float, timeout: float) -> Any:
+def _install_watchdog(deadline: float, timeout: float, namespace: dict[str, Any]) -> Any:
     """`sys.settrace` で行ごとに期限を確認し、超えたら例外を投げるフックを入れる。
 
     Python の実行を外から中断する手段が無いので、トレースフックで自発的に
     止まってもらう。C 実装の中で長時間ブロックしている場合は効かないが、
     エージェントが書く程度のループには十分効く。
+
+    例外を投げるのはスクリプト自身のフレームだけ。app のコードは Qt の C++ から
+    呼ばれることがあり（undo コマンド -> item の同期など）、そこで投げると例外が
+    C++ を突き抜けて charta ごと落ちる。期限切れはスクリプトへ戻った時点で効く。
     """
 
     def _trace(frame: Any, event: str, arg: Any) -> Any:
+        # f_globals は、スクリプトが自分で exec した文字列（ファイル名が違う）も拾う。
+        if frame.f_code.co_filename != SCRIPT_FILENAME and frame.f_globals is not namespace:
+            return None
         if time.monotonic() > deadline:
             raise ExecTimeout(
                 f"{timeout:g} 秒を超えたため実行を打ち切りました"
@@ -150,8 +159,9 @@ def run_exec(
     def guarded_begin(text: str) -> None:
         nonlocal depth
         macro.open()
-        original_begin(text)
+        # 先に数える。開いた直後に例外が入っても閉じ残さない（余分な end は無害）。
         depth += 1
+        original_begin(text)
 
     def guarded_end() -> None:
         nonlocal depth
@@ -169,10 +179,10 @@ def run_exec(
     started = time.monotonic()
     try:
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            sys.settrace(_install_watchdog(deadline, timeout))
-            threading.settrace(_install_watchdog(deadline, timeout))
+            sys.settrace(_install_watchdog(deadline, timeout, namespace))
+            threading.settrace(_install_watchdog(deadline, timeout, namespace))
             try:
-                exec(compile(source, "<charta_exec>", "exec"), namespace)  # noqa: S102
+                exec(compile(source, SCRIPT_FILENAME, "exec"), namespace)  # noqa: S102
             finally:
                 sys.settrace(previous_trace)
                 threading.settrace(previous_trace)  # type: ignore[arg-type]

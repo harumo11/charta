@@ -35,6 +35,7 @@ from app.agent import methods as agent_methods
 from app.agent.validate import (
     ANCHOR_VALUES,
     COORDINATE_LIMIT,
+    UNSAVABLE_TEXT_MESSAGE,
     AgentError,
     FieldError,
     Placement,
@@ -46,6 +47,7 @@ from app.agent.validate import (
     check_locked,
     check_number,
     check_type_name,
+    has_lone_surrogate,
     plain,
     renamed_argument,
     shape_name_error,
@@ -93,6 +95,7 @@ from app.model.objects import (
     default_grid_cells,
     new_object,
 )
+from app.model.properties import PROPERTIES
 from app.model.serialize import PROJECT_JSON_NAME, load_document, resolve_asset_path
 from app.prefs import (
     ARTBOARD_DPI_MAX,
@@ -142,6 +145,19 @@ _RELATIVE_SIDES = ("above", "below", "left_of", "right_of", "inside")
 _RELATIVE_ALIGNS = ("start", "center", "end")
 _RELATIVE_DEFAULT_GAP = 24.0
 
+#: `update_objects` の前の要素が書いた値を、後の要素の検証が参照するキー。
+_PENDING_KEYS = frozenset(
+    {"rotation", "closed", "source_id", "target_id", "p1_id", "p2_id"}
+    | {"source_anchor", "target_anchor", "p1_anchor", "p2_anchor"}
+)
+
+
+def _require_savable(**values: Any) -> None:
+    """`coerce` を通らずに文書へ入る文字列の、保存できない文字を弾く。"""
+    for key, value in values.items():
+        if has_lone_surrogate(value):
+            raise AgentError("invalid_value", f"{key} に{UNSAVABLE_TEXT_MESSAGE}", key=key)
+
 
 def _suggest(value: Any, candidates: tuple[str, ...]) -> str | None:
     """入力に近い候補名（enum の打ち間違いを 1 往復で直せるようにする）。"""
@@ -183,8 +199,9 @@ class _LazyMacro:
         確定してから」呼ぶこと。
         """
         if not self._open:
-            self._begin(self._label)
+            # 先に立てる。開いた直後に例外が入っても close が閉じる（余分な end は無害）。
             self._open = True
+            self._begin(self._label)
 
     def push(self, command: QUndoCommand) -> None:
         self.open()
@@ -415,6 +432,13 @@ class AgentAPI:
         """
         methods_only: dict[str, Any] | None = None
         exec_enabled = getattr(self._window, "_agent_exec_enabled", False)
+        # 文字列でない値は、この先の辞書引きで素の TypeError になる。
+        if type is not None and not isinstance(type, str):
+            error = check_type_name(type)
+            assert error is not None
+            raise AgentError(error.code, error.message, **error.extra)
+        if method is not None and not isinstance(method, str):
+            raise AgentError("type_mismatch", "method はメソッド名の文字列です")
         if method is not None:
             # MCP のツール名（render_canvas / undo_redo）でも引ける。
             tool_names = {
@@ -1247,13 +1271,12 @@ class AgentAPI:
                             "items（ref 付き）+ connections を使ってください",
                             index=index,
                             extra={
+                                # 引数の案は付けない（相手の端や label を落とし、
+                                # 大きさ 0 の図形を作る案になる）。
                                 "corrected_call": {
                                     "tool": "create_objects",
-                                    "arguments": {
-                                        "items": [{"ref": ref, "type": "rect"}],
-                                        "connections": [{f"{side}_ref": ref}],
-                                    },
-                                    "note": "1 往復で作成と接続が済みます",
+                                    "note": f"結ぶ相手を items に ref={ref!r} で作り、この接続を "
+                                    "connections に移してください（1 往復で済みます）",
                                 }
                             },
                         )
@@ -1497,6 +1520,23 @@ class AgentAPI:
                 found[anchor_key] = target.GEOMETRY
         return found
 
+    def _reset_stale_anchors(
+        self, obj: BaseObject, coerced: dict[str, Any], pending: dict[str, Any]
+    ) -> None:
+        """接続先だけを替えて、残るアンカー名が新しい接続先に無い端は 'nearest' にする。"""
+        for id_key, anchor_key, _point_key in binding_slots(obj.type):
+            oid = coerced.get(id_key)
+            if anchor_key in coerced or oid is None:
+                continue
+            if oid == pending.get(id_key, getattr(obj, id_key)):
+                continue
+            target = self._document.object_by_id(oid)
+            if target is None or target.GEOMETRY == "connector":
+                continue
+            name = pending.get(anchor_key, getattr(obj, anchor_key))
+            if name not in (*schema.ANCHOR_NAMES[target.GEOMETRY], *schema.SPECIAL_ANCHORS):
+                coerced[anchor_key] = "nearest"
+
     def update_objects(
         self,
         items: list[dict[str, Any]] | None = None,
@@ -1613,14 +1653,11 @@ class AgentAPI:
                 if math_error is not None:
                     errors.append(math_error)
                     continue
+                self._reset_stale_anchors(obj, coerced, pending.get(obj.id, {}))
                 planned.append((obj, coerced))
                 placements.append(placement)
                 pending.setdefault(obj.id, {}).update(
-                    {
-                        k: v
-                        for k, v in coerced.items()
-                        if k in ("rotation", "closed", "source_id", "target_id", "p1_id", "p2_id")
-                    }
+                    {k: v for k, v in coerced.items() if k in _PENDING_KEYS}
                 )
 
         errors.extend(_self_loop_errors(planned))
@@ -2194,6 +2231,8 @@ class AgentAPI:
         # 誤りなので、そちらを先に報告しないと修正案が 2 段階になる。
         bundle = self._resolve_style_bundle(list(ids), style, from_id, keys)
         self._check_style_vocabulary(list(ids), bundle)
+        # 登録名と定義だけの束は値の検証を通らずに project.json へ入る。
+        _require_savable(save_as=save_as, **bundle)
         if not ids and save_as is None:
             raise AgentError(
                 "type_mismatch",
@@ -2617,6 +2656,7 @@ class AgentAPI:
                 "`uv sync --group dev --group sam --group agent` で導入してください",
                 install="uv sync --group dev --group sam --group agent",
             )
+        _require_savable(prompt=prompt)
         obj = self._resolve(object_id)
         if obj.type != "image":
             raise AgentError(
@@ -2952,6 +2992,10 @@ def _remeasured_label(
     return geometry
 
 
+#: 矢じり形状の名前。
+_ARROW_HEADS = tuple(next(s for s in PROPERTIES["connector"] if s.key == "arrow_end").options)
+
+
 def _rename_connection_ends(
     specs: list[Any], known_refs: frozenset[str], *, allow_refs: bool
 ) -> tuple[list[Any], list[FieldError]]:
@@ -2963,7 +3007,7 @@ def _rename_connection_ends(
     fixed_specs: list[Any] = []
     errors: list[FieldError] = []
     sides = {"from": "source", "source": "source", "to": "target", "target": "target"}
-    sides.update(source_id="source", target_id="target")
+    sides.update(source_id="source", target_id="target", start="source", end="target")
     for index, spec in enumerate(specs):
         if not isinstance(spec, dict):
             fixed_specs.append(spec)
@@ -2978,6 +3022,8 @@ def _rename_connection_ends(
                     new = f"{side}_ref"
             elif side and is_id:
                 new = f"{side}_id"
+            elif key in ("start", "end") and value not in known_refs and value in _ARROW_HEADS:
+                pass  # "triangle" などは矢じり（arrow_start / arrow_end）の指定
             elif side and allow_refs and isinstance(value, str):
                 new = f"{side}_ref"
             if new is None or new in spec or new in fixed:

@@ -67,3 +67,10 @@ def test_every_tool_accepts_its_own_arguments(bridge):
             bridge.mcp._unknown_arguments(tool.name, dict.fromkeys(tool.parameters["properties"]))
             is None
         )
+
+
+def test_inline_gets_no_suggestion(bridge):
+    result = _run(bridge, "render_canvas", {"inline": True})
+    assert result["code"] == "unknown_argument"
+    assert "suggestion" not in result
+    assert bridge.calls == []

@@ -333,6 +333,9 @@ _ARGUMENT_ALIASES = {
     "id": "object_id",
 }
 
+#: difflib が別の意味の引数を返すので、候補を出さない名前（inline -> include）。
+_NO_SUGGESTION = frozenset({"inline"})
+
 #: ツールの引数ではなく items の要素に書くキー（ツールごと）。
 _ITEM_KEYS = {
     "create_objects": {"group", "ref", "type", "center", "at", "points_px", "anchor"},
@@ -387,7 +390,7 @@ class _CompactMCP(FastMCP):
         hints = {}
         item_keys = [k for k in unknown if k in _ITEM_KEYS.get(name, ())]
         for key in unknown:
-            if key in item_keys:
+            if key in item_keys or key in _NO_SUGGESTION:
                 continue
             alias = _ARGUMENT_ALIASES.get(key)
             near = [alias] if alias in allowed else difflib.get_close_matches(key, allowed, n=1)
@@ -755,7 +758,7 @@ def move_objects(
     `to` の無い `anchor`、`to` / `relative` と 0 でも null でもない dx / dy の併用、
     `relative` の中の未知キーはエラー。
     グループは一緒に動かない。指定しなかったメンバーは戻り値の `group_members_left` に出る
-    （両端の接続先がどちらも動くか指定されている、線と経由点の無いコネクタは数えない）。
+    （両端の接続先がどちらも動くか、ロックされずに指定されている、線と経由点の無いコネクタは数えない）。
     要素は**配列順に解決する**ので、同じ呼び出しの中で先に動かした相手を後の
     要素の `relative.to` に指定できる（「A の下に B、B の下に C」が 1 往復）:
 

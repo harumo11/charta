@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +30,36 @@ def document_from_json(d: dict[str, Any]) -> Document:
     return Document.from_dict(d)
 
 
+def write_project_json(path: str | os.PathLike[str], doc: Document) -> None:
+    """`doc` を `path` へ書く。失敗しても、元のファイルは書き換わらない。
+
+    全体を文字列にして符号化してから、同じディレクトリの一時ファイルへ書き、
+    `os.replace` で差し替える。project.json と autosave の書き出しはここを通すこと。
+    """
+    payload = json.dumps(document_to_json(doc), indent=2, ensure_ascii=False).encode("utf-8")
+    # リンクなら、リンクではなく指している先を差し替える。
+    target = Path(os.path.realpath(path))
+    mode: int | None = None
+    if target.exists():
+        # os.replace は読み取り専用のファイルも置き換えてしまうので、先に確かめる。
+        os.close(os.open(target, os.O_WRONLY))
+        mode = stat.S_IMODE(target.stat().st_mode)
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    # 0o666 は open("w") と同じ（umask が効く）。mkstemp は 0600 になる。
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def save_document(doc: Document, project_dir: str | os.PathLike[str]) -> None:
     """project_dir/ に project.json・assets/・exports/ を作成して保存する。
 
@@ -38,10 +70,7 @@ def save_document(doc: Document, project_dir: str | os.PathLike[str]) -> None:
     (root / "assets").mkdir(parents=True, exist_ok=True)
     (root / "exports").mkdir(parents=True, exist_ok=True)
 
-    data = document_to_json(doc)
-    project_json_path = root / PROJECT_JSON_NAME
-    with project_json_path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    write_project_json(root / PROJECT_JSON_NAME, doc)
 
     doc.base_dir = str(os.path.abspath(project_dir))
 

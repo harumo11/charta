@@ -7,7 +7,6 @@ MainWindow の `new_project`/`open_project`/`save_project`/`save_project_as`/
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import stat
@@ -21,10 +20,10 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 from app.model.document import Document
 from app.model.serialize import (
     PROJECT_JSON_NAME,
-    document_to_json,
     load_document,
     migrate_assets,
     save_document,
+    write_project_json,
 )
 
 if TYPE_CHECKING:
@@ -82,8 +81,7 @@ class ProjectIOController:
                 autosave_dir = self.temp_autosave_path()
             os.makedirs(autosave_dir, exist_ok=True)
             autosave_path = os.path.join(autosave_dir, _AUTOSAVE_FILENAME)
-            with open(autosave_path, "w", encoding="utf-8") as f:
-                json.dump(document_to_json(document), f, indent=2, ensure_ascii=False)
+            write_project_json(autosave_path, document)
         except Exception:  # noqa: BLE001 - バックグラウンド自動保存: ログして次回リトライ
             _LOGGER.exception("charta: 自動保存に失敗しました")
 

@@ -360,6 +360,8 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
     if kind in ("text", "text_opt"):
         if not isinstance(value, str):
             return None, _err("type_mismatch", key, f"{key} は文字列である必要があります")
+        if has_lone_surrogate(value):
+            return None, _err("invalid_value", key, f"{key} に{UNSAVABLE_TEXT_MESSAGE}")
         return value, None
 
     if kind in ("color", "color_opt"):
@@ -430,12 +432,43 @@ def coerce(key: str, value: Any, prop: dict[str, Any]) -> tuple[Any, FieldError 
 # --------------------------------------------------------------------------
 
 
+#: 型名の別の呼び方。difflib は circle に curve を返すなど誤るので先に引く。
+_TYPE_ALIASES = {
+    "circle": "ellipse",
+    "oval": "ellipse",
+    "square": "rect",
+    "box": "rect",
+    "rectangle": "rect",
+    "path": "curve",
+}
+
+
+def has_lone_surrogate(value: Any) -> bool:
+    """UTF-8 にできない（project.json に保存できない）文字を含む文字列か。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+#: 値そのものは返さない（応答にも載せられない文字なので）。
+UNSAVABLE_TEXT_MESSAGE = "保存できない文字（対にならないサロゲート）が含まれています"
+
+
 def check_type_name(type_name: Any) -> FieldError | None:
     if not isinstance(type_name, str) or type_name not in OBJECT_REGISTRY:
         valid = sorted(OBJECT_REGISTRY)
         # 型としては無い図形の名前（polygon / heatmap など）は、作り方の決まった型を返す。
-        named = "curve" if type_name in _CLOSED_SHAPES | _OPEN_SHAPES else None
-        named = "grid" if type_name in _GRID_SHAPES else named
+        named = None
+        if isinstance(type_name, str):
+            named = _TYPE_ALIASES.get(type_name)
+            if type_name in _CLOSED_SHAPES | _OPEN_SHAPES:
+                named = "curve"
+            if type_name in _GRID_SHAPES:
+                named = "grid"
         return FieldError(
             code="unknown_type",
             message=f"未知のオブジェクト型 {type_name!r}。有効なのは {valid} です",
